@@ -1,188 +1,99 @@
 ---
-last_mapped_commit: d581384145e82fd8f7091fee6387d70c6a62fff5
-last_mapped_at: 2026-09-18
+last_mapped_commit: 8f55dbca82228e2d8e43ddc721c49e445c9f11f9
+last_mapped_at: 2026-11-23
 ---
 # Testing Patterns
 
-**Analysis Date:** 2026-09-18
+**Analysis Date:** 2026-11-23
 
 ## Test Framework
 
 **Runner:**
-
-- Built-in `cargo test` (libtest), toolchain `1.97.1` (`rust-toolchain.toml`).
-- Config: none beyond `Cargo.toml` dev-dependencies and `clippy.toml`.
-
-**Assertion Library:**
-
-- `assert!` / `assert_eq!` with explanatory messages.
-- `insta` (workspace dev-dependency) for prompt-text snapshots.
-- Dev-dependencies: `tempfile = "3"`, `insta`, and `devflow-core` with `features = ["test-support"]` (both crates). No `proptest`, `mockall`, `rstest`, or `serial_test`.
+- Built-in `cargo test` (libtest) for the gate; `cargo-nextest` for single named tests and the host-only service suite.
+- Snapshots: `insta` 1 (workspace dep). Property tests: `proptest` 1.12 (`crates/devflow-cli` dev-dep; also used in `crates/devflow-core/src/prompt.rs`).
+- Fixtures: `tempfile` 3.
 
 **Run Commands:**
-
 ```bash
 cargo test -p devflow-core --lib          # core unit tests
-cargo test -p devflow --bin devflow       # CLI unit tests (binary-only; `--lib` fails)
-scripts/check.sh test                     # env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo test --workspace --no-fail-fast
-scripts/check.sh all                      # fmt + clippy (--all-targets, -D warnings) + test
-scripts/check-in-container.sh all         # same, inside the pinned CI image
+cargo test -p devflow --bin devflow       # CLI unit tests (binary-only: --lib verifies nothing)
+scripts/check.sh all                      # fmt + clippy + test
+scripts/check.sh test                     # cargo test --workspace --no-fail-fast, INSTA_UPDATE=no
+scripts/check.sh service                  # host-only systemd tests (nextest, --run-ignored only)
+scripts/check.sh deps                     # cargo deny + machete
+scripts/check-in-container.sh             # pinned-image CI parity
+cargo nextest run -p devflow-core --lib --no-tests=fail -E 'test(=module::path::name)'
 ```
-
-Always run through `scripts/check.sh` before declaring green: bare `cargo test` does not pin `INSTA_UPDATE=no`, so an exported `INSTA_UPDATE=always`/`INSTA_FORCE_UPDATE=1` silently re-blesses drifted snapshots.
-
-When filtering with `--exact`, module-qualify the name (`prompt::tests::x`) and check the output says `1 passed` — a filter that matches nothing still exits 0.
-
-**Coverage:** No coverage tool is wired into `scripts/check.sh` or the repo.
+A filtered `cargo test` exits 0 on no match: gate on one named test with `--no-tests=fail`, never on shell pipelines.
 
 ## Test File Organization
 
 **Location:**
-
-- Unit tests inline as `#[cfg(test)] mod tests { ... }` at the bottom of each source file (e.g. `crates/devflow-core/src/agent_result.rs:3499`, `crates/devflow-cli/src/commands.rs:3984`).
-- Integration tests in `crates/<crate>/tests/*.rs`, one binary per file.
-- Fixtures in `crates/<crate>/tests/fixtures/<topic>/`; snapshots in `src/snapshots/` (insta) and `tests/snapshots/` (plain text).
-
-**Naming:**
-
-- Test fns are long descriptive sentences stating the property: `claude_style_fix_prompts_that_must_not_carry_the_policy_still_omit_it`, `help_output_matches_committed_snapshot`.
-- `_e2e.rs` suffix for tests that spawn real processes/binaries.
-
-**Structure:**
-
-```
-crates/devflow-core/
-  src/*.rs                 # inline mod tests
-  src/snapshots/*.snap     # insta baselines (prompt.rs)
-  src/test_support.rs      # shared hermetic helpers (feature-gated)
-  tests/{monitor_e2e,devflow_dir_gitignore,decimal_phase_paths,agent_kind_antigravity}.rs
-  tests/fixtures/opencode/
-crates/devflow-cli/
-  src/*.rs                 # inline mod tests
-  src/snapshots/*.snap     # insta baselines (pipeline_launch.rs)
-  src/test_support.rs      # #[cfg(test)] shared fixtures, ENV_MUTEX
-  tests/*.rs               # 22 files: e2e, guards on scripts/CI/hooks, help snapshot
-  tests/fixtures/{ci-parity,plan-bashisms}/
-  tests/snapshots/devflow-help.txt
-```
-
-Scale: ~1327 `#[test]` functions across the workspace; heaviest in `agent_result.rs` (200), `commands.rs` (115), `pipeline_outcomes.rs` (73).
+- Unit tests co-located: `#[cfg(test)] mod tests { use super::*; ... }` at the bottom of each source file (largest: `crates/devflow-cli/src/commands.rs`, `crates/devflow-core/src/agent_result.rs`, `gates.rs`).
+- Integration tests under `crates/devflow-cli/tests/*.rs` (about 50 targets, mostly `*_e2e.rs`) and `crates/devflow-core/tests/` (`monitor_e2e.rs`, `agent_kind_antigravity.rs`, `decimal_phase_paths.rs`, `devflow_dir_gitignore.rs`).
+- Shared helpers: `crates/devflow-cli/tests/common/mod.rs` (+ `ask_client.rs`), `crates/devflow-cli/src/test_support.rs` (declared `#[cfg(test)] mod test_support;` in `main.rs`), `crates/devflow-core/src/test_support.rs` (feature `test-support`).
+- Fixtures: `crates/devflow-core/tests/fixtures/opencode`, `crates/devflow-cli/tests/fixtures`. Snapshots: `crates/devflow-core/src/snapshots/*.snap` (per-agent prompts), `crates/devflow-cli/tests/snapshots/devflow-help.txt`.
 
 ## Test Structure
 
-**Suite Organization:**
-
 ```rust
-/// Doc comment stating the decision/incident the test guards (IDs like D-15, 999.37).
 #[test]
-fn claude_style_full_execute_fix_prompt_snapshot() {
-    let prompt = render_claude_style(&StageIntent::Code {
-        phase: PhaseId::new(47),
-        fix: Some(FixType::FullExecute),
-    });
-    insta::assert_snapshot!(prompt);
+fn parses_a_decimal_phase() {
+    assert_eq!("35.1".parse::<PhaseId>().unwrap(), PhaseId::with_minor(35, 1));
 }
 ```
-
-(`crates/devflow-core/src/prompt.rs:1360`)
-
-**Patterns:**
-
-- Setup: build a throwaway repo in `tempfile::tempdir()` / `TempDir::new()`; auto-cleanup on drop.
-- Exhaustiveness: iterate enum variants through an exhaustive `match` so a new `AgentKind` is a compile error until tested (`policy_carrying_full_execute_fix_prompt_snapshots`, `prompt.rs`).
-- Assertions carry context: `assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr))`.
-- Guards and scanners have fixture pairs: a legit sample that must pass and bypass samples that must trip (`tests/fixtures/plan-bashisms/legit-PLAN.md` vs `*-bypass-PLAN.md`; `tests/fixtures/ci-parity/valid.yml` vs `decoy-job.yml`, `commented-out.yml`). Keep a known-positive and known-negative for every new guard.
+- Names are behaviour sentences; one scenario per test.
+- Every guard has a negative control (`rejects_what_is_not_a_phase_number` in `phase_id.rs`); assert on the intended failure text, not exit status.
+- Polling waits use bounded named consts and assert with a message (`state_on_disk_at_gate` in `crates/devflow-cli/src/test_support.rs`).
+- Regression proofs must fail with a real assertion, not a hang.
 
 ## Mocking
 
-**Framework:** None. Use real processes and real git with fake executables.
-
-**Patterns:**
-
+No mocking framework. Fakes are real executables written to a tempdir and put on a controlled `PATH`:
 ```rust
-// fake agent binary written into a tempdir and put on the child's PATH
-let script = format!(
-    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\nprintf '%s' '{body}'\nexit {exit_code}\n",
-);
+let home = common::HermeticHome::new();
+let output = common::hermetic_devflow(&home).arg("--help").output().expect("run devflow --help");
 ```
+- `HermeticHome` (`crates/devflow-cli/tests/common/mod.rs`) gives tempdir `HOME`, `XDG_*`, `DEVFLOW_CACHE_DIR`, strips `GIT_*`, and fakes `systemctl`, `systemd-run`, `loginctl` (`SERVICE_TOOLS`). Spawn `devflow` only via `hermetic_devflow`; `test_home_isolation.rs` and `hermetic_spawn_sites.rs` scan for raw spawns.
+- `write_executable` (`crates/devflow-core/src/test_support.rs`) creates fake agent binaries; `agent_programs()` lists the agents to fake.
+- Git fixtures go through `test_support::git_command` (clears `GIT_DIR` etc.); `git_env_hermeticity.rs` fails if the suite starts with them set.
 
-(`crates/devflow-core/src/agents/opencode.rs:381`; similar in `pi.rs:250`, `antigravity.rs:170`, `crates/devflow-cli/src/test_support.rs:482`)
-
-Hermetic git — always go through the helper, never bare `Command::new("git")` in fixtures:
-
-```rust
-let output = devflow_core::test_support::git_command(root)
-    .args(args)
-    .output()
-    .expect("spawn git");
-```
-
-(`crates/devflow-core/tests/monitor_e2e.rs`). `git_command` scrubs `GIT_DIR` and related repo-local vars; fixture repos set `user.email`, `user.name`, `commit.gpgsign false`, `core.hooksPath /dev/null`.
-
-Seam injection: where a process call must be faked in-process, pass a closure (`type OutputFn = Box<dyn FnOnce() -> std::io::Result<std::process::Output>>`, `opencode.rs:789`).
-
-**What to Mock:** External agent CLIs (claude, codex, opencode, pi, hermes, antigravity) via `#!/bin/sh` fakes; timeouts via env knobs (`DEVFLOW_GATE_TIMEOUT_SECS` etc.).
-
-**What NOT to Mock:** git, the filesystem, process spawning, `/proc` inspection. Integration tests invoke the real binary via `env!("CARGO_BIN_EXE_devflow")` (`crates/devflow-cli/tests/help_snapshot.rs`).
+**What to mock:** agent CLIs, service manager, notify listener. **Not:** git (use real throwaway repos in `TempDir`) and the filesystem.
 
 ## Environment Isolation
 
-- `std::env::set_var` / `remove_var` are disallowed by `clippy.toml`. Configure the spawned child with `Command::env` / `env_remove` / `env_clear`.
-- `PATH` is supplied only on a child `Command` through `devflow_core::test_support::run_test_in_child`; it is never installed in the parent test process, and its replacement is always an existing directory, not a removed value. Every child result is checked with `assert_child_ran_exactly_one_passing_test` using the module-qualified test name, so an exact filter that runs zero tests cannot look green (Phase 48, 48-03..48-06, recorded by 48-17).
-- The remaining process-global test mutations are deliberately deferred: `DEVFLOW_GATE_TIMEOUT_SECS`, `DEVFLOW_CHECKOUT_LOCK_TIMEOUT_SECS`, `DEVFLOW_GATE_NOTIFY_CMD` and `DEVFLOW_FOREGROUND_GATE_TIMEOUT_SECS` (the CLI `ENV_MUTEX` doc lists them). Each holds the mutex for the complete save, mutate, exercise and restore sequence.
-- Remaining exceptions hold an `ENV_MUTEX` and carry `#[expect(clippy::disallowed_methods, reason = "...")]` (`crates/devflow-core/src/monitor.rs:3404`, `crates/devflow-core/src/gates.rs:381`). The CLI's shared `ENV_MUTEX` is in `crates/devflow-cli/src/test_support.rs`; its doc lists which vars it guards — add a new var there, not in a new mutex (D-04: every remaining process-global env var is guarded by exactly one mutex, and no var is touched under two).
-- `/proc` race: after spawning a child, call `test_support::wait_for_exec_visibility` before asserting on a `/proc/<pid>/cmdline` census; `agent_running` (kill 0) is not a barrier (`crates/devflow-core/src/test_support.rs`).
-- `crates/devflow-cli/tests/git_env_hermeticity.rs` fails fast if the suite runs with `GIT_DIR`-family vars set.
+- No process-global env mutation. Set env on the spawned `Command` (`clippy.toml` bans `set_var`/`remove_var`). Rare exceptions hold `ENV_MUTEX` and carry `#[expect(clippy::disallowed_methods, reason = ...)]` (`config.rs`, `gates.rs`, `monitor.rs`, `agent_result.rs`, CLI `preflight.rs`, `staleness.rs`, `pipeline_*.rs`).
+- Before asserting on a `/proc` cmdline census of a freshly spawned child, cross `wait_for_exec_visibility` (`crates/devflow-core/src/test_support.rs`); a liveness poll is not a barrier.
 
 ## Fixtures and Factories
 
-**Test Data:**
+Tempdir roots (`tempfile::TempDir`), builders in the `test_support` modules (`GateFile`, `State` constructors), and captured live payloads (`live_payload_fixture.rs`).
 
-```rust
-fn init_repo(root: &Path, phase: PhaseId) {
-    git(root, &["init", "-q"]);
-    // ...identity, gpgsign off, hooksPath /dev/null...
-    git(root, &["checkout", "-q", "-b", "develop"]);
-    // base commit, then feature/phase-NN with one commit
-    let branch = format!("feature/phase-{padded}", padded = phase.padded());
-}
-```
+## Coverage
 
-(`crates/devflow-core/tests/monitor_e2e.rs`)
-
-**Location:** `crates/devflow-core/src/test_support.rs` (cross-crate via `test-support` feature), `crates/devflow-cli/src/test_support.rs` (CLI-internal), file fixtures under `tests/fixtures/`.
-
-## Snapshot Tests
-
-- `insta` baselines: `crates/devflow-core/src/snapshots/devflow_core__prompt__tests__*.snap` (one per agent adapter, deliberately duplicated — do not merge) and `crates/devflow-cli/src/snapshots/devflow__pipeline_launch__tests__*.snap`. A mismatch is a wording change to review; never re-bless to make a failure go away.
-- CLI `--help` is a plain-text snapshot (`crates/devflow-cli/tests/snapshots/devflow-help.txt`); on change, update docs then regenerate with `cargo run -q -p devflow -- --help > crates/devflow-cli/tests/snapshots/devflow-help.txt`.
+No coverage threshold enforced. Strong suites: gates (`gates.rs`, `gate_*_e2e.rs`), agent results (`agent_result.rs`), start/stop/ask flows (`start_*_e2e.rs`, `stop_e2e.rs`, `ask_*_e2e.rs`).
 
 ## Test Types
 
-**Unit Tests:** inline `mod tests`, pure logic plus tempdir-backed state/git.
-
-**Integration Tests:** `crates/*/tests/*.rs` — real `devflow` binary, real monitor with a fake agent (`monitor_e2e.rs`), and repo-policy guards over scripts/CI/hooks (`ci_parity_guards.rs`, `pre_push_signing_policy.rs`, `pre_commit_branch_guard.rs`, `workspace_version_pin.rs`, `gitignore_coverage.rs`, `plan_bashism_scanner.rs`, `worktree_guard_harness.rs`).
-
-**E2E Tests:** `*_e2e.rs` (`gate_sweep_e2e.rs`, `stop_e2e.rs`, `reap_strays_e2e.rs`, `start_reachability_e2e.rs`, `auto_chain_*_e2e.rs`). No live-agent tests in the suite.
-
-**Ignored tests:** No `#[ignore]` attributes on tests in the tree (only mentioned in comments).
+- **Unit:** inline `mod tests`.
+- **Integration/e2e:** real `devflow` binary in a hermetic home (`runner_e2e.rs`, `failover_e2e.rs`, `supervisor_e2e.rs`).
+- **Snapshot:** `insta` for prompts; `help_snapshot.rs` compares `--help` to `snapshots/devflow-help.txt` (regenerate: `cargo run -q -p devflow -- --help > crates/devflow-cli/tests/snapshots/devflow-help.txt`). `check.sh` sets `INSTA_UPDATE=no` and unsets `INSTA_FORCE_UPDATE` so a drift cannot re-bless silently.
+- **Property:** `proptest` for stage routing and prompts.
+- **Meta/repo guards:** `doc_check.rs` (docs and env-var coverage), `removed_surface_scan.rs`, `architecture_wording.rs`, `ci_parity_guards.rs`, `gitignore_coverage.rs`, `workspace_version_pin.rs`, `plan_bashism_scanner.rs`, hook and script tests (`pre_commit_*`, `pre_push_*`, `script_modes.rs`).
+- **Host-only:** `service_e2e.rs` is `#[ignore]`, run by `scripts/check.sh service`.
+- **Test-removal ledger:** `scripts/test-ledger-check.sh LEDGER_MD FILE...` compares test names removed against ledger rows.
 
 ## Common Patterns
 
-**Async Testing:** None — no async runtime. Waits are bounded polls with named constants (`EXEC_VISIBILITY_WAIT` 10s / `EXEC_VISIBILITY_POLL` 2ms) that fail loudly rather than hang.
-
-**Error Testing:**
-
+**Subprocess + assert text:**
 ```rust
-assert!(matches!(
-    load_state(root, PhaseId::new(7)),
-    Err(WorkflowError::MissingState(_))
-));
+assert!(output.status.success());
+assert_eq!(actual, expected, "\n`devflow --help` drifted ...");
 ```
+**Gated flows:** run the handler on a thread scope, poll for the gate file with a timeout, answer it, join.
 
-(`crates/devflow-core/tests/monitor_e2e.rs:121`)
-Match the specific error variant or assert on the intended failure text — not merely on a non-zero exit code.
+CI: `.github/workflows/ci.yml` runs `scripts/check.sh test|clippy|fmt` in the pinned container image; `scheduled-deps.yml` scans dependencies weekly.
 
 ---
 
-*Testing analysis: 2026-09-18*
+*Testing analysis: 2026-11-23*

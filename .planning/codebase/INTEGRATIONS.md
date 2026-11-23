@@ -1,104 +1,75 @@
 ---
-last_mapped_commit: d581384145e82fd8f7091fee6387d70c6a62fff5
-last_mapped_at: 2026-09-18
+last_mapped_commit: 8f55dbca82228e2d8e43ddc721c49e445c9f11f9
+last_mapped_at: 2026-11-23
 ---
 # External Integrations
 
-**Analysis Date:** 2026-09-18
-
-All integrations are **subprocess CLIs**. The codebase has no HTTP client, SDK or network library. Each external system is a binary called through `std::process::Command`. To add an integration, add a subprocess wrapper; do not add an HTTP crate (`deny.toml` also restricts sources to crates.io).
+**Analysis Date:** 2026-11-23
 
 ## APIs & External Services
 
-**AI coding agents** (the `AgentKind` enum is in `crates/devflow-core/src/state.rs`; values are `claude`, `codex`, `opencode`/`open-code`, `pi`, `antigravity`, `hermes`):
+DevFlow has no HTTP client, SDK or network dependency in `Cargo.toml`; every integration is a spawned local process.
 
-- Claude Code (`claude -p`, non-interactive): the default agent. Launch logic is in `crates/devflow-core/src/agent.rs`, and there is a liveness probe in `crates/devflow-core/src/canary.rs`
-  - Auth: handled by the CLI itself. DevFlow does not read any credential
-  - Idle timeout: `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`. `DEVFLOW_CLAUDE_LEGACY_LAUNCH` switches the launch path
-- Codex (`codex exec`): `crates/devflow-core/src/agents/codex.rs`. Receives a Codex-native instruction instead of a `/gsd-*` slash command (`crates/devflow-core/src/prompt.rs`)
-- OpenCode (`opencode`): `crates/devflow-core/src/agents/opencode.rs`, including a credential check
-- Pi (`pi`): `crates/devflow-core/src/agents/pi.rs`. Reads `PI_CODING_AGENT_DIR`
-- Antigravity (`agy`, stream-json transport): `crates/devflow-core/src/agents/antigravity.rs`, plus a canary probe in `crates/devflow-core/src/canary.rs`. Idle timeout: `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS`
-- Hermes (`hermes`, headless oneshot): `crates/devflow-core/src/agents/hermes.rs`
-- Shared dispatch: `crates/devflow-core/src/agents/mod.rs`. Results are parsed in `crates/devflow-core/src/agent_result.rs`, and the process monitor is `crates/devflow-core/src/monitor.rs`
+**AI agent CLIs (drivers in `crates/devflow-core/src/agents/`):**
+- Claude Code - `claude.rs`; launched with `--output-format`, `--input-format`, `--verbose`, `--dangerously-skip-permissions`, plus `--mcp-config`.
+- Codex (`codex.rs`), Antigravity `agy` (`antigravity.rs`), OpenCode (`opencode.rs`), Pi (`pi.rs`), Hermes (`hermes.rs`); registry/selection in `agents/mod.rs`, `crates/devflow-core/src/agent.rs` (`AgentKind`). Adding one: `docs/guides/adding-agent.md`.
+  - Auth: each CLI's own credentials (not handled by DevFlow); health checks via `doctor`.
+  - Completion contract: the agent prints `DEVFLOW_RESULT: {"status": "success"}` (`crates/devflow-core/src/prompt.rs`, parsed in `agent_result.rs`).
+- Rate-limit failover to `--fallback_agent` happens only at Code (`devflow.toml` key `fallback_agent` or `--fallback-agent`).
 
-**GSD workflow (slash commands run by the agent):**
+**GSD (get-shit-done) workflow:**
+- Stages run GSD slash commands (`Stage::gsd_command`, `crates/devflow-core/src/stage.rs`); GSD artifacts under `.planning/` are read by `crates/devflow-core/src/gsd_reader.rs` and config by `gsd_config.rs`.
 
-- Stage prompts produce `/gsd-*` commands such as `/gsd-plan-phase N`, `/gsd-execute-phase N`, `/gsd-code-review N`, `/gsd-ship N` and `/gsd-validate-phase N` (`crates/devflow-core/src/prompt.rs`, `crates/devflow-core/src/stage.rs`)
-- Reads and writes the GSD config `.planning/config.json` (`crates/devflow-core/src/gsd_config.rs`)
+**MCP server (outbound to agent):**
+- `devflow __ask` (`crates/devflow-cli/src/ask_server.rs`): stdio newline-delimited JSON-RPC MCP server exposing one tool, `devflow_ask`; registered for Claude through a per-launch `.devflow/ask-NN.mcp.json`. Questions become gates of kind `question` (`crates/devflow-core/src/question.rs`, `gates.rs`).
 
-**GitHub:**
+**Git / GitHub:**
+- `git` subprocess (`crates/devflow-core/src/git.rs`, `worktree.rs`); `gh` CLI used by release/PR scripts (`scripts/cut-pr-branch.sh`, `scripts/cut-release.sh`, `scripts/sync-main-to-develop.sh`).
 
-- `gh` CLI. Preflight runs `gh auth status` before Ship and keeps only a boolean result (`crates/devflow-cli/src/preflight.rs`, `preflight_gh_auth_check`). If `gh` is missing, this check only warns (fail-soft). PR creation and merge happen through the agent's `/gsd-ship`, not through direct `gh pr` calls in `crates/`
-- Repository: `https://github.com/denniyahh/devflow`. The rulesets `develop-merge-or-squash` and `main-squash-only` require the checks `Test`, `Clippy`, `Format` and `Build + test in devcontainer`
-
-**Git:**
-
-- The `git` binary handles branches, `--no-ff` merges, worktrees, tags and history (`crates/devflow-core/src/git.rs`, `crates/devflow-core/src/worktree.rs`, `crates/devflow-core/src/version.rs`, `crates/devflow-core/src/ship.rs`, `crates/devflow-core/src/ship_evidence.rs`)
-- There is no `git2` or libgit2 dependency. Tests build hermetic git commands with `crates/devflow-core/src/test_support.rs`, which scrubs the `GIT_*` variables
+**systemd:**
+- `systemd-run`, `systemctl`, `loginctl` for the per-phase user unit running `devflow __runner` (`crates/devflow-cli/src/service.rs`); `sd_notify` via `NOTIFY_SOCKET`.
 
 ## Data Storage
 
-**Databases:**
+**Databases:** None.
 
-- None. All state is local JSON and JSONL files
+**File Storage:** Local filesystem only: `.devflow/` (state, locks, events, captures; gitignored, see `crates/devflow-core/tests/devflow_dir_gitignore.rs`), `.planning/`, user cache dir (`DEVFLOW_CACHE_DIR` or XDG cache) for the registry (`crates/devflow-core/src/registry.rs`) and history (`history.rs`).
 
-**File Storage:**
-
-- Local filesystem only: `.devflow/state-NN.json` (run state, `crates/devflow-core/src/state.rs`), `.devflow/events.jsonl` (`crates/devflow-core/src/events.rs`), `.devflow/gates/` (`crates/devflow-core/src/gates.rs`), `.devflow/history/` (`crates/devflow-core/src/history.rs`), `.devflow/delivery-canary.jsonl` (`crates/devflow-core/src/canary.rs`), and the run registry (`crates/devflow-core/src/registry.rs`)
-
-**Caching:**
-
-- A local cache directory resolved from `DEVFLOW_CACHE_DIR`, then `XDG_CACHE_HOME`, then `HOME`. There is no external cache
+**Caching:** None.
 
 ## Authentication & Identity
 
-**Auth Provider:**
-
-- None of its own. Credentials belong to each external CLI (`gh`, `claude`, `opencode`, and so on). DevFlow only checks that they are valid and never logs raw auth output
+**Auth Provider:** None in DevFlow. Operator signing/identity is enforced by git hooks (`scripts/hooks/pre-push`, test `pre_push_signing_policy.rs`).
 
 ## Monitoring & Observability
 
-**Error Tracking:**
+**Error Tracking:** None.
 
-- None
-
-**Logs:**
-
-- `tracing` with `tracing-subscriber` (human or JSON output through `DEVFLOW_LOG_FORMAT`, filtered by `RUST_LOG`), plus the `.devflow/events.jsonl` audit stream
+**Logs:** `tracing` to stderr, text or JSON (`DEVFLOW_LOG_FORMAT`, `RUST_LOG`); run events in `crates/devflow-core/src/events.rs`; `devflow logs`/`status` read them.
 
 ## CI/CD & Deployment
 
-**Hosting:**
+**Hosting:** crates.io (`devflow-core`), GitHub (`denniyahh/devflow`), docs via mkdocs (`docs/mkdocs.yml`).
 
-- crates.io for the `devflow-core` and `devflow` crates, published by `scripts/cut-release.sh`
-- The docs site is deployed to GitHub Pages by `scripts/deploy-docs.sh` (`mkdocs gh-deploy`)
-
-**CI Pipeline:**
-
-- GitHub Actions. `.github/workflows/ci.yml` runs the jobs Test, Clippy, Format, `Dependency checks` (cargo-deny) and an advisory `Sequential 2-CPU check`. `.github/workflows/devcontainer.yml` runs `Build + test in devcontainer`
-- Every job runs inside `mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm`, and `scripts/assert-image-parity.sh` enforces that this matches `.devcontainer/devcontainer.json`
+**CI Pipeline:** GitHub Actions (`.github/workflows/`):
+- `ci.yml` - jobs Test, Clippy, Format, Sequential 2-CPU check, Dependency checks (all in the pinned rust devcontainer image), Service tests (hosted runner with systemd user manager).
+- `devcontainer.yml` - builds the devcontainer via `devcontainers/ci@v0.3` and runs CI-parity checks.
+- `scheduled-deps.yml` - weekly cron (`17 6 * * 1`) cargo-deny/machete.
+- Actions use `actions/checkout@v7`; Dependabot (`.github/dependabot.yml`) updates GitHub Actions only, weekly, target `develop`.
+- Local gates: `scripts/hooks/` (pre-commit, commit-msg, pre-push container gate, post-commit), `scripts/check.sh`.
 
 ## Environment Configuration
 
-**Required env vars:**
+**Required env vars:** none mandatory; optional ones listed in `STACK.md`. Gate notification: `DEVFLOW_GATE_NOTIFY_CMD` (operator-supplied shell command run when a gate opens; silent no-op if unset, `crates/devflow-core/src/gates.rs`).
 
-- None are required. All `DEVFLOW_*` variables are optional overrides (see `.planning/codebase/STACK.md`)
-
-**Secrets location:**
-
-- DevFlow keeps no secrets. The external CLIs store their own credentials. `.env` files: none observed at the repo root
+**Secrets location:** Not handled by DevFlow; agent CLIs hold their own credentials. `.env` files are not read.
 
 ## Webhooks & Callbacks
 
-**Incoming:**
+**Incoming:** None (the ask server is stdio, not network).
 
-- None
-
-**Outgoing:**
-
-- `DEVFLOW_GATE_NOTIFY_CMD`: an operator-supplied shell command run when a gate fires (`crates/devflow-core/src/gates.rs`). It is a no-op when unset
+**Outgoing:** None over the network; only the `DEVFLOW_GATE_NOTIFY_CMD` local command hook.
 
 ---
 
-*Integration audit: 2026-09-18*
+*Integration audit: 2026-11-23*

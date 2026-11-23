@@ -1,102 +1,78 @@
 ---
-last_mapped_commit: d581384145e82fd8f7091fee6387d70c6a62fff5
-last_mapped_at: 2026-09-18
+last_mapped_commit: 8f55dbca82228e2d8e43ddc721c49e445c9f11f9
+last_mapped_at: 2026-11-23
 ---
 # Coding Conventions
 
-**Analysis Date:** 2026-09-18
-
-Rust 2024 edition workspace (`Cargo.toml`), toolchain pinned exactly to `1.97.1` in `rust-toolchain.toml` (never a floating channel). Two crates: `crates/devflow-core` (lib, package `devflow-core`) and `crates/devflow-cli` (binary-only, package `devflow`).
+**Analysis Date:** 2026-11-23
 
 ## Naming Patterns
 
 **Files:**
+- snake_case Rust modules, one concept per file: `crates/devflow-core/src/gates.rs`, `phase_id.rs`, `agent_result.rs`.
+- Agent drivers live one per file under `crates/devflow-core/src/agents/` (`claude.rs`, `codex.rs`, `pi.rs`, `hermes.rs`, `opencode.rs`, `antigravity.rs`), wired in `agents/mod.rs`.
+- CLI modules are split by cluster: `crates/devflow-cli/src/commands.rs`, `pipeline_launch.rs`, `pipeline_gate.rs`, `pipeline_outcomes.rs`, `preflight.rs`.
+- Integration tests are named for the behaviour or surface: `start_refusals_e2e.rs`, `gate_wedge_e2e.rs`, `help_snapshot.rs`.
 
-- `snake_case.rs`, one module per concern, flat under `src/` (e.g. `crates/devflow-core/src/agent_result.rs`, `crates/devflow-core/src/ship_evidence.rs`).
-- Sub-module directories use `mod.rs` (`crates/devflow-core/src/agents/mod.rs` plus one file per agent: `claude.rs`, `codex.rs`, `opencode.rs`, `pi.rs`, `hermes.rs`, `antigravity.rs`).
-- CLI modules are split by pipeline role with a `pipeline_` prefix: `crates/devflow-cli/src/pipeline_launch.rs`, `pipeline_outcomes.rs`, `pipeline_gate.rs`.
-- Integration tests: descriptive snake_case, `_e2e` suffix for real-process end-to-end tests (`crates/devflow-cli/tests/stop_e2e.rs`, `crates/devflow-core/tests/monitor_e2e.rs`).
+**Functions / variables:** snake_case; constants SCREAMING_SNAKE with a doc comment (`EXEC_VISIBILITY_WAIT` in `crates/devflow-core/src/test_support.rs`, `SERVICE_TOOLS` in `crates/devflow-cli/tests/common/mod.rs`). Magic numbers become named consts, including inside tests (`GATE_OPENS_WITHIN`, `POLL` in `crates/devflow-cli/src/test_support.rs`).
 
-**Functions:** `snake_case`, verb-first and descriptive (`evaluate_agent_result`, `discover_stray_devflow_processes`, `wait_for_agent_pid`). Path helpers are named `<thing>_path` (`agent_pid_path`, `exit_code_path`, `stdout_path` in `agent_result.rs`).
-
-**Variables:** `snake_case`; constants `SCREAMING_SNAKE_CASE` with a doc comment explaining the value (`EXEC_VISIBILITY_WAIT`, `EXEC_VISIBILITY_POLL` in `crates/devflow-core/src/test_support.rs`). Do not use magic numbers — name the duration/limit.
-
-**Types:** `PascalCase`. Domain newtypes over primitives (`PhaseId` in `crates/devflow-core/src/phase_id.rs`, with `.padded()` for `feature/phase-NN` names). Enums for closed sets: `Stage`, `Mode`, `AgentKind`, `AgentStatus`. Error enums are `<Module>Error` (`GitError`, `LockError`, `WorkflowError`, `RegistryError`, `ShipError`, `HookError`, `GsdConfigError`, `VersionError`, `RecoverError`).
+**Types:** PascalCase; newtypes for identifiers (`PhaseId` with `new`/`with_minor`, `FromStr` rejecting non-phase input, `crates/devflow-core/src/phase_id.rs`; `GateId`, `Stage`, `AgentKind`). Prefer a typed enum over strings.
 
 ## Code Style
 
 **Formatting:**
-
-- `rustfmt` defaults (no `rustfmt.toml`). Enforced by `cargo fmt --check` in `scripts/check.sh fmt`.
+- `cargo fmt --check` with default rustfmt (no `rustfmt.toml`). Edition 2024 (`Cargo.toml`). Toolchain pinned exactly in `rust-toolchain.toml` (1.97.1, clippy + rustfmt).
 
 **Linting:**
-
-- `cargo clippy --workspace --all-targets -- -D warnings` (`scripts/check.sh clippy`) — test code is linted too.
-- Workspace lints (`Cargo.toml` `[workspace.lints.clippy]`): `dbg_macro`, `todo`, `unimplemented` = warn (so fatal under `-D warnings`). Both crates opt in with `[lints] workspace = true`.
-- `clippy.toml` disallows `std::env::set_var` / `std::env::remove_var`. Scope env to the child process with `Command::env` / `env_remove` / `env_clear`. A genuine test-only exception must carry `#[expect(clippy::disallowed_methods, reason = "...")]` (not `allow`) on the smallest enclosing test item — see `crates/devflow-core/src/monitor.rs:3404`.
-- Dependency hygiene: `cargo deny check` (`deny.toml`) and `cargo machete`, via `scripts/check.sh deps` (not in `all`; tools installed by `scripts/install-dep-tools.sh`).
-
-**Shell scripts (`scripts/*.sh`, `scripts/hooks/*`):** `#!/usr/bin/env bash`, `set -euo pipefail`, a header comment explaining why the script exists, `usage()` to stderr with exit 2, and missing tools are hard errors, never skips (`scripts/check.sh`).
+- `cargo clippy --workspace --all-targets -- -D warnings` (`scripts/check.sh clippy`). Workspace lints in `Cargo.toml` `[workspace.lints.clippy]`: `dbg_macro`, `todo`, `unimplemented` = warn (so errors under `-D warnings`).
+- `clippy.toml` bans `std::env::set_var` / `remove_var` via `disallowed-methods`. Scope env to the child: `Command::env`, `env_remove`, `env_clear`. A remaining test-only mutation takes `#[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]` (see `crates/devflow-core/src/config.rs`). Use `expect`, not `allow`, so stale exceptions warn.
+- `#![allow(dead_code, reason = "...")]` is used only with a reason (`crates/devflow-cli/tests/common/mod.rs`).
+- Dependency hygiene: `scripts/check.sh deps` (cargo-deny + cargo-machete).
 
 ## Import Organization
 
-**Order (as rustfmt sorts within the block):**
+**Order:** (no tool-enforced groups; observed in `crates/devflow-core/src/gates.rs`)
+1. `crate::` imports (`use crate::phase_id::PhaseId;`)
+2. Third-party (`serde`)
+3. `std::`
+4. `tracing::{debug, info, warn}`
 
-1. External crates (`clap`, `serde`, `thiserror`, `tracing`)
-2. Workspace crate (`devflow_core::...`) / `crate::...`
-3. `std::...`
-
-Imports are explicit item paths, one `use` per path, grouped with braces when from one module (`use devflow_core::agent_result::{AgentStatus, agent_pid_path, ...}`). No glob imports in production code.
-
-**Path Aliases:** None. The CLI consumes core via `devflow-core.workspace = true`.
+CLI code imports the library as `devflow_core::...`. No path aliases. Use named imports over globs outside `use super::*;` in test modules.
 
 ## Error Handling
 
-**Patterns:**
-
-- Core: every fallible module defines its own `thiserror` enum; I/O and JSON wrapped with messages like `#[error("registry I/O failed: {0}")]` (`crates/devflow-core/src/registry.rs:37`). Parse errors for CLI values carry the valid options: `#[error("unsupported stage `{0}`; expected define, plan, code, validate, or ship")]` (`stage.rs:101`).
-- CLI: a single `pub(crate) enum CliError` in `crates/devflow-cli/src/main.rs:489` composing core errors via `#[error(transparent)] X(#[from] ...)` plus `Message(String)`. `main()` calls `run() -> Result<(), CliError>` and on error prints `error: {err}` to stderr and exits 1.
-- No `anyhow`, no `Box<dyn Error>` in signatures. Propagate with `?`; `unwrap()`/`expect()` are for tests (the high counts in `version.rs`, `monitor.rs`, `state.rs` sit in `mod tests`).
-- Never fail silently: a skipped or degraded check must print something distinguishable from a pass (principle stated repeatedly, e.g. `scripts/check.sh` `run_deps`, the "never-silent" commit checks in `agent_result.rs`).
+- Library errors: `thiserror` enums with `#[from]` for `std::io::Error` / `serde_json::Error`; each variant documented with what was or was not published (`GateError` in `crates/devflow-core/src/gates.rs`). Functions return `Result<_, XError>`.
+- No `.unwrap()` in non-test code; `.unwrap()`/`.expect("...")` are fine in tests.
+- Never fail silently: a refusal or skip prints what was expected and what blocked it (stderr or `tracing`).
+- Refusals are restrictive: one verb, one job, refuse other states.
 
 ## Logging
 
-**Framework:** `tracing` (core) + `tracing-subscriber` with `json` and `env-filter` features (CLI only).
-
-**Patterns:**
-
-- All logs go to **stderr**; stdout is reserved for agent output and machine-readable results (`crates/devflow-core/src/lib.rs` module docs).
-- `RUST_LOG` controls level (default `info`); `DEVFLOW_LOG_FORMAT=json` switches to JSON lines (`main.rs` `main`).
-- Levels: `error` fatal, `warn` recoverable/forced, `info` state transitions and git ops, `debug` command/file I/O. Import the macros by name: `use tracing::{debug, info, warn};`.
-- Structured events carry named fields (`step_entered` / `step_exited` with `phase`).
-- User-facing CLI output uses `println!`/`eprintln!` directly in `crates/devflow-cli/src` (library code does not print, except where deliberately doubling a warning to stdout, `monitor.rs:391`).
+**Framework:** `tracing` 0.1 + `tracing-subscriber`; output to stderr only, stdout reserved for results. Level via `RUST_LOG` (default info); `DEVFLOW_LOG_FORMAT=json` for JSON lines (documented in `crates/devflow-core/src/lib.rs`). Use `info!`/`warn!`/`debug!` with named fields (`phase`, step). Do not use `println!` for diagnostics.
 
 ## Comments
 
-**When to Comment:** Heavily, and about *why*. Comments cite provenance: plan IDs (`48-09`), decision IDs (`D-14`), backlog items (`999.37`), and incidents with dates. Load-bearing config lines get a comment explaining what breaks without them (`serde_json` `preserve_order` in `Cargo.toml`, `INSTA_UPDATE=no` in `scripts/check.sh`). Follow this: when adding a non-obvious guard, state the failure it prevents and its source ID.
-
-**Doc comments:** `//!` module docs at the top of every non-trivial module and test file; `///` on public items and on tests whose intent is not obvious from the name. Reference other code by backticked path/symbol.
+- Heavy rationale comments are the house style: say WHY and name the hazard (see `scripts/check.sh`, `crates/devflow-core/src/test_support.rs`). Keep existing comments.
+- `///` on public items; `//!` module docs state purpose and invariants (`crates/devflow-core/src/lib.rs`).
+- Test names and comments describe behaviour, never review rounds or finding numbers.
+- No TODO without an issue reference (`todo!` macro is linted).
 
 ## Function Design
 
-**Size:** No enforced limit; several modules are very large (`agent_result.rs` 9134 lines, `commands.rs` 7458, `pipeline_outcomes.rs` 5546; the inline `mod tests` starts at line 3499 and 3984 respectively, so roughly half or more is tests). Prefer small helpers and reuse existing idioms rather than copying them (e.g. `crate::agent::argv_basename` is reused by `test_support`).
-
-**Parameters:** Pass domain types (`PhaseId`, `Stage`, `AgentKind`, `&Path`) not raw strings. Launch configuration bundles into structs (`MonitorLaunch`).
-
-**Return Values:** `Result<T, ModuleError>`; structured types from core, formatting left to the CLI ("core returns structured types; frontends format output", `lib.rs`).
+**Size:** about 40 lines, one job. **Parameters:** typed (`PhaseId`, `Stage`, `&Path`), not strings. **Returns:** structured types from core; the CLI formats for humans/JSON.
 
 ## Module Design
 
-**Exports:** `crates/devflow-core/src/lib.rs` declares `pub mod` for each module; no re-export barrel. Test-only modules are gated: `#[cfg(test)] mod doc_check;` and `test_support` behind `#[cfg(any(test, feature = "test-support"))]`.
+**Exports:** `crates/devflow-core/src/lib.rs` declares `pub mod` for the public surface and `pub(crate)` for internals (`durable`). `devflow-core` is published on crates.io: a `pub` change is semver; prefer additive and run `cargo semver-checks` (see `CLAUDE.md`).
+- Test-only helpers sit behind `#[cfg(any(test, feature = "test-support"))]`.
+- No barrel files beyond `agents/mod.rs`.
 
-**CLI:** binary-only crate; modules declared in `main.rs` with `mod x; use x::{...};`. Test helpers are `#[cfg(test)] mod test_support;` on the `mod` item (not `#![cfg(test)]` inside), to avoid `dead_code` under `-D warnings`.
+## Docs Gate
 
-**Barrel Files:** Not used.
+Every `std::env::var("DEVFLOW_...")` literal and every `Command` variant must appear in README/ARCHITECTURE/CONTRIBUTING/OPERATIONS.md or `docs/guides/`, or in `doc-check-allowlist.toml`, in the same change (`crates/devflow-core/src/doc_check.rs`).
 
-## Commits
-
-Conventional Commits enforced by `scripts/hooks/commit-msg` (types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert, release, merge, sync; `!` for breaking; no trailing period). Hooks are installed via `git config core.hooksPath scripts/hooks`; `pre-commit` chains to any previously active hook; `pre-push` runs `scripts/check-in-container.sh all` (or `scripts/check.sh all` on its non-container path, `scripts/hooks/pre-push:217-220`).
+Commits: Conventional Commits, branches `feat/`, `fix/`, `chore/`.
 
 ---
 
-*Convention analysis: 2026-09-18*
+*Convention analysis: 2026-11-23*
