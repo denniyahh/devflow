@@ -107,6 +107,23 @@ are part of the corpus D-02 mines.
   CONTEXT.md present, no discuss gate opens. Lesson from 53.2-16: put the proof marker in content the agent must keep,
   not in a prefix it can strip.
 
+### Decisions taken during plan-phase, after research (operator answers through `devflow_ask`, 2026-11-24)
+- **D-21:** HTTP client: **`ureq`, in the CLI crate (`devflow`) only, with per-crate license exceptions in
+  `deny.toml`** for the crates that need ISC, BSD-3-Clause or CDLA-Permissive-2.0, not a global allow-list widening.
+  devflow-core gets no HTTP dependency.
+- **D-22:** **Criterion 1's `route: auto` is replaced by a threshold-0.0 control.** With the threshold at 0.0 (and the
+  pre-check threshold at 0.0) and a fake Jev that answers, a discuss or decision question is answered without a gate;
+  a blocking-human question still reaches the operator. Reword the ROADMAP criterion 1 and TRIAGE-01 text: Jev has
+  no `route` field.
+- **D-23:** **Historical event-log labels:** exclude the devflow 53.1 and 53.2 events and the wsx phase 7 events (all
+  stamped `denniyahh`, but not reliably operator-answered). Include the devflow Phase 54 events (this discuss and
+  plan run). From #343 on, classify by answerer.
+- **D-24 (Claude's call, stated to the operator):** "You decide" / delegation picks in DISCUSSION-LOG files are not
+  labels, so they are excluded. The yes/no pre-check (D-11) and the option scoring go in **one Jev request**: same
+  decision, lower cost. The thresholds are fixed before scoring, in order: first the pre-check threshold (the lowest
+  `t_pre` at which at least 95% of questions with `accept ≥ t_pre` were option-answered, n ≥ 20), then the option
+  threshold on the questions that pass it, by D-07's rule; if neither qualifies, escalate-all.
+
 ### Claude's Discretion
 - Config key and flag names, the corpus file format and its location under the user data dir, the event field names,
   the `ledger` output layout, the precedent selection method (how many, and how "relevant" is judged), the HTTP client
