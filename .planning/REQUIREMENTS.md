@@ -76,7 +76,7 @@ requirement closes a backlog entry, the entry is named; `.planning/user/V4-CUT-I
 
 ### Decision triage (TRIAGE)
 
-- [ ] **TRIAGE-01**: A calibrated decision model (Jev or Laya, chosen by a bake-off on real GSD discuss questions
+- [x] **TRIAGE-01**: A calibrated decision model (Jev or Laya, chosen by a bake-off on real GSD discuss questions
       recorded through ASK-04) scores each question's candidate answers; above the configured threshold (or a `route`
       of `auto`) DevFlow answers, otherwise the question goes to the operator policy.
 - [ ] **TRIAGE-02**: Every triaged decision is recorded in a ledger with the question, the options, the chosen answer,
@@ -148,7 +148,7 @@ Populated during roadmap creation (2026-11-08). Phase order and dependencies: RO
 | ASK-03 | Phase 53 — The Question Channel | Complete |
 | ASK-04 | Phase 53 — The Question Channel | Complete |
 | ASK-05 | Phase 53 — The Question Channel | Complete |
-| TRIAGE-01 | Phase 54 — Decision Triage | Pending |
+| TRIAGE-01 | Phase 54 — Decision Triage | Complete |
 | TRIAGE-02 | Phase 54 — Decision Triage | Pending |
 | TRIAGE-03 | Phase 54 — Decision Triage | Pending |
 | TRIAGE-04 | Phase 54 — Decision Triage | Pending |
