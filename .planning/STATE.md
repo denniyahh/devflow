@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 54
 current_phase_name: Decision Triage
 status: executing
-stopped_at: Completed 54-06-PLAN.md
-last_updated: "2026-11-25T14:02:43.293Z"
-last_activity: 2026-11-24
+stopped_at: Completed 54-07-PLAN.md
+last_updated: "2026-11-25T14:15:20.378Z"
+last_activity: 2026-11-25
 last_activity_desc: Phase 54 execution started
-state_head: 00298c1a43ba6775e5c86e819fc544dc4ddcf272
+state_head: 28d8da38f9ea01ca59a3919092da0da0aadef150
 progress:
   total_phases: 9
   completed_phases: 1
   total_plans: 121
-  completed_plans: 113
+  completed_plans: 114
   percent: 11
 ---
 
@@ -179,9 +179,9 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54 (Decision Triage) — EXECUTING
-Plan: 7 of 14
+Plan: 8 of 14
 Status: Ready to execute
-Last activity: 2026-11-24 — Phase 54 execution started
+Last activity: 2026-11-25 — Phase 54 execution started
 
 
 ## Recently Shipped
@@ -1099,6 +1099,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54]: Ledger: decided only when the last question_asked has triage.outcome decided; escalated reason is triage.reason, else triage.outcome, else not_triaged
 - [Phase 54]: Ledger: a later question_asked replaces the entry in the first ask's place, so a ledger_unwritable escalation lists as escalated with no answer key
 - [Phase 54]: TRIAGE_GATE_RESERVE is 5 s and MIN_TRIAGE_BUDGET 1 s
+- [Phase 54]: 54-07: ledger override refuses any DEVFLOW_ANSWERED_BY marker; a discarded run is matched by run_started_at == run_discarded started_at, an entry without run_started_at is never discarded
 
 ## Roadmap Evolution
 
@@ -1322,11 +1323,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54 P04 | 13min | 3 tasks | 3 files |
 | Phase 54 P05 | 12 min | 3 tasks | 5 files |
 | Phase 54 P06 | unknown | 3 tasks | 7 files |
+| Phase 54 P07 | 70min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-11-25T14:02:41.132Z
-**Stopped at:** Completed 54-06-PLAN.md
+**Last session:** 2026-11-25T14:15:18.004Z
+**Stopped at:** Completed 54-07-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
