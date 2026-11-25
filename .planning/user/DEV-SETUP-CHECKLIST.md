@@ -601,9 +601,16 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
 ## 8. Language/build tooling — [PROJECT], Rust-specific
 
 - [ ] Cargo workspace: `devflow-core` (lib) + `devflow-cli` (bin). Zero network-dependency
-  policy for the **runtime** graph only — no network crate among `[dependencies]` (serde,
-  serde_json, toml, clap, thiserror, tracing, tracing-subscriber, semver, git-conventional,
-  libc). It does **not** cover `[dev-dependencies]`: `tempfile` and, since Phase 47, `insta`
+  policy for `devflow-core`'s **runtime** graph — no network crate among its `[dependencies]`
+  (serde, serde_json, toml, clap, thiserror, tracing, tracing-subscriber, semver,
+  git-conventional, libc). Since Phase 54 (54-01, D-21) the `devflow` CLI crate, and only it,
+  depends on `ureq` 3 (`default-features = false`, feature `rustls`) for the blocking POST to
+  TypeSafe's Jev endpoint; `cargo tree -p devflow-core -e normal` must list no `ureq`, `rustls`
+  or `ring`. Its TLS stack passes `cargo deny check licenses` only through per-crate
+  `[licenses] exceptions` in `deny.toml`, the global `allow` list unchanged: `ring`,
+  `rustls-webpki` and `untrusted` (ISC), `subtle` (BSD-3-Clause), `webpki-roots`
+  (CDLA-Permissive-2.0). A new crate needing one of those licenses gets its own entry. The
+  policy does **not** cover `[dev-dependencies]`: `tempfile` and, since Phase 47, `insta`
   (the prompt-text snapshot drift guard, 47-CONTEXT.md D-14/D-15) are test-only. `cargo deny`
   with this `deny.toml` does not traverse dev-dependencies, and `cargo machete` 0.9.2 does not
   analyze them, so neither tool polices that half.
