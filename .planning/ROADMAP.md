@@ -484,11 +484,11 @@ preference; its record (corpus size, agreement with the operator's answers, cali
      `history` and `gate show`; the bake-off corpus in criterion 1 counts only operator-answered gates as the
      reference. **Control:** the same answer without the agent marker records the operator. (#343)
 
-**Plans**: 1/14 plans executed
+**Plans**: 2/14 plans executed
 **Wave 1**
 - [ ] 54-01-PLAN.md
 - [x] 54-02-PLAN.md
-- [ ] 54-03-PLAN.md
+- [x] 54-03-PLAN.md
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 54-04-PLAN.md
@@ -739,7 +739,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 52.1 | 7/7 | Complete | 2026-11-15 |
 | 52.2 | 26/26 | Complete | 2026-11-17 |
 | 53 | 14/14 | Complete | 2026-11-20 |
-| 54 | 1/14 | In Progress | — |
+| 54 | 2/14 | In Progress | — |
 | 55 | 0/? | Not started | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
