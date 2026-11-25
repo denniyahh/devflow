@@ -445,9 +445,9 @@ Plans:
 
 ### Phase 54: Decision Triage
 
-**Goal**: DevFlow answers the questions a calibrated model can answer and escalates the rest. A decision model (Jev or
-Laya, chosen by a bake-off on the real GSD discuss questions Phase 53 recorded) scores each question's candidate
-answers; above the configured threshold — or on a `route` of `auto` — DevFlow answers, otherwise the question goes to
+**Goal**: DevFlow answers the questions a calibrated model can answer and escalates the rest. A decision model (Jev
+(D-01), measured on the real GSD discuss questions Phase 53 recorded) scores each question's candidate
+answers; above the configured threshold DevFlow answers, otherwise the question goes to
 the operator policy. Every decision, decided or escalated, is in a ledger the operator can list and override, and a
 missing or failing model never auto-decides.
 **Depends on**: Phase 53 — the channel is the only way a question reaches triage, and the bake-off corpus is the
@@ -462,11 +462,13 @@ preference; its record (corpus size, agreement with the operator's answers, cali
 
   1. The bake-off record names the chosen model and the corpus it was scored on (Phase 53's recorded questions, with
      the operator's answers as the reference); in a run, a question whose top candidate scores above the configured
-     threshold, or whose `route` is `auto`, is answered by DevFlow without a gate, and one below the threshold goes to
+     threshold is answered by DevFlow without a gate, and one below the threshold goes to
      the operator policy and appears as a gate. **Control:** the same question with the threshold set above any
-     attainable probability always reaches the operator; with `route: auto` it never does. (TRIAGE-01)
-  2. Every triaged decision is in the ledger with the question, the options, the chosen answer, the probability or
-     route, and the policy that decided; the ledger lists decided and escalated entries separately. **Control:** an
+     attainable probability always reaches the operator; with the threshold and the pre-check threshold at 0.0 and
+     a model that answers, a `discuss` or `decision` question never reaches the operator, while a `blocking-human`
+     question always does. (TRIAGE-01)
+  2. Every triaged decision is in the ledger with the question, the options, the chosen answer, the probability,
+     and the policy that decided; the ledger lists decided and escalated entries separately. **Control:** an
      escalated question is listed as escalated with no chosen answer — absent, not an empty string — until the
      operator answers it. (TRIAGE-02, TRIAGE-03)
   3. The operator overrides one ledger decision from the shell, and on the agent's next launch the question is

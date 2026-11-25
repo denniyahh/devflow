@@ -76,11 +76,11 @@ requirement closes a backlog entry, the entry is named; `.planning/user/V4-CUT-I
 
 ### Decision triage (TRIAGE)
 
-- [x] **TRIAGE-01**: A calibrated decision model (Jev or Laya, chosen by a bake-off on real GSD discuss questions
-      recorded through ASK-04) scores each question's candidate answers; above the configured threshold (or a `route`
-      of `auto`) DevFlow answers, otherwise the question goes to the operator policy.
+- [x] **TRIAGE-01**: A calibrated decision model (Jev, measured on real GSD discuss questions
+      recorded through ASK-04) scores each question's candidate answers; above the configured threshold
+      DevFlow answers, otherwise the question goes to the operator policy.
 - [x] **TRIAGE-02**: Every triaged decision is recorded in a ledger with the question, the options, the chosen answer,
-      the probability or route, and the policy that decided.
+      the probability, and the policy that decided.
 - [ ] **TRIAGE-03**: The operator can list the ledger (decided vs escalated) and override one decision, which re-opens
       the question to the agent on its next launch.
 - [x] **TRIAGE-04**: An unavailable or failing model falls back to the operator policy and says so; it never
