@@ -484,7 +484,36 @@ preference; its record (corpus size, agreement with the operator's answers, cali
      `history` and `gate show`; the bake-off corpus in criterion 1 counts only operator-answered gates as the
      reference. **Control:** the same answer without the agent marker records the operator. (#343)
 
-**Plans**: TBD
+**Plans**: 0/14 plans executed
+**Wave 1**
+- [ ] 54-01-PLAN.md
+- [ ] 54-02-PLAN.md
+- [ ] 54-03-PLAN.md
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 54-04-PLAN.md
+- [ ] 54-05-PLAN.md
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 54-06-PLAN.md
+- [ ] 54-07-PLAN.md
+- [ ] 54-08-PLAN.md
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 54-09-PLAN.md
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 54-10-PLAN.md
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 54-11-PLAN.md
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 54-12-PLAN.md
+- [ ] 54-13-PLAN.md
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 54-14-PLAN.md
 **UI hint**: no
 
 ### Phase 54.1: Pause at the stage boundary (INSERTED)
@@ -708,7 +737,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 52.1 | 7/7 | Complete | 2026-11-15 |
 | 52.2 | 26/26 | Complete | 2026-11-17 |
 | 53 | 14/14 | Complete | 2026-11-20 |
-| 54 | 0/? | Not started | — |
+| 54 | 0/14 | Planned     | — |
 | 55 | 0/? | Not started | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
