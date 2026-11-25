@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: 54
 current_phase_name: Decision Triage
 status: executing
-stopped_at: Completed 54-03-PLAN.md
-last_updated: "2026-11-25T02:11:51.254Z"
+stopped_at: Completed 54-01-PLAN.md
+last_updated: "2026-11-25T02:40:22.997Z"
 last_activity: 2026-11-24
 last_activity_desc: Phase 54 execution started
-state_head: bb651397c65017f0f17d35192c680564f6c719fc
+state_head: ccef3500b7737e7db6041e1d93461e51558f1c2d
 progress:
   total_phases: 9
   completed_phases: 1
   total_plans: 121
-  completed_plans: 109
+  completed_plans: 110
   percent: 11
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54 (Decision Triage) — EXECUTING
-Plan: 3 of 14
+Plan: 4 of 14
 Status: Ready to execute
 Last activity: 2026-11-24 — Phase 54 execution started
 
@@ -1091,6 +1091,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54]: 54-02: response values echoed in a triage fallback detail are cut to 64 characters
 - [Phase 54]: 54-03: gate_*_report delegate to *_report_by(answerer: Result) so answerer refusals are testable without process env
 - [Phase 54]: 54-03: gate show sanitizes the answered-by name read from the answer file
+- [Phase 54]: 54-01: every ureq error other than a timeout maps to TransportFailure::Unreachable with its text dropped (a ureq error can name the URL)
+- [Phase 54]: 54-01: a non-2xx Jev reply is read to completion and dropped; HttpStatus keeps only the code and a fixed reason
+- [Phase 54]: 54-01: TYPESAFE_BASE_URL accepted only as https://api.typesafe.ai or http/https to 127.0.0.1, localhost or [::1], decided on parsed Uri parts; userinfo refused
 
 ## Roadmap Evolution
 
@@ -1310,11 +1313,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 53.2 P19 | 9min | 3 tasks | 4 files |
 | Phase 54 P02 | 11min | 3 tasks | 6 files |
 | Phase 54 P03 | 12min | 2 tasks | 5 files |
+| Phase 54 P01 | 26min | 3 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-11-25T02:11:49.175Z
-**Stopped at:** Completed 54-03-PLAN.md
+**Last session:** 2026-11-25T02:40:20.949Z
+**Stopped at:** Completed 54-01-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

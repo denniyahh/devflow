@@ -83,7 +83,7 @@ requirement closes a backlog entry, the entry is named; `.planning/user/V4-CUT-I
       the probability or route, and the policy that decided.
 - [ ] **TRIAGE-03**: The operator can list the ledger (decided vs escalated) and override one decision, which re-opens
       the question to the agent on its next launch.
-- [ ] **TRIAGE-04**: An unavailable or failing model falls back to the operator policy and says so; it never
+- [x] **TRIAGE-04**: An unavailable or failing model falls back to the operator policy and says so; it never
       auto-decides.
 
 ### Failover generalized (FAIL)
@@ -151,7 +151,7 @@ Populated during roadmap creation (2026-11-08). Phase order and dependencies: RO
 | TRIAGE-01 | Phase 54 — Decision Triage | Complete |
 | TRIAGE-02 | Phase 54 — Decision Triage | Pending |
 | TRIAGE-03 | Phase 54 — Decision Triage | Pending |
-| TRIAGE-04 | Phase 54 — Decision Triage | Pending |
+| TRIAGE-04 | Phase 54 — Decision Triage | Complete |
 | FAIL-01 | Phase 55 — Failover Generalized | Pending |
 | FAIL-02 | Phase 55 — Failover Generalized | Pending |
 | FAIL-03 | Phase 55 — Failover Generalized | Pending |
