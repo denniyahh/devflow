@@ -500,19 +500,21 @@ preference; its record (corpus size, agreement with the operator's answers, cali
 - [ ] 54-08-PLAN.md
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 54-09-PLAN.md
+- [ ] 54-10-PLAN.md
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 54-10-PLAN.md
+- [ ] 54-09-PLAN.md
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 54-11-PLAN.md
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 54-12-PLAN.md
-- [ ] 54-13-PLAN.md
 
 **Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 54-13-PLAN.md
+
+**Wave 9** *(blocked on Wave 8 completion)*
 - [ ] 54-14-PLAN.md
 **UI hint**: no
 
