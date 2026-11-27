@@ -5,15 +5,15 @@ titles: json
 findings:
   - id: WR-03
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "A single-option question is decided on the pre-check alone (carried forward, still open)"
   - id: WR-04
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "The recommendation reaches Jev through the question and context text (carried forward, still open)"
   - id: WR-05
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "The corpus keeps the last answer and ignores closes; the ledger keeps the first (carried forward, still open)"
   - id: IN-01
     severity: info
@@ -23,7 +23,7 @@ findings:
     severity: info
     disposition: open
     title: "The in-suite proxy control covers an explicitly configured proxy, not one read from the environment"
-open: 5
+open: 2
 total: 5
 recorded: 2026-11-27T02:04:27.031Z
 ---
@@ -32,9 +32,9 @@ recorded: 2026-11-27T02:04:27.031Z
 
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
-| WR-03 | warning | open | - |
-| WR-04 | warning | open | - |
-| WR-05 | warning | open | - |
+| WR-03 | warning | fixed | quick 261127-8qu |
+| WR-04 | warning | fixed | quick 261127-8qu |
+| WR-05 | warning | fixed | quick 261127-8qu |
 | IN-01 | info | open | - |
 | IN-02 | info | open | - |
 
