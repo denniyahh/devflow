@@ -19,3 +19,7 @@
 
 ## Exceptions and bypasses
 - **#349:** the first `devflow start` was refused as a stale build. The retry was then refused by the phase worktree the failed start had left behind. Bypass: `devflow discard --phase 54`, the step the refusal names. The third start succeeded.
+
+## Close-out: quick-fix commits outside the phase scope
+
+`scripts/cut-pr-branch.sh --phase 54` skipped the six commits of the Validate-stage `/gsd-quick` fix (WR-03/WR-04/WR-05), because their scopes do not name the phase. Bypass: recut with `--include` for a21ec05, 52b6dfc, 93a6fcd, ded79e7, f5d13d5 and 11da51d; the fidelity warning cleared. Filed as https://github.com/denniyahh/devflow/issues/360.
