@@ -1,43 +1,39 @@
 ---
 phase: 54-decision-triage
-reviewed: 2026-11-27T02:03:31Z
+reviewed: 2026-11-27T13:36:20Z
 depth: deep
-files_reviewed: 7
+files_reviewed: 5
 files_reviewed_list:
   - OPERATIONS.md
-  - crates/devflow-cli/src/triage_client.rs
-  - crates/devflow-cli/tests/common/mod.rs
+  - crates/devflow-cli/src/ask_server.rs
   - crates/devflow-cli/tests/triage_e2e.rs
-  - crates/devflow-cli/tests/triage_fallback_e2e.rs
-  - crates/devflow-core/src/test_support.rs
+  - crates/devflow-core/src/corpus.rs
   - crates/devflow-core/src/triage.rs
 findings:
   critical: 0
   warning: 3
-  info: 2
-  total: 5
+  info: 1
+  total: 4
   necessity: 0
 status: issues_found
 ---
 
-# Phase 54: Code Review Report (gap-closure re-review)
+# Phase 54: Code Review Report (WR-03/04/05 fix re-review)
 
-**Reviewed:** 2026-11-27T02:03:31Z
+**Reviewed:** 2026-11-27T13:36:20Z
 **Depth:** deep
-**Files Reviewed:** 7
+**Files Reviewed:** 5
 **Status:** issues_found
 
 ## Summary
 
-This is the gap-closure re-review after plans 54-15 and 54-16. It covers the diff `01f4103..4387c3a` over the 7 listed files, plus the code those changes call: ureq 3.5.2's config, proxy and redirect handling, the `__ask` fallback call sites, `status`'s `triage_line`, and option-id validation. I checked by inspection only. I did not build or run anything, and I did not re-run the RED and GREEN evidence that 54-15-SUMMARY.md records.
+This incremental re-review covers the diff `ebdcc02..HEAD` over the 5 listed files, plus the code it calls or feeds: `ask_server.rs`'s `triage`/`record_decision`/`emit_question_asked`, `history.rs`'s `ledger`/`apply_event`/`phase_events`, `corpus.rs`'s `read_events`/`event_label`/`precedents_for`, and `question.rs`'s option and id rules. I checked it by inspection, with one exception. I compiled a copy of `triage.rs:328-422` (`strip_recommendation` and its helpers) with `rustc` and ran it on sample inputs. A positive control (`"Recommended: b"` gives `""`) confirmed the copy works. I did not run the crate's own test suite.
 
-Prior findings this gap closure targeted:
+Prior findings this fix set targeted:
 
-- **CR-01: closed.** `post_systemone` now sets `.proxy(None)` (`triage_client.rs:163`). That replaces the `Proxy::try_from_env()` default that `Config::default` installs (`ureq-3.5.2/src/config.rs:1073`, setter at `:557`), so no environment proxy is used, for loopback or for TypeSafe. The e2e test sets `HTTP_PROXY` after `scrubbed()` removes the variables (`ask_client.rs:199-200`), and `NO_PROXY` is now scrubbed too, so the test cannot pass through a developer's exemption.
-- **WR-01: closed.** `.max_redirects(0)` (`triage_client.rs:164`) makes ureq return the 3xx without following it, and never as `TooManyRedirects` (`config.rs:261-262, 579-580`). It then becomes `HttpStatus`. This holds for every 3xx code, 307 and 308 included.
-- **WR-02: closed.** Fix (a) was applied. Every detail that `parse_jev_response` returns now names only a static path or the configured model (`triage.rs:398-487`). The other detail sources are fixed strings: `transport_fallback` and `TransportFailure`'s `Display`, the budget message, and the ledger-append message (`ask_server.rs:795, 1365, 1389`). The one question-side value left in a detail is an option id (`triage.rs:461, 509`). Validation caps option ids at 64 characters and refuses control characters (`question.rs:256-258`). The contract text at `events.rs:291-293` and `ask_server.rs:1260-1261` is now true. `status` still prints `last_detail` raw (`commands.rs:3519-3520`), but no detail source can now put a response value or an escape character into it.
-
-The gap closure left out WR-03, WR-04 and WR-05 on purpose (54-15/54-16 PLAN "out of gap scope"). I re-read the cited lines: all three are still in the code, so they are listed below under their original IDs. I did not re-check prior IN-01 to IN-07, and they are not counted here. No new Critical or Warning came from the gap-closure diff itself.
+- **WR-03: resolved.** `pre_decide` now takes the spec and returns `SingleOption` when `spec.options.len() == 1` (`triage.rs:606-608`). Validation requires at least one option (`question.rs:51, 209`), so `== 1` covers the only degenerate case. The CLI caller is updated (`ask_server.rs:1353`). Both new tests have a built-in negative control. The unit test asserts that the same scores alone would give `Decided` (`triage.rs:794-805`). The e2e test runs with `TriageToml::at(0.5)` and a fake reply of `accept = 0.5`, `a = 1.0`, which would decide without the new check, and asserts that Jev got 0 requests (`triage_e2e.rs:386-416`). No crate code matches on reason strings: `history.rs` passes `reason` through, so `single_option` reaches the ledger unchanged. `pre_decide` changed signature, but that is not a semver concern, because `triage.rs` does not exist on `origin/develop`.
+- **WR-04: resolved for the cited case, with a residual gap (see WR-01, WR-02 below).** `jev_request` now runs `question` and `context` through `strip_recommendation` (`triage.rs:269-275`). That drops a line that starts with `Recommended:` or `I recommend` and strips `(recommended…)`, `[recommended…]` and trailing `— recommended` markers. The context and question tests cover those shapes. Other common shapes still go through.
+- **WR-05: resolved.** `mine_events` keeps the first `question_answered` or `question_closed` for each `question_id` (`corpus.rs:224-226`) and uses it as the answer only when it is an answer (`corpus.rs:236-238`). That matches `history.rs::apply_event` (`history.rs:452-460`). Both read in the same `(ts, line index)` order (`corpus.rs:159`, `history.rs:97`), and question ids are fresh server-side ids (`question.rs:135, 355`), so keying across phases does not collide. Both new tests would fail on the old `insert` code. One gap remains next to this fix: the ledger collapses a re-asked question into one entry, but the corpus does not (WR-03 below).
 
 ## Structural Findings (fallow)
 
@@ -47,40 +43,43 @@ No structural pre-pass was provided.
 
 ## Warnings
 
-### WR-03: A single-option question is decided on the pre-check alone (carried forward, still open)
+### WR-01: An inline, bulleted, bold or quoted recommendation still reaches Jev
 
-**File:** `crates/devflow-core/src/triage.rs:548-562` (`pre_decide`); sum check at `triage.rs:467-473`
-**Issue:** This is unchanged since the prior review. With one option, the sum-to-1 check forces that option's probability to at least 0.99, which always clears the option threshold. `pre_decide` has no single-option case, so such a question is decided on `accept` alone.
-**Fix:** Add `EscalateReason::SingleOption`, which is additive because the enum is `#[non_exhaustive]`. Return it from `pre_decide` when `spec.options.len() == 1`. Add a test: one option and `accept = 0.5` must give `Escalated`.
+**File:** `crates/devflow-core/src/triage.rs:330-363`
+**Issue:** `is_recommendation_line` matches only when the prefix starts the trimmed line, and `strip_recommended_marker` matches only bracketed groups and a dash that follows whitespace. I ran the compiled copy of these functions on these inputs, and each one came back unchanged, so it is sent to Jev:
+- `"Which layout? Recommended: b"` (mid-line)
+- `"- Recommended: b"` (a markdown bullet; the dash is at index 0, so `trailing_recommended_dash`'s after-whitespace test fails)
+- `"**Recommended:** b"` (bold)
+- `"> Recommended: b"` (a quote)
+- `"* I recommend b"`
+- `"We recommend b."`
+- `"Recommendation: b"`
 
-### WR-04: The recommendation reaches Jev through the question and context text (carried forward, still open)
+Agents commonly format context this way, so D-10 ("Jev never sees the agent's `recommended` option") still fails in ordinary use. That biases Jev toward the agent's pick and weakens the recommendation-baseline comparison D-10 exists for. This is a Warning, not a Blocker, because the structured `recommended` field, which is the main channel, is never sent.
+**Fix:** Normalise each line before testing the prefix: strip leading list, quote and emphasis markers (`-`, `*`, `+`, `>`, `#`, digits followed by `.`/`)`, `**`, `__`). Also treat a `Recommended:`, `Recommendation:` or `(I|we) recommend` match anywhere in a line as the start of a recommendation clause, and drop from there to the end of the sentence or line. Add one test per shape listed above, each asserting that the marker is absent from `serde_json::to_string(&jev_request(..))`.
 
-**File:** `crates/devflow-core/src/triage.rs:265-268`
-**Issue:** This is unchanged. `jev_request` inserts `spec.question` and `spec.context` verbatim. `strip_recommended_marker` runs only over option labels and descriptions (`triage.rs:296-299`), so a "Recommended: b" in the context reaches Jev (D-10).
-**Fix:** Pass `question` and `context` through `strip_recommended_marker`, and also drop lines that start with `Recommended:` or `I recommend`. Add a test that puts the marker in the context and asserts it is absent from the serialized request.
+### WR-02: A precedent's question text is sent without stripping the recommendation
 
-### WR-05: The corpus keeps the last answer and ignores closes; the ledger keeps the first (carried forward, still open)
+**File:** `crates/devflow-core/src/triage.rs:316-326` (`precedent_state`); source at `crates/devflow-core/src/corpus.rs:300` and `:738`
+**Issue:** `precedent_state` strips markers from precedent options (`options_state`) but sends `precedent.question` verbatim. That text is the raw `question` of a past `question_asked` event or discussion-log block. If an earlier agent wrote "(Recommended: b)" or a `Recommended:` line into it, Jev gets that recommendation together with the operator's answer. It can then learn that the operator follows recommendations and apply that to the current question, which D-10 is meant to prevent. The WR-04 fix added `strip_recommendation` but did not apply it here, so the stripping is asymmetric: options are stripped, the question is not.
+**Fix:** In `precedent_state`, use `"question": strip_recommendation(&precedent.question)`. Add a test that builds a `Precedent` whose question holds a marker and asserts that the marker is absent from the serialized request.
 
-**File:** `crates/devflow-core/src/corpus.rs:222` (outside this review's file list; I checked only the cited line)
-**Issue:** `answers.insert(qid, event)` still lets the last `question_answered` win, and `question_closed` is never consulted. So a Jev training label can differ from what the ledger shows the operator.
-**Fix:** Use `answers.entry(qid).or_insert(event)` and treat a close as unanswered, as `history.rs` does. Add a test with an answer line after a close.
+### WR-03: The corpus yields two entries for a question re-asked after `ledger_unwritable`
+
+**File:** `crates/devflow-core/src/corpus.rs:223, 234-264`; producer at `crates/devflow-cli/src/ask_server.rs:783-796` with `:1312-1318` and `:1253`
+**Issue:** `record_decision` first appends a `question_asked` with no gate. If the following `question_answered` append fails, `triage` falls back to `LedgerUnwritable` and the gate opens, which emits a second `question_asked` with the same `question_id`. `history::ledger` handles this on purpose: "A later ask of the same question … replaces it in the first one's place" (`history.rs:375-381`). `mine_events` instead pushes every `question_asked` into `asked` (`corpus.rs:223`) and pairs each one with the same resolution. One operator answer therefore becomes two `CorpusEntry` values with the same id `events:{qid}`. The duplicate is a duplicated precedent in `precedents_for`, and it adds 2 to `n` and to the hits in the threshold and agreement calculation (`MIN_ANSWERED`, `MIN_AGREEMENT_PERCENT`, `corpus.rs:870-874`). The corpus still disagrees with the ledger, which is what WR-05 set out to fix.
+**Fix:** Collapse asks by `question_id` as the ledger does. Keep a `HashMap<&str, &Value>` of the last `question_asked` per id, in first-seen order (for example, a `Vec` of ids plus the map). Add a test with two `question_asked` lines for `q1`, the first carrying a `decided` triage object and no `gate_id`, then one operator `question_answered`, and assert `report.entries.len() == 1`.
 
 ## Info
 
-### IN-01: "Falls back as `unreachable`" is not the only outcome on a proxy-only network, and the code comment says no proxy variable is read
+### IN-01: A benign "I recommend …" line is dropped, and a question can be sent empty
 
-**File:** `OPERATIONS.md:210-213`; `crates/devflow-cli/src/triage_client.rs:7-9, 151-153`
-**Issue:** Some networks reach TypeSafe only through a proxy and silently drop direct outbound connections. There, the direct connect hangs until `timeout_global` fires and maps to `Timeout` (`triage_client.rs:190-195`), so the fallback is recorded as `timeout`, not `unreachable`. An operator who follows the doc will look for the wrong reason. Separately, `Agent::config_builder()` still runs `Proxy::try_from_env()` through `Config::default`, and `.proxy(None)` then discards the result. The variables are read but not used, so "not read" is inaccurate, although the behaviour is correct.
-**Fix:** In OPERATIONS.md, say "falls back as `unreachable` or `timeout`". In the code comments, say "not used" instead of "not read".
-
-### IN-02: The in-suite proxy control covers an explicitly configured proxy, not one read from the environment
-
-**File:** `crates/devflow-cli/src/triage_client.rs:270-295`; `crates/devflow-cli/tests/triage_e2e.rs:175-217`
-**Issue:** `an_environment_proxy_never_carries_the_jev_call` passes whenever the proxy fake gets nothing. The control that stays in the suite builds an agent with `.proxy(Some(...))`, so it proves the fake can see a proxied call. It does not prove that the spawned `devflow __ask` would honour `HTTP_PROXY` from its environment. The only evidence for that path is a single RED run at b67f004, recorded in 54-15-SUMMARY.md. If a future ureq bump stopped reading `HTTP_PROXY` (for example, lowercase-only for http as curl does), the e2e test would stay green and prove nothing.
-**Fix:** Change the unit control to build its agent with `ureq::Agent::config_builder()` and `.proxy(ureq::Proxy::try_from_env())`, with `HTTP_PROXY` set only on a spawned child. Or keep a named e2e control that runs the same flow through a test-only path without `.proxy(None)` and asserts the proxy fake records one `CONNECT`.
+**File:** `crates/devflow-core/src/triage.rs:330-340, 347-363`
+**Issue:** Any line that starts with `I recommend` is removed whole, even when it does not name an option. For example, `"I recommend reading the RFC before choosing."` gives `""` in the compiled copy. If the question itself is such a line, for example `"I recommend b; which do you pick?"`, `jev_request` sends `"question": ""` and Jev scores a question with no text.
+**Fix:** If `strip_recommendation(&spec.question)` is empty, escalate before scoring. Or strip only the recommendation clause and keep the rest of the sentence, which also helps WR-01.
 
 ---
 
-_Reviewed: 2026-11-27T02:03:31Z_
+_Reviewed: 2026-11-27T13:36:20Z_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: deep_
