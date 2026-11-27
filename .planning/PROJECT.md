@@ -37,7 +37,7 @@ decision channel through which an agent asks DevFlow a question instead of a hum
   `.planning/user/V4-CUT-INVENTORY.md`.
 - The question channel: an MCP tool any supported agent calls to ask DevFlow a question, with an answer path and the
   policy fixed to "operator via gate".
-- Decision triage: a calibrated decision model (Jev or Laya, chosen by a bake-off on real GSD discuss questions) scores
+- Decision triage: a calibrated decision model (Jev, measured on real GSD discuss questions; Laya dropped) scores
   each question, decides above a threshold, records every decision in a ledger and escalates the residue.
 - Failover generalized: any stage, rotation across agents, utilization-aware routing, a handoff prompt, the torn-line
   residuals (999.207, 999.209).
@@ -501,7 +501,7 @@ seven of the ten (#174, #204, #206, 999.115, 999.116, 999.118, #200), plus 999.1
 - [x] Subtract and stabilize (CUT, GATE, OPS) — Phase 52, complete 2026-11-11 (verification and UAT passed; unreleased: ships as 4.0.0)
 - [x] Foreground runner replaces the detached supervisor (inserted, no REQ IDs; carries 52.1's plans 09-15) — Phase 52.2, complete 2026-11-17 (verification passed 8/8; unreleased: ships as 4.0.0)
 - [ ] The question channel: an MCP ask tool with an operator-gate answer path (ASK)
-- [ ] Decision triage with a calibrated model and a decision ledger (TRIAGE)
+- [x] Decision triage with a calibrated model and a decision ledger (TRIAGE) — Phase 54, complete 2026-11-27 (verification passed 133/133; unreleased)
 - [ ] Failover generalized to any stage with rotation and utilization-aware routing (FAIL)
 
 v3.0.0's ten items were all delivered; #185 (SUPV-01) moved to Validated at its close.
@@ -647,6 +647,8 @@ close), confirming the fix. See `.planning/milestones/gsd-hygiene-ROADMAP.md`.)*
 | `devflow recover` removed; `discard` takes over orphan gate files and hold temps (operator, Phase 52.2 D-06) | Its listing duplicated `status` and its state deletion duplicated `discard` | ✓ Good |
 | One per-phase lifetime lock (`.devflow/.runner-NN`) is the only liveness signal, asked through one function by every verb; deleting or relaunching verbs also wait, bounded, for the unit to read inactive (operator, Phase 52.2 D-07; D-07a 2026-11-16) | Fixes 999.237: several liveness sources disagreed | ✓ Good |
 | `devflow-core` semver `accept-break`: the supervisor's public items are removed under 4.0.0 with no deprecated stubs (operator, 2026-11-16, Phase 52.2) | The CLI is 4.0.0-alpha.1 and unpublished; the major bump already breaks | ✓ Accepted |
+| The triage model is TypeSafe's Jev through its hosted API; Laya is dropped (Phase 54 D-01) | Laya is not realistic on the operator's hardware | ✓ Good |
+| The decision ledger is a view over `.devflow/events.jsonl`, survives `discard`, and an override is carried into the next launch's prompt (Phase 54 D-14, D-16, D-17) | One record, no second file to drift; an override must reach the agent | ✓ Good |
 
 ## Key Files
 
@@ -705,6 +707,9 @@ milestone audit (operator). 48 historical audit items acknowledged as deferred. 
 as 3.0.0; Phase 51 merged to `develop` (PR #234), 3.1.0 skipped. Core Value restated; SUPV-01, SURV-03/04
 and SUPV-03/04/05 moved to Validated (their footers had claimed it without writing the rows). Next:
 `/gsd-new-milestone` v4.0.*
+
+---
+*Last updated: 2026-11-27 after Phase 54 (Decision Triage) — 16/16 plans; verification passed 133/133. With `[triage]` switched on, DevFlow asks Jev to score each `devflow_ask` question against operator precedents and answers it only above the measured thresholds; a blocking-human or single-option question, a missing key, an unreachable or failing model, or `--no-triage` sends it to the operator, and `status` counts the fallbacks. Every decision is in a ledger (`devflow ledger`) the operator can override, which reaches the next launch's prompt; answers record who gave them (`answered_by`). Codex runs discuss inside Plan; antigravity still has no `devflow_ask` registration. Unreleased; the re-review left three warnings and one info finding open (recommendation prose shapes and precedent question text still reach Jev; a re-asked question counts twice in the corpus). Next: Phase 54.1 (Pause at the stage boundary).*
 
 ---
 *Last updated: 2026-11-23 after Phase 53.2 (wsx/UDE first-use and dogfood remediation, inserted) — 19/19 plans; verification passed 37/37 (3 overrides). With no CONTEXT.md the Plan stage runs discuss through `devflow_ask` before planning; `devflow start --reviews` and `resume --reviews` run a `--reviews` replan; `status` offers `gate answer` at a question gate, compares a run's branch with the base that run recorded and prints an ISO-8601 start time; `start` warns which `.gitignore` lines GSD's derived files need; `stop` holds the phase holder and `discard` refuses while it does (#341); `resume` after an `--until` halt enters the halted transition's target; test stubs are written through `write_executable` and the fake `systemd-run` reads a start from the runner's `READY=1`. Unreleased; two review warnings and four info findings stay open. Next: Phase 54 (Decision Triage).*

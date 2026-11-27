@@ -77,12 +77,12 @@ Phase 51 (Rate-Limit Agent Failover) closed v3.0.0 on 2026-11-08: see `.planning
 
 ## Project Reference
 
-See: `.planning/PROJECT.md` (updated 2026-11-23)
+See: `.planning/PROJECT.md` (updated 2026-11-27)
 
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54 — Decision Triage
+**Current focus:** Phase 54.1 — Pause at the stage boundary
 
 ## Operator Next Steps
 
@@ -1349,7 +1349,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 
 ## Session
 
-**Last session:** 2026-11-27T01:59:26.262Z
+**Last session:** 2026-11-27T13:54:24Z
 **Stopped at:** Phase 54 complete, ready to plan Phase 54.1
 **Resume file:** None
 
