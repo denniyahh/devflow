@@ -82,6 +82,9 @@ created: "2026-11-24"
 | 54-14-T3 | 14 | 8 | #331 | T-54-28, T-54-29 | scratch isolation | manual live spike (paid) | — (evidence in SUMMARY) | n/a | ➖ skipped (plan's not-registered branch; refusal kept, `start_refuses_an_agent_without_an_ask_registration` passes) |
 | 54-15-T1/T2 (CR-01, WR-01) | 15 | — | TRIAGE-01 | T-54-37, T-54-38 | key and precedents never sent to an environment proxy; no redirects | e2e + unit (bin) | `cargo nextest run -p devflow --test triage_e2e --no-tests=fail -E 'test(=an_environment_proxy_never_carries_the_jev_call)'` && `…--bin devflow … -E 'test(=triage_client::tests::a_redirect_is_returned_as_its_status_not_followed)'` (control: `triage_client::tests::a_configured_proxy_receives_the_call_instead_of_the_target`) | ✅ | ✅ green |
 | 54-16-T1/T2 (WR-02) | 16 | — | TRIAGE-04 | T-54-40, T-54-41 | fallback detail and status carry no response-body text | e2e + unit (core) | `cargo nextest run -p devflow --test triage_fallback_e2e --no-tests=fail -E 'test(=a_response_model_echoing_the_key_stays_out_of_the_log_and_status)'` && `…-E 'test(=a_response_choice_echoing_the_key_stays_out_of_the_log_and_status)'` (+5 `triage::tests` in plan) | ✅ | ✅ green |
+| quick-261127-8qu (WR-03) | quick | — | TRIAGE-01 | — | a single-option question always escalates | unit (core) + e2e | `cargo nextest run -p devflow-core --lib --no-tests=fail -E 'test(=triage::tests::a_single_option_question_escalates_whatever_it_scores)'` && `cargo nextest run -p devflow --test triage_e2e --no-tests=fail -E 'test(=a_single_option_question_is_never_triaged)'` | ✅ | ✅ green |
+| quick-261127-8qu (WR-04) | quick | — | TRIAGE-01 | T-54-04 | recommendation stripped from question and context before Jev | unit (core) | `…-E 'test(=triage::tests::a_recommendation_line_in_the_context_never_reaches_jev)'` && `…-E 'test(=triage::tests::a_recommended_marker_in_the_question_never_reaches_jev)'` | ✅ | ✅ green |
+| quick-261127-8qu (WR-05) | quick | — | TRIAGE-01 | T-54-10 | first answer is the label; an answer after a close is not | unit (core) | `…-E 'test(=corpus::tests::the_first_answer_is_the_label)'` && `…-E 'test(=corpus::tests::an_answer_after_a_close_is_not_a_label)'` | ✅ | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -129,4 +132,12 @@ created: "2026-11-24"
 |---|---|
 | Gaps found | 2 |
 | Resolved | 2 |
+| Escalated | 0 |
+
+## Validation Audit 2026-11-27
+
+| Metric | Count |
+|---|---|
+| Gaps found | 0 |
+| Resolved | 0 |
 | Escalated | 0 |
