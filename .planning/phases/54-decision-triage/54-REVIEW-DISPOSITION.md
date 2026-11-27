@@ -3,60 +3,41 @@ phase: 54
 review: 54-REVIEW.md
 titles: json
 findings:
-  - id: CR-01
-    severity: critical
-    disposition: open
-    title: "Environment proxies send the bearer key and precedents to a host outside the allowlist"
-  - id: WR-01
-    severity: warning
-    disposition: open
-    title: "Redirects bypass the host allowlist, and the redirect target's reply becomes the decision"
-  - id: WR-02
-    severity: warning
-    disposition: open
-    title: "Fallback `detail` carries response text, against its contract, and `status` prints it to the terminal unescaped"
   - id: WR-03
     severity: warning
     disposition: open
-    title: "A single-option question is decided on the pre-check alone"
+    title: "A single-option question is decided on the pre-check alone (carried forward, still open)"
   - id: WR-04
     severity: warning
     disposition: open
-    title: "The agent's recommendation reaches Jev through the question and context text (D-10)"
+    title: "The recommendation reaches Jev through the question and context text (carried forward, still open)"
   - id: WR-05
     severity: warning
     disposition: open
-    title: "The corpus keeps the last answer and ignores closes, while the ledger and history keep the first"
+    title: "The corpus keeps the last answer and ignores closes; the ledger keeps the first (carried forward, still open)"
   - id: IN-01
     severity: info
     disposition: open
-    title: "A partial ledger write leaves two `question_asked` lines, which the corpus mines as two entries"
+    title: "\"Falls back as `unreachable`\" is not the only outcome on a proxy-only network, and the code comment says no proxy variable is read"
   - id: IN-02
     severity: info
     disposition: open
-    title: "The triage budget ignores the hold cap"
-  - id: IN-03
-    severity: info
-    disposition: open
-    title: "The measurement's leave-one-out uses later answers as precedents"
-  - id: IN-04
-    severity: info
-    disposition: open
-    title: "An override whose `USER` is `unknown` (or marked `triage:`) is silently never delivered"
-  - id: IN-05
-    severity: info
-    disposition: open
-    title: "New public core types are exhaustive, against the crate's convention"
-  - id: IN-06
-    severity: info
-    disposition: open
-    title: "`refused_url` has a port-reuse race between parallel tests"
-  - id: IN-07
-    severity: info
-    disposition: open
-    title: "The `RequiresExistingArtifact` preflight branch is now reachable only from tests"
+    title: "The in-suite proxy control covers an explicitly configured proxy, not one read from the environment"
+open: 5
+total: 5
+recorded: 2026-11-27T02:04:27.031Z
 ---
 
-# Phase 54 review dispositions
+# Phase 54: Code Review Disposition
 
-Every finding starts `open`. A finding leaves `open` only by a recorded fix, a deferral with an issue, or an operator decision.
+| Finding | Severity | Disposition | Source |
+|---------|----------|-------------|--------|
+| WR-03 | warning | open | - |
+| WR-04 | warning | open | - |
+| WR-05 | warning | open | - |
+| IN-01 | info | open | - |
+| IN-02 | info | open | - |
+
+Dispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.
+Set `deferred` by hand and put the reason in the Source cell; both are preserved. A `|` in the reason is kept as prose and escaped on the next run.
+Re-running the gate keeps every row it can. A row the current review no longer reports is kept and its Source cell flagged, so a finding does not leave this record silently. ONE exception: when a finding id is REUSED by a different finding, the earlier decision cannot keep a row — the id is taken — and it is dropped. A RECORDED decision (anything but `open`) is named on the console when that happens; a row still at `open` is replaced silently, because `open` records no decision to lose.
