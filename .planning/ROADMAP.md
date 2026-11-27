@@ -61,7 +61,7 @@ replies (Telegram and similar) are a later milestone (REMOTE-01/02 under `REQUIR
 | 52.1 | Stabilize for Dogfooding (INSERTED) | backlog 999.221, 999.222, 999.223, 999.232, 999.224, 999.219, 999.229, 999.230, 999.231, 999.167 (no REQ IDs; plans bind to D-01..D-27) | 52 | Complete    |
 | 52.2 | Foreground Runner (INSERTED) | none (carries 52.1's D-11, D-09.1, D-09.5, D-20, D-24, D-26, D-27, D-08, D-15) | 52.1 | Complete    |
 | 53 | The Question Channel | ASK-01, ASK-02, ASK-03, ASK-04, ASK-05 | 52.2 (and through it 52.1 and 52 — the stage set must be final) | Complete    |
-| 54 | Decision Triage | TRIAGE-01, TRIAGE-02, TRIAGE-03, TRIAGE-04 | 53 (its recorded questions are the bake-off corpus) | Not started |
+| 54 | Decision Triage | TRIAGE-01, TRIAGE-02, TRIAGE-03, TRIAGE-04 | 53 (its recorded questions are the bake-off corpus) | Complete    |
 | 55 | Failover Generalized | FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06 | 52 (independent of 53-54; sequenced last) | Not started |
 
 ### Phase 52: Subtract and Stabilize
@@ -486,7 +486,7 @@ preference; its record (corpus size, agreement with the operator's answers, cali
      `history` and `gate show`; the bake-off corpus in criterion 1 counts only operator-answered gates as the
      reference. **Control:** the same answer without the agent marker records the operator. (#343)
 
-**Plans**: 16/16 plans executed
+**Plans**: 16/16 plans complete
 - [x] 54-15-PLAN.md
 - [x] 54-16-PLAN.md
 **Wave 1**
