@@ -743,7 +743,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 52.1 | 7/7 | Complete | 2026-11-15 |
 | 52.2 | 26/26 | Complete | 2026-11-17 |
 | 53 | 14/14 | Complete | 2026-11-20 |
-| 54 | 16/16 | In Progress | — |
+| 54 | 16/16 | Complete | 2026-11-27 |
 | 55 | 0/? | Not started | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
