@@ -4,7 +4,7 @@ slug: "decision-triage"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
 # audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
 status: validated
-nyquist_compliant: false
+nyquist_compliant: true
 wave_0_complete: true
 created: "2026-11-24"
 ---
@@ -80,8 +80,8 @@ created: "2026-11-24"
 | 54-14-T1 | 14 | 8 | #331 | T-54-28 | per-launch registration only | manual probe (paid) | — (evidence in SUMMARY) | n/a | ✅ green (manual; evidence in SUMMARY/BAKEOFF) |
 | 54-14-T2 | 14 | 8 | #331 | — | — | unit (core) | `…-E 'test(=agents::antigravity::tests::ask_wiring_registers_devflow_for_this_launch_only)'` (+2) | ❌ W0 | ➖ skipped (plan's not-registered branch; refusal kept, `start_refuses_an_agent_without_an_ask_registration` passes) |
 | 54-14-T3 | 14 | 8 | #331 | T-54-28, T-54-29 | scratch isolation | manual live spike (paid) | — (evidence in SUMMARY) | n/a | ➖ skipped (plan's not-registered branch; refusal kept, `start_refuses_an_agent_without_an_ask_registration` passes) |
-| 54-GAP-CR01 | 01 | — | TRIAGE-01 | T-54-01 | key and precedents never sent to an environment proxy; no redirects | unit (bin) | missing: FakeJev with HTTP_PROXY at a second fake that gets zero requests (control without `.proxy(None)`) | ❌ | ❌ MISSING (impl defect CR-01, gap-closure fix) |
-| 54-GAP-WR02 | 02/09 | — | TRIAGE-04 | T-54-18 | fallback detail and status carry no response-body text | e2e | missing: echoing endpoint (key + control sequence in `model`/`choice`) never reaches events.jsonl or status | ❌ | ❌ MISSING (impl defect WR-02, gap-closure fix) |
+| 54-15-T1/T2 (CR-01, WR-01) | 15 | — | TRIAGE-01 | T-54-37, T-54-38 | key and precedents never sent to an environment proxy; no redirects | e2e + unit (bin) | `cargo nextest run -p devflow --test triage_e2e --no-tests=fail -E 'test(=an_environment_proxy_never_carries_the_jev_call)'` && `…--bin devflow … -E 'test(=triage_client::tests::a_redirect_is_returned_as_its_status_not_followed)'` (control: `triage_client::tests::a_configured_proxy_receives_the_call_instead_of_the_target`) | ✅ | ✅ green |
+| 54-16-T1/T2 (WR-02) | 16 | — | TRIAGE-04 | T-54-40, T-54-41 | fallback detail and status carry no response-body text | e2e + unit (core) | `cargo nextest run -p devflow --test triage_fallback_e2e --no-tests=fail -E 'test(=a_response_model_echoing_the_key_stays_out_of_the_log_and_status)'` && `…-E 'test(=a_response_choice_echoing_the_key_stays_out_of_the_log_and_status)'` (+5 `triage::tests` in plan) | ✅ | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -108,12 +108,12 @@ created: "2026-11-24"
 
 - [x] All tasks have `<automated>` verify or Wave 0 dependencies
 - [x] Sampling continuity: no 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
+- [x] Wave 0 covers all MISSING references
 - [x] No watch-mode flags
-- [ ] Feedback latency < 120s
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] Feedback latency < 120s
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** partial — 2 gaps open (CR-01, WR-02); operator chose "Record as open gaps" via devflow_ask on 2026-11-26. Green status rests on the verifier's full run at 01f4103 (2153 passed); no crate changes since, and every named test was found in `cargo nextest list --workspace`.
+**Approval:** approved 2026-11-26 — CR-01/WR-01 closed by 54-15, WR-02 closed by 54-16; their named tests (incl. the configured-proxy control) re-run green at 3807310. 54-14-T2/T3 stay skipped by the plan's not-registered branch, not a coverage gap.
 
 ## Validation Audit 2026-11-26
 
@@ -121,4 +121,12 @@ created: "2026-11-24"
 |---|---|
 | Gaps found | 2 |
 | Resolved | 0 |
+| Escalated | 0 |
+
+## Validation Audit 2026-11-27
+
+| Metric | Count |
+|---|---|
+| Gaps found | 2 |
+| Resolved | 2 |
 | Escalated | 0 |
