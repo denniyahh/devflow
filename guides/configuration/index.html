@@ -859,6 +859,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#decision-triage-triage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decision triage ([triage])
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#devflow-start-flags" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -973,6 +984,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#decision-triage-triage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Decision triage ([triage])
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#devflow-start-flags" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1050,6 +1072,74 @@ its value, <code>devflow resume</code> does not read it, and no environment vari
 it. A key that names no agent, or a <code>devflow.toml</code> that does not
 parse, still refuses <code>devflow start</code> even when <code>--fallback-agent</code> is given. See
 OPERATIONS.md's rate-limit failover section for what the fallback does.</p>
+<h2 id="decision-triage-triage">Decision triage (<code>[triage]</code>)<a class="headerlink" href="#decision-triage-triage" title="Permanent link">&para;</a></h2>
+<p>Decision triage asks TypeSafe's Jev model whether a question an agent asks
+can be answered the way you answered earlier ones, and answers it when both
+scores reach their thresholds; every other question waits for you as before.
+It is off unless <code>devflow.toml</code> turns it on:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">[triage]</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">enabled</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">threshold</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.9</span><span class="w">            </span><span class="c1"># least probability of the chosen option that decides</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="n">pre_check_threshold</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">0.7</span><span class="w">  </span><span class="c1"># least probability that you would take an offered option at all</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="n">model</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"jev-1.14.0"</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="n">timeout_secs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">10</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="n">exclude_label_phases</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="mi">51</span><span class="p">,</span><span class="w"> </span><span class="s2">"52.1"</span><span class="p">]</span>
+</code></pre></div>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>enabled</code></td>
+<td><code>false</code></td>
+<td>Whether triage runs. No <code>[triage]</code> table, or no <code>enabled</code> key, means off</td>
+</tr>
+<tr>
+<td><code>threshold</code></td>
+<td>0.92</td>
+<td>A question is decided only when the chosen option's probability is at least this value</td>
+</tr>
+<tr>
+<td><code>pre_check_threshold</code></td>
+<td>0.37</td>
+<td>...and the probability that you would accept an offered option as offered is at least this value</td>
+</tr>
+<tr>
+<td><code>model</code></td>
+<td><code>jev-1.14.0</code></td>
+<td>The versioned model id sent; a response from any other model is not used</td>
+</tr>
+<tr>
+<td><code>timeout_secs</code></td>
+<td>10</td>
+<td>How long one triage request may take</td>
+</tr>
+<tr>
+<td><code>exclude_label_phases</code></td>
+<td>empty</td>
+<td>Phases whose recorded answers are not used as examples of how you answer</td>
+</tr>
+</tbody>
+</table>
+<p>Both comparisons are "at least": a score equal to its threshold decides. The
+defaults are the values the Phase 54 measurement on the operator's own answers
+chose (<code>.planning/phases/54-decision-triage/54-BAKEOFF.md</code>).
+A <code>blocking-human</code> question always goes to you, whatever the thresholds.</p>
+<p>Triage fails safe. A threshold that is not a number in [0, 1], a <code>model</code> that
+is not a non-empty string, or an <code>exclude_label_phases</code> entry that is not a
+phase id makes triage escalate every question; an <code>enabled</code> that is not
+<code>true</code> or <code>false</code>, or a <code>devflow.toml</code> that does not parse, turns triage off;
+a bad <code>timeout_secs</code> uses the default. Each case writes a <code>warning:</code> line
+naming the key. An unknown key in <code>[triage]</code> is ignored with a warning.</p>
+<p>Example answers are read only from this file's exclusions. In the edit that
+sets <code>enabled = true</code>, also list in <code>exclude_label_phases</code> every phase whose
+recorded answers were not yours (answered by an agent or a default), so they
+are never used as evidence of how you answer.</p>
 <h2 id="devflow-start-flags"><code>devflow start</code> flags<a class="headerlink" href="#devflow-start-flags" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -1085,7 +1175,7 @@ OPERATIONS.md's rate-limit failover section for what the fallback does.</p>
 refuses, naming <code>devflow discard --phase N</code>, which lists what it removes first and
 refuses a branch with commits not merged into the base unless you name it; the
 refusal over an incomplete run also names <code>devflow resume --phase N</code>.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>devflow<span class="w"> </span>start<span class="w"> </span>--phase<span class="w"> </span><span class="m">3</span><span class="w"> </span>--agent<span class="w"> </span>claude<span class="w"> </span>--mode<span class="w"> </span>auto
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>devflow<span class="w"> </span>start<span class="w"> </span>--phase<span class="w"> </span><span class="m">3</span><span class="w"> </span>--agent<span class="w"> </span>claude<span class="w"> </span>--mode<span class="w"> </span>auto
 </code></pre></div>
 <h2 id="environment-variables">Environment variables<a class="headerlink" href="#environment-variables" title="Permanent link">&para;</a></h2>
 <p>Runtime behavior — gate notifications, timeouts, and logging — is tuned via
