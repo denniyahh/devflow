@@ -1,5 +1,35 @@
 # Changelog
 
+## 4.0.0-alpha.3 — 2026-11-29
+
+The third pre-release of the v4.0 line, carrying Phase 54 and the #352 idle-timeout fix. DevFlow can now answer a
+question gate itself when the operator's recorded answers settle it, and a run is no longer killed for separate long
+silences while its subagents work.
+
+### Added
+
+- Phase 54, decision triage (off by default; a `[triage]` table in `devflow.toml` turns it on): a question an agent
+  asks through `devflow_ask` is scored by TypeSafe's System One model against the operator's past answers. It is
+  answered only when both thresholds are met (pre-check 0.37, option 0.92, measured over 338 recorded answers);
+  anything else, including every failure, goes to the operator's gate as before. The key is read from
+  `TYPESAFE_API_KEY`, sent only to the TypeSafe host or loopback, with no proxy and no redirects
+- Phase 54: `devflow ledger N` lists a phase's questions and how each was answered; `devflow ledger override`
+  replaces one answer, and the new answer reaches the agent at its next launch. `--no-triage` on `start` and `resume` turns triage off for a run
+- Phase 54: each gate answer records who answered (the operator, `agent:<name>` via `DEVFLOW_ANSWERED_BY`, or
+  triage); `devflow status` prints a triage line for a project with a `[triage]` table
+- Phase 54: codex's Plan stage runs discuss through `devflow_ask`; Antigravity still refuses it (no per-launch MCP
+  registration, #353)
+
+### Fixed
+
+- The idle timeout's extension while a background task is open bounded the whole stage's silence instead of one
+  silence, so separate long subagent tool calls added up to a kill (#352). The count now resets on every stream line.
+  The Claude and Antigravity default idle timeout is raised from 120 s to 900 s as a stopgap until per-class budgets
+  land (#362); the 120 s floor is unchanged
+- `devflow discard` records `run_discarded` before it removes anything, and keeps the event log
+
+`cargo semver-checks` against 4.0.0-alpha.2: no semver update required (202 checks pass).
+
 ## 4.0.0-alpha.2 — 2026-11-23
 
 The second pre-release of the v4.0 line, collecting Phases 53 through 53.2. An agent running under DevFlow now asks
