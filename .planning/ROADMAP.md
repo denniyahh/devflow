@@ -526,18 +526,20 @@ preference; its record (corpus size, agreement with the operator's answers, cali
 
 **Goal:** `devflow pause --phase N` stops a live run at the next stage boundary instead of mid-stage, so a planned
 break or reboot loses no in-flight work and `devflow resume` continues from the next stage without rerunning the
-paused one. A flag runs `/gsd-pause-work` non-interactively at the boundary before the stop (operator 2026-11-23:
-anyone who wants it interactive runs the command themselves). Optional, decided at discuss: resume automatically
-after a reboot through a one-shot user unit (dropped if a spike shows it fragile).
+paused one. Scope cut (operator 2026-11-29): the `/gsd-pause-work` handoff flag and automatic resume after a
+reboot are out of this phase (GitHub issues filed for each).
 **Requirements**: GitHub issues #342 (operator 2026-11-23) and #363 (operator 2026-11-28)
 **Success Criteria** (what must be TRUE):
 
   1. A pause issued mid-stage lets that stage finish, then the run stops with `stop_reason` paused; `resume` launches
      the next stage, not the paused one, as the event log records. **Control:** `devflow stop` at the same point
      still ends the stage mid-run.
-  2. A pause on a run waiting at a gate, or on a run that is not live, refuses or says what it did, in one line.
-  3. With the pause-work flag, a committed `.continue-here.md` exists at the boundary and no question was asked.
-     **Control:** without the flag, no handoff file is written.
+  2. A pause on a run waiting at a gate between stages stops the run there with `stop_reason` paused. A pause while
+     a stage waits on a mid-stage `devflow_ask` question is accepted and takes effect when that stage finishes, and
+     says so in one line. A pause on a run that is not live is refused in one line. **Control:** the same mid-stage
+     pause on a run with no open question stops at the same boundary.
+  3. A paused run whose lock holders are gone (as after a reboot) resumes at the next stage; tested by releasing the
+     locks in a fixture, not by a real reboot. **Control:** a run whose lock holder is still alive is refused as live.
   4. A commit that leaves a phase's `## Progress` row not Complete while that phase's VERIFICATION.md is `passed` is
      refused, naming the phase (#363). **Control:** the same commit with the row Complete passes.
 **Depends on:** Phase 54
