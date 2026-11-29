@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: 54
-current_phase_name: Decision Triage
+current_phase: "54.1"
+current_phase_name: Pause at the stage boundary
 status: planning
-stopped_at: Phase 53.2 complete, ready to plan Phase 54
-last_updated: "2026-11-23T20:01:59.036Z"
-last_activity: 2026-11-23
-last_activity_desc: Phase 53.2 complete, transitioned to Phase 54
-state_head: 9b8e8fc50f75eef6a091ea18c275bbe4dd134282
+stopped_at: Phase 54 complete, ready to plan Phase 54.1
+last_updated: "2026-11-28T14:18:55.779Z"
+last_activity: 2026-11-28
+last_activity_desc: Phase 54 complete, transitioned to Phase 54.1
+state_head: 01ce639b31f901719e751a3e6df466dfebfe5661
 progress:
   total_phases: 9
   completed_phases: 1
-  total_plans: 107
-  completed_plans: 107
+  total_plans: 123
+  completed_plans: 123
   percent: 11
 ---
 
@@ -77,12 +77,12 @@ Phase 51 (Rate-Limit Agent Failover) closed v3.0.0 on 2026-11-08: see `.planning
 
 ## Project Reference
 
-See: `.planning/PROJECT.md` (updated 2026-11-23)
+See: `.planning/PROJECT.md` (updated 2026-11-27)
 
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54 — Decision Triage
+**Current focus:** Phase 54.1 — Pause at the stage boundary
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54 — Decision Triage
+Phase: 54.1 — Pause at the stage boundary
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-11-23
+Last activity: 2026-11-28
 
 
 ## Recently Shipped
@@ -700,6 +700,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261120-89i | Mark 53-UAT complete (3/3 passed) and 53-VERIFICATION passed with UAT citations | 2026-11-20 | f71d9ec | [261120-89i-update-53-uat-md-status-summary-counts-a](./quick/261120-89i-update-53-uat-md-status-summary-counts-a/) |
 | 261123-bv2 | Fix #341 by option B: discard refuses while stop holds the phase holder; rewrite the straggler service_e2e test, add service suite to final gate | 2026-11-23 | 921fca6 | [261123-bv2-fix-341-by-option-b-discard-refuses-whil](./quick/261123-bv2-fix-341-by-option-b-discard-refuses-whil/) |
 | 261123-fp8 | Fix the Phase 53.2 external code review findings (VERDICTS.md, operator 2026-11-23) | 2026-11-23 | 56f2eac | [261123-fp8-fix-the-phase-53-2-external-code-review-](./quick/261123-fp8-fix-the-phase-53-2-external-code-review-/) |
+| 261127-8qu | Fix 54-REVIEW warnings WR-03, WR-04, WR-05 | 2026-11-27 | b9bcdd6 | [261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05](./quick/261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05/) |
 
 ## Decisions
 
@@ -1087,6 +1088,32 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 53.2]: 53.2-18: #337 replaces D-14's readiness clause; the fake systemd-run reads a start only from the runner's READY=1 on a per-launch NOTIFY_SOCKET listener, not from a held runner lock in /proc fdinfo
 - [Phase 53.2]: 53.2-19: a failed resume launch whose state changed since resume committed it is kept with its reviews pass; the --until plan halt is restored only over the untouched state (#338 WR-01)
 - [Phase 53.2]: 53.2-19: the #285 warning probes check-ignore --no-index and gives git rm --cached advice for tracked GSD derived files under a separate header (#338 WR-02)
+- [Phase 54]: 54-02: recommendation markers are also stripped from precedent options sent to Jev (D-10)
+- [Phase 54]: 54-02: response values echoed in a triage fallback detail are cut to 64 characters
+- [Phase 54]: 54-03: gate_*_report delegate to *_report_by(answerer: Result) so answerer refusals are testable without process env
+- [Phase 54]: 54-03: gate show sanitizes the answered-by name read from the answer file
+- [Phase 54]: 54-01: every ureq error other than a timeout maps to TransportFailure::Unreachable with its text dropped (a ureq error can name the URL)
+- [Phase 54]: 54-01: a non-2xx Jev reply is read to completion and dropped; HttpStatus keeps only the code and a fixed reason
+- [Phase 54]: 54-01: TYPESAFE_BASE_URL accepted only as https://api.typesafe.ai or http/https to 127.0.0.1, localhost or [::1], decided on parsed Uri parts; userinfo refused
+- [Phase 54]: 54-04: a corpus label is the last operator-kind override, else an operator-kind answer; D-23 phase exclusion drops event-log labels only
+- [Phase 54]: 54-04: precedent budget is measured on the Jev wire form; selection stops at the first precedent that would pass 24,000 chars
+- [Phase 54]: Ledger: decided only when the last question_asked has triage.outcome decided; escalated reason is triage.reason, else triage.outcome, else not_triaged
+- [Phase 54]: Ledger: a later question_asked replaces the entry in the first ask's place, so a ledger_unwritable escalation lists as escalated with no answer key
+- [Phase 54]: TRIAGE_GATE_RESERVE is 5 s and MIN_TRIAGE_BUDGET 1 s
+- [Phase 54]: 54-07: ledger override refuses any DEVFLOW_ANSWERED_BY marker; a discarded run is matched by run_started_at == run_discarded started_at, an entry without run_started_at is never discarded
+- [Phase 54]: 54-08: an override without an override_id, a readable answer or an operator overridden_by is not pending; delivery is recorded by id only after the agent ran
+- [Phase 54]: 54-10: --no-triage refusal order on resume: devflow.toml not enabling triage is named before 'already off'
+- [Phase 54]: 54-09: status triage_line takes Option<&TriageConfig>; None means devflow.toml has no [triage] table, read with toml in the CLI so devflow-core's API is unchanged
+- [Phase 54]: 54-11: a blocking-human entry is written to scores.jsonl unscored so choose_thresholds counts it from the list it decides on
+- [Phase 54]: 54-11: the option rule reads agreement from the operator's answer against Jev's pick, so an own-words answer is always a miss
+- [Phase 54]: 54-11: an --exclude naming no --project is refused before any request
+- [Phase 54]: Phase 54 ships triage defaults pre-check 0.37 and option 0.92 on jev-1.14.0, measured on 338 operator answers across seven projects; agreement 99/104 (95.2%) beats the recommendation baseline 8/9 (88.9%) on the same answered set, so the D-10 operator decision was not triggered
+- [Phase 54]: Codex Plan takes the in-Plan discuss route (#330, D-20), proved live; RequiresExistingArtifact stays with no production driver
+- [Phase 54]: Codex forwards the triage key by name via mcp_servers.devflow.env_vars; live scores show the key reaches __ask for codex, claude and pi
+- [Phase 54]: agy --settings cannot register MCP servers; antigravity keeps its refusal; ACP route filed as #353
+- [Phase 54]: 54-15: Jev call ignores proxy env vars for every base URL (operator answer all); proxy-only networks fall back as unreachable
+- [Phase 54]: 54-15: a 3xx from the Jev endpoint is returned as HttpStatus, never followed (WR-01)
+- [Phase 54]: 54-16: WR-02 closed at the source; Jev fallback details name only the field path and a fixed problem, never a response value
 
 ## Roadmap Evolution
 
@@ -1304,11 +1331,26 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 53.2 P17 | 10 min | 2 tasks | 5 files |
 | Phase 53.2 P18 | 11 min | 2 tasks | 2 files |
 | Phase 53.2 P19 | 9min | 3 tasks | 4 files |
+| Phase 54 P02 | 11min | 3 tasks | 6 files |
+| Phase 54 P03 | 12min | 2 tasks | 5 files |
+| Phase 54 P01 | 26min | 3 tasks | 8 files |
+| Phase 54 P04 | 13min | 3 tasks | 3 files |
+| Phase 54 P05 | 12 min | 3 tasks | 5 files |
+| Phase 54 P06 | unknown | 3 tasks | 7 files |
+| Phase 54 P07 | 70min | 3 tasks | 4 files |
+| Phase 54 P08 | 11min | 3 tasks | 11 files |
+| Phase 54 P10 | 11min | 2 tasks | 5 files |
+| Phase 54 P09 | 20min | 3 tasks | 6 files |
+| Phase 54 P11 | 24min | 3 tasks | 10 files |
+| Phase 54 P12 | 6 min | 2 tasks | 4 files |
+| Phase 54 P13 | 25 min | 3 tasks | 6 files |
+| Phase 54 P15 | 12min | 2 tasks | 5 files |
+| Phase 54 P16 | 11m | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-11-23T09:28:46.658Z
-**Stopped at:** Phase 53.2 complete, ready to plan Phase 54
+**Last session:** 2026-11-27T13:54:24Z
+**Stopped at:** Phase 54 complete, ready to plan Phase 54.1
 **Resume file:** None
 
 ## Operator Next Steps

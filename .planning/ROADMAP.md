@@ -61,7 +61,7 @@ replies (Telegram and similar) are a later milestone (REMOTE-01/02 under `REQUIR
 | 52.1 | Stabilize for Dogfooding (INSERTED) | backlog 999.221, 999.222, 999.223, 999.232, 999.224, 999.219, 999.229, 999.230, 999.231, 999.167 (no REQ IDs; plans bind to D-01..D-27) | 52 | Complete    |
 | 52.2 | Foreground Runner (INSERTED) | none (carries 52.1's D-11, D-09.1, D-09.5, D-20, D-24, D-26, D-27, D-08, D-15) | 52.1 | Complete    |
 | 53 | The Question Channel | ASK-01, ASK-02, ASK-03, ASK-04, ASK-05 | 52.2 (and through it 52.1 and 52 — the stage set must be final) | Complete    |
-| 54 | Decision Triage | TRIAGE-01, TRIAGE-02, TRIAGE-03, TRIAGE-04 | 53 (its recorded questions are the bake-off corpus) | Not started |
+| 54 | Decision Triage | TRIAGE-01, TRIAGE-02, TRIAGE-03, TRIAGE-04 | 53 (its recorded questions are the bake-off corpus) | Complete    |
 | 55 | Failover Generalized | FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06 | 52 (independent of 53-54; sequenced last) | Not started |
 
 ### Phase 52: Subtract and Stabilize
@@ -445,9 +445,9 @@ Plans:
 
 ### Phase 54: Decision Triage
 
-**Goal**: DevFlow answers the questions a calibrated model can answer and escalates the rest. A decision model (Jev or
-Laya, chosen by a bake-off on the real GSD discuss questions Phase 53 recorded) scores each question's candidate
-answers; above the configured threshold — or on a `route` of `auto` — DevFlow answers, otherwise the question goes to
+**Goal**: DevFlow answers the questions a calibrated model can answer and escalates the rest. A decision model (Jev
+(D-01), measured on the real GSD discuss questions Phase 53 recorded) scores each question's candidate
+answers; above the configured threshold DevFlow answers, otherwise the question goes to
 the operator policy. Every decision, decided or escalated, is in a ledger the operator can list and override, and a
 missing or failing model never auto-decides.
 **Depends on**: Phase 53 — the channel is the only way a question reaches triage, and the bake-off corpus is the
@@ -462,11 +462,13 @@ preference; its record (corpus size, agreement with the operator's answers, cali
 
   1. The bake-off record names the chosen model and the corpus it was scored on (Phase 53's recorded questions, with
      the operator's answers as the reference); in a run, a question whose top candidate scores above the configured
-     threshold, or whose `route` is `auto`, is answered by DevFlow without a gate, and one below the threshold goes to
+     threshold is answered by DevFlow without a gate, and one below the threshold goes to
      the operator policy and appears as a gate. **Control:** the same question with the threshold set above any
-     attainable probability always reaches the operator; with `route: auto` it never does. (TRIAGE-01)
-  2. Every triaged decision is in the ledger with the question, the options, the chosen answer, the probability or
-     route, and the policy that decided; the ledger lists decided and escalated entries separately. **Control:** an
+     attainable probability always reaches the operator; with the threshold and the pre-check threshold at 0.0 and
+     a model that answers, a `discuss` or `decision` question never reaches the operator, while a `blocking-human`
+     question always does. (TRIAGE-01)
+  2. Every triaged decision is in the ledger with the question, the options, the chosen answer, the probability,
+     and the policy that decided; the ledger lists decided and escalated entries separately. **Control:** an
      escalated question is listed as escalated with no chosen answer — absent, not an empty string — until the
      operator answers it. (TRIAGE-02, TRIAGE-03)
   3. The operator overrides one ledger decision from the shell, and on the agent's next launch the question is
@@ -484,7 +486,40 @@ preference; its record (corpus size, agreement with the operator's answers, cali
      `history` and `gate show`; the bake-off corpus in criterion 1 counts only operator-answered gates as the
      reference. **Control:** the same answer without the agent marker records the operator. (#343)
 
-**Plans**: TBD
+**Plans**: 16/16 plans complete
+- [x] 54-15-PLAN.md
+- [x] 54-16-PLAN.md
+**Wave 1**
+- [x] 54-01-PLAN.md
+- [x] 54-02-PLAN.md
+- [x] 54-03-PLAN.md
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 54-04-PLAN.md
+- [x] 54-05-PLAN.md
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 54-06-PLAN.md
+- [x] 54-07-PLAN.md
+- [x] 54-08-PLAN.md
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 54-10-PLAN.md
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 54-09-PLAN.md
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 54-11-PLAN.md
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 54-12-PLAN.md
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 54-13-PLAN.md
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 54-14-PLAN.md
 **UI hint**: no
 
 ### Phase 54.1: Pause at the stage boundary (INSERTED)
@@ -708,7 +743,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 52.1 | 7/7 | Complete | 2026-11-15 |
 | 52.2 | 26/26 | Complete | 2026-11-17 |
 | 53 | 14/14 | Complete | 2026-11-20 |
-| 54 | 0/? | Not started | — |
+| 54 | 16/16 | Complete | 2026-11-27 |
 | 55 | 0/? | Not started | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |

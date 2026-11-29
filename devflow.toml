@@ -6,3 +6,9 @@ base_branch = "workspace/denniyahh"
 # Standing Code-stage rate-limit fallback (operator, 2026-11-20): pi, which runs
 # its own default model (litellm/deepseek-flash, from ~/.pi/agent/settings.json).
 fallback_agent = "pi"
+
+# Decision triage (Phase 54). `enabled` is left absent, so triage stays off
+# (D-09). Phases 53.1 and 53.2 are not used as examples of how the operator
+# answers (D-23).
+[triage]
+exclude_label_phases = ["53.1", "53.2"]
