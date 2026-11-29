@@ -57,9 +57,10 @@ pub enum MonitorError {
 ///
 /// Raised from the 120s floor to 900s as a stopgap for #352. A tool call inside a
 /// subagent writes nothing to the parent's stream; a 197s subagent Bash call was
-/// measured fully silent. The per-stage extension budget
-/// ([`MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN`]) was spent by four such calls in the
-/// Phase 54 Code stage, and the next one was killed. Antigravity is silent for the
+/// measured fully silent. The extension budget
+/// ([`MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN`]), then counted per stage, was spent by
+/// four such calls in the Phase 54 Code stage, and the next one was killed; it now
+/// resets on every line. Antigravity is silent for the
 /// whole of a tool call (201s for a 200s shell command, antigravity-cli 1.5.16) and
 /// opens no task, so it gets no extension at all. The floor itself is unchanged:
 /// a configured value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
@@ -113,9 +114,10 @@ pub const IDLE_TIMEOUT_FLOOR_SECS: u64 = 120;
 
 /// How many consecutive idle windows the monitor will wait through while a
 /// background task is known to be outstanding, before treating the silence as
-/// a hang after all.
+/// a hang after all. The count resets on every stream line, so it bounds one
+/// continuous silence, not the stage's total (#352).
 ///
-/// At the 120s default this is a 20-minute ceiling that applies ONLY when the
+/// At the 120s floor this is a 20-minute ceiling that applies ONLY when the
 /// stream has told us work is in flight; a stage with no open task is still
 /// judged on the first window. The bound exists because an open task is not
 /// proof of progress — a wedged subagent never reports a terminal status, and
@@ -910,6 +912,9 @@ fn drive_stream_io(
         match event_rx.recv_timeout(idle_timeout) {
             Ok(StreamEvent::Line(line)) => {
                 silence_started = Instant::now();
+                // A line ends the silence, so the extension cap bounds one
+                // continuous silence, never the stage's total (#352).
+                idle_extensions = 0;
                 if close_signalled {
                     continue;
                 }
@@ -2787,6 +2792,79 @@ exit 0
             crate::agent_result::idle_timeout_path(root, phase).exists(),
             "silence with no outstanding work must still be recorded as a hang; \
              if this never fires, the idle guard has been removed, not fixed"
+        );
+    }
+
+    /// The idle window used by the extension-budget tests: short, so a test
+    /// can spend more extensions than the cap allows in a few seconds.
+    const SHORT_IDLE_WINDOW: Duration = Duration::from_millis(200);
+
+    /// Build a stub that opens a background task, then goes silent
+    /// `silences` times for `silence_secs` each, with one progress line
+    /// between silences, before closing the task and reporting.
+    fn separated_silences_stub(silences: u32, silence_secs: &str) -> String {
+        let pauses = (0..silences)
+            .map(|_| format!("sleep {silence_secs}\nprintf '%s\\n' '{REAL_TASK_PROGRESS}'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{REAL_TASK_STARTED}'
+{pauses}
+printf '%s\n' '{REAL_TASK_UPDATED_TERMINAL}'
+printf '%s\n' '{RESULT_WITH_MARKER}'
+exit 0
+"#
+        )
+    }
+
+    fn supervise_with_short_window(root: &Path, phase: PhaseId, script: String) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            SHORT_IDLE_WINDOW,
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Claude,
+        );
+    }
+
+    /// The extension cap bounds one continuous silence, not the stage. Eight
+    /// silences of two windows each spend 16 extensions in total, over the
+    /// cap of 10, but each one alone is well under it, and a line arrives
+    /// between them, so none may be read as a hang (#352).
+    #[test]
+    fn separated_silences_with_a_task_open_do_not_add_up_to_a_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(53);
+        supervise_with_short_window(root, phase, separated_silences_stub(8, "0.5"));
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "separate silences, each under the extension cap, were added up into an \
+             idle-timeout kill: the extension count was not reset when a line arrived"
+        );
+    }
+
+    /// Control for the reset: one continuous silence past the cap, with the
+    /// task still open, must still be recorded as a hang.
+    #[test]
+    fn one_continuous_silence_past_the_extension_cap_is_still_a_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(54);
+        supervise_with_short_window(root, phase, separated_silences_stub(1, "3"));
+        assert!(
+            crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "a single silence of 15 idle windows with a task open was not recorded as \
+             a hang: the extension cap no longer bounds a continuous silence"
         );
     }
 
