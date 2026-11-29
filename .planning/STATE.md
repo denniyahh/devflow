@@ -6,9 +6,9 @@ current_phase: "54.1"
 current_phase_name: Pause at the stage boundary
 status: planning
 stopped_at: Phase 54 complete, ready to plan Phase 54.1
-last_updated: "2026-11-29T13:46:59.387Z"
+last_updated: "2026-11-29T21:04:27.208Z"
 last_activity: 2026-11-28
-state_head: d61cbd6432b0258ff4ff8ac2167b8999370ea822
+state_head: 3acbcd619fb60578ec5083c991269530df60a437
 progress:
   total_phases: 10
   completed_phases: 1
@@ -1383,3 +1383,4 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.1 edited: edited fields: requirements, success_criteria (#363)
 - Phase 54.2 inserted after Phase 54.1: Per-class idle budgets (GitHub #362), operator 2026-11-29
 - Phase 54.1 edited: edited fields: goal, success_criteria (handoff flag and reboot auto-resume cut, gate cases pinned; operator 2026-11-29)
+- Phase 54.1 edited: success criterion 4 retargeted: #363 as a repo pre-commit hook that sees the runner commit (operator 2026-11-29)

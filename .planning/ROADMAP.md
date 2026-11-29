@@ -528,7 +528,7 @@ preference; its record (corpus size, agreement with the operator's answers, cali
 break or reboot loses no in-flight work and `devflow resume` continues from the next stage without rerunning the
 paused one. Scope cut (operator 2026-11-29): the `/gsd-pause-work` handoff flag and automatic resume after a
 reboot are out of this phase (GitHub issues filed for each).
-**Requirements**: GitHub issues #342 (operator 2026-11-23) and #363 (operator 2026-11-28)
+**Requirements**: GitHub issues #342 (operator 2026-11-23) and #363 (operator 2026-11-28; retargeted to a repo hook 2026-11-29)
 **Success Criteria** (what must be TRUE):
 
   1. A pause issued mid-stage lets that stage finish, then the run stops with `stop_reason` paused; `resume` launches
@@ -540,8 +540,11 @@ reboot are out of this phase (GitHub issues filed for each).
      pause on a run with no open question stops at the same boundary.
   3. A paused run whose lock holders are gone (as after a reboot) resumes at the next stage; tested by releasing the
      locks in a fixture, not by a real reboot. **Control:** a run whose lock holder is still alive is refused as live.
-  4. A commit that leaves a phase's `## Progress` row not Complete while that phase's VERIFICATION.md is `passed` is
-     refused, naming the phase (#363). **Control:** the same commit with the row Complete passes.
+  4. A repo pre-commit hook (`scripts/hooks/pre-commit.d/`) refuses a commit that leaves a phase's `## Progress` row
+     not Complete while that phase's VERIFICATION.md is `passed`, naming the phase, whoever makes the commit: DevFlow's
+     own completion commit (`commit_completion` through `gsd-tools query commit`) included. Must trip: the
+     ROADMAP.md and 54-VERIFICATION.md of commit 3807310. **Control:** the same commit with the row Complete passes,
+     and a phase In Progress with no VERIFICATION.md passes. (#363)
 **Depends on:** Phase 54
 **Plans:** 0 plans
 
