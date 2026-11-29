@@ -529,7 +529,7 @@ break or reboot loses no in-flight work and `devflow resume` continues from the 
 paused one. A flag runs `/gsd-pause-work` non-interactively at the boundary before the stop (operator 2026-11-23:
 anyone who wants it interactive runs the command themselves). Optional, decided at discuss: resume automatically
 after a reboot through a one-shot user unit (dropped if a spike shows it fragile).
-**Requirements**: GitHub issue #342 (operator 2026-11-23)
+**Requirements**: GitHub issues #342 (operator 2026-11-23) and #363 (operator 2026-11-28)
 **Success Criteria** (what must be TRUE):
 
   1. A pause issued mid-stage lets that stage finish, then the run stops with `stop_reason` paused; `resume` launches
@@ -538,6 +538,8 @@ after a reboot through a one-shot user unit (dropped if a spike shows it fragile
   2. A pause on a run waiting at a gate, or on a run that is not live, refuses or says what it did, in one line.
   3. With the pause-work flag, a committed `.continue-here.md` exists at the boundary and no question was asked.
      **Control:** without the flag, no handoff file is written.
+  4. A commit that leaves a phase's `## Progress` row not Complete while that phase's VERIFICATION.md is `passed` is
+     refused, naming the phase (#363). **Control:** the same commit with the row Complete passes.
 **Depends on:** Phase 54
 **Plans:** 0 plans
 
