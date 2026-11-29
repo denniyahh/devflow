@@ -52,16 +52,19 @@ pub enum MonitorError {
     NotReady(String),
 }
 
-/// Idle-timeout default in seconds (D-02): the measured constraint-8 floor.
+/// The idle-timeout default in seconds for Claude and Antigravity, used when the
+/// agent's variable is unset or unparseable ([`idle_timeout_setting_for`]).
 ///
-/// Plan 31-02 supplies the configurable-and-clamped reader that can only raise
-/// this.
-///
-/// Raised 30s -> 120s on 2026-08-03 by direct measurement; see
-/// [`IDLE_TIMEOUT_FLOOR_SECS`] for the trials and the reasoning. The previous
-/// value's "~4.2x margin" was computed against a workload that never entered a
-/// long foreground tool call, and did not transfer to one.
-pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 120;
+/// Raised from the 120s floor to 900s as a stopgap for #352. A tool call inside a
+/// subagent writes nothing to the parent's stream; a 197s subagent Bash call was
+/// measured fully silent. The extension budget
+/// ([`MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN`]), then counted per stage, was spent by
+/// four such calls in the Phase 54 Code stage, and the next one was killed; it now
+/// resets on every line. Antigravity is silent for the
+/// whole of a tool call (201s for a 200s shell command, antigravity-cli 1.5.16) and
+/// opens no task, so it gets no extension at all. The floor itself is unchanged:
+/// a configured value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 
 /// The floor an idle timeout can never be configured below (D-02/D-04, 31-02).
 ///
@@ -111,9 +114,10 @@ pub const IDLE_TIMEOUT_FLOOR_SECS: u64 = 120;
 
 /// How many consecutive idle windows the monitor will wait through while a
 /// background task is known to be outstanding, before treating the silence as
-/// a hang after all.
+/// a hang after all. The count resets on every stream line, so it bounds one
+/// continuous silence, not the stage's total (#352).
 ///
-/// At the 120s default this is a 20-minute ceiling that applies ONLY when the
+/// At the 120s floor this is a 20-minute ceiling that applies ONLY when the
 /// stream has told us work is in flight; a stage with no open task is still
 /// judged on the first window. The bound exists because an open task is not
 /// proof of progress — a wedged subagent never reports a terminal status, and
@@ -132,7 +136,7 @@ pub const IDLE_TIMEOUT_ENV: &str = "DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS";
 /// for the same reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdleTimeoutResolution {
-    /// Nothing was configured; the default — which is the floor — is in force.
+    /// Nothing was configured; the agent's default is in force.
     Default,
     /// A configured value at or above the floor is in force verbatim.
     Configured,
@@ -252,12 +256,10 @@ pub fn parse_idle_timeout_secs(raw: Option<String>) -> IdleTimeoutSetting {
 /// to an unmeasured agent would be a behaviour prediction. The decision is
 /// therefore per-agent and explicit, never a silent inheritance:
 ///
-/// - Claude reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` — byte-identical to the
-///   pre-phase-41 behaviour this replaces.
-/// - Antigravity reads `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` with the same
-///   120s floor as a DECIDED starting point (documented in the variable's
-///   OPERATIONS.md row), to be revisited after the first real cadence
-///   measurement.
+/// - Claude reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`, Antigravity
+///   `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS`; neither reads the other's.
+/// - Unset or unparseable, either gets [`DEFAULT_IDLE_TIMEOUT_SECS`] rather
+///   than the floor (#352).
 ///
 /// Both literals are spelled out here so `doc_check` keeps every variable
 /// visible to the operator-doc parity gate (same rule as the single-variable
@@ -267,7 +269,15 @@ pub fn idle_timeout_setting_for(agent: AgentKind) -> IdleTimeoutSetting {
         AgentKind::Antigravity => std::env::var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS").ok(),
         _ => std::env::var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS").ok(),
     };
-    parse_idle_timeout_secs(raw)
+    let mut setting = parse_idle_timeout_secs(raw);
+    let unchosen = matches!(
+        setting.resolution,
+        IdleTimeoutResolution::Default | IdleTimeoutResolution::Unparseable { .. }
+    );
+    if unchosen {
+        setting.timeout = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
+    }
+    setting
 }
 
 /// Remove `DEVFLOW_GATE_NOTIFY_CMD` from a child's environment (49-REVIEW.md
@@ -902,6 +912,9 @@ fn drive_stream_io(
         match event_rx.recv_timeout(idle_timeout) {
             Ok(StreamEvent::Line(line)) => {
                 silence_started = Instant::now();
+                // A line ends the silence, so the extension cap bounds one
+                // continuous silence, never the stage's total (#352).
+                idle_extensions = 0;
                 if close_signalled {
                     continue;
                 }
@@ -1393,10 +1406,8 @@ fn abandon_agent(child: &mut std::process::Child) {
 /// Claude's stream cadence (a fixed 30.00s `tool_progress` keepalive). The
 /// per-agent resolution is explicit, not inherited (round-3 D-08):
 /// [`idle_timeout_setting_for`] reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` for
-/// Claude unchanged and `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` for
-/// Antigravity with the same floor as a DECIDED starting point — revisited
-/// after the first real cadence measurement, never a silent application of an
-/// unmeasured policy (the thing constraint 1 forbids).
+/// Claude and `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` for Antigravity, each
+/// with [`DEFAULT_IDLE_TIMEOUT_SECS`] when unset (#352).
 ///
 /// Every step is best-effort and none can abort the sequence. A failure to
 /// enumerate, write, or log must still leave the child terminated and the
@@ -2784,6 +2795,79 @@ exit 0
         );
     }
 
+    /// The idle window used by the extension-budget tests: short, so a test
+    /// can spend more extensions than the cap allows in a few seconds.
+    const SHORT_IDLE_WINDOW: Duration = Duration::from_millis(200);
+
+    /// Build a stub that opens a background task, then goes silent
+    /// `silences` times for `silence_secs` each, with one progress line
+    /// between silences, before closing the task and reporting.
+    fn separated_silences_stub(silences: u32, silence_secs: &str) -> String {
+        let pauses = (0..silences)
+            .map(|_| format!("sleep {silence_secs}\nprintf '%s\\n' '{REAL_TASK_PROGRESS}'"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{REAL_TASK_STARTED}'
+{pauses}
+printf '%s\n' '{REAL_TASK_UPDATED_TERMINAL}'
+printf '%s\n' '{RESULT_WITH_MARKER}'
+exit 0
+"#
+        )
+    }
+
+    fn supervise_with_short_window(root: &Path, phase: PhaseId, script: String) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            SHORT_IDLE_WINDOW,
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Claude,
+        );
+    }
+
+    /// The extension cap bounds one continuous silence, not the stage. Eight
+    /// silences of two windows each spend 16 extensions in total, over the
+    /// cap of 10, but each one alone is well under it, and a line arrives
+    /// between them, so none may be read as a hang (#352).
+    #[test]
+    fn separated_silences_with_a_task_open_do_not_add_up_to_a_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(53);
+        supervise_with_short_window(root, phase, separated_silences_stub(8, "0.5"));
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "separate silences, each under the extension cap, were added up into an \
+             idle-timeout kill: the extension count was not reset when a line arrived"
+        );
+    }
+
+    /// Control for the reset: one continuous silence past the cap, with the
+    /// task still open, must still be recorded as a hang.
+    #[test]
+    fn one_continuous_silence_past_the_extension_cap_is_still_a_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(54);
+        supervise_with_short_window(root, phase, separated_silences_stub(1, "3"));
+        assert!(
+            crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "a single silence of 15 idle windows with a task open was not recorded as \
+             a hang: the extension cap no longer bounds a continuous silence"
+        );
+    }
+
     /// Open a question gate for `phase`'s Code stage, as `__ask` does, and
     /// return its id with the waiter registration the test holds.
     fn open_code_question_gate(
@@ -3921,7 +4005,7 @@ sleep 120
         static ENV_MUTEX: Mutex<()> = Mutex::new(());
         let _lock = ENV_MUTEX.lock().unwrap();
 
-        // Baseline: nothing set -> both agents get the decided floor.
+        // Baseline: nothing set -> both agents get the 900s default.
         unsafe {
             std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
             std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
@@ -3930,13 +4014,11 @@ sleep 120
         let antg_default = idle_timeout_setting_for(AgentKind::Antigravity);
         assert_eq!(
             claude_default.timeout,
-            Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS)
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
             antg_default.timeout,
-            Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS),
-            "the antigravity default is the DECIDED 120s floor (D-08), not inherited \
-             silently — the decision is explicit and documented"
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
 
         // Claude's variable moves Claude, NOT Antigravity.
@@ -3950,7 +4032,7 @@ sleep 120
         );
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Antigravity).timeout,
-            Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS),
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             "Claude's variable must not move Antigravity"
         );
 
@@ -3965,8 +4047,30 @@ sleep 120
         );
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Claude).timeout,
-            Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS),
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             "Antigravity's variable must not move Claude"
+        );
+
+        // An unparseable value falls back to each agent's own default.
+        unsafe {
+            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "60O");
+            std::env::set_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS", "60O");
+        }
+        assert_eq!(
+            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            idle_timeout_setting_for(AgentKind::Antigravity).timeout,
+            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+        );
+        // A configured value below the default but at the floor still holds.
+        unsafe {
+            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "120");
+        }
+        assert_eq!(
+            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS)
         );
 
         unsafe {
