@@ -546,6 +546,27 @@ after a reboot through a one-shot user unit (dropped if a spike shows it fragile
 Plans:
 - [ ] TBD (run /gsd-plan-phase 54.1 to break down)
 
+### Phase 54.2: Per-class idle budgets (INSERTED)
+
+**Goal:** The idle timeout gives each silence the budget for what is running (a short budget by default, a Bash call's
+declared timeout plus a margin, a long budget while a subagent, background task, compaction or MCP call is open), so
+a long tool call is not killed and a real hang is still killed at its class budget; then the 900 s stopgap default
+from #352 is lowered back toward the 120 s floor.
+**Requirements**: GitHub issue #362 (operator 2026-11-29: its own phase after 54.1, before 55)
+**Success Criteria** (what must be TRUE):
+
+  1. Replays of the recorded trial streams (arrival times kept, fake clock) each survive; each one's control, the same
+     stream cut before its closing line, is killed at its class budget, asserting on the verdict text. (#362)
+  2. Running calls are tracked by `tool_use` id until their `tool_result`, subagent lines included, and the
+     ceiling bounds one continuous silence. (#362)
+  3. Antigravity and codex each have a measured in-flight signal, or the phase records why one cannot be found and
+     that agent keeps the stopgap default. (#362)
+**Depends on:** Phase 54.1
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 54.2 to break down)
+
 ### Phase 55: Failover Generalized
 
 **Goal**: A quota denial at any stage — or rate-limit telemetry crossing a configured threshold before a denial —
@@ -750,6 +771,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 0/0 | Not started | - |
+| 54.2. Per-class idle budgets | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 

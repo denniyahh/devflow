@@ -6,15 +6,15 @@ current_phase: "54.1"
 current_phase_name: Pause at the stage boundary
 status: planning
 stopped_at: Phase 54 complete, ready to plan Phase 54.1
-last_updated: "2026-11-29T12:41:22.664Z"
+last_updated: "2026-11-29T12:56:24.977Z"
 last_activity: 2026-11-28
-state_head: 27cf8d85e13195cbae72d19d680b1603964b3d7d
+state_head: 0245d8408af75b85db4ec183c42520088ea05984
 progress:
-  total_phases: 9
+  total_phases: 10
   completed_phases: 1
   total_plans: 123
   completed_plans: 123
-  percent: 11
+  percent: 10
 last_activity_desc: Phase 54 complete, transitioned to Phase 54.1
 ---
 
@@ -1381,3 +1381,4 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.1 inserted after Phase 54: Pause at the stage boundary (GitHub #342), operator 2026-11-23
 - Phase 54 edited: edited fields: requirements, success_criteria (added #343 answerer provenance, operator 2026-11-23)
 - Phase 54.1 edited: edited fields: requirements, success_criteria (#363)
+- Phase 54.2 inserted after Phase 54.1: Per-class idle budgets (GitHub #362), operator 2026-11-29
