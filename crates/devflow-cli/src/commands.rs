@@ -4961,6 +4961,37 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 let resume = resume_verb(&s);
                 return Ok((None, is(RunStatus::Stopped { resume })));
             }
+            // D-08: the runner may have exited while this pause waited for the lock, and
+            // it never takes the phase holder, so it is probed again here. The probe is a
+            // non-blocking shared try-lock through its own open, released on return, so
+            // the closure still never waits on a lock.
+            match liveness::probe(&liveness::runner_lock_path(project_root, phase)) {
+                Ok(liveness::Held::Live) => {}
+                Ok(liveness::Held::Abandoned | liveness::Held::Missing) => {
+                    let line = RunStatus::Crashed {
+                        stage: s.stage,
+                        gate_pending: s.gate_pending,
+                        resume: resume_verb(&s),
+                    }
+                    .line(phase);
+                    return Ok((
+                        None,
+                        PauseOutcome::Refused(format!(
+                            "pause: phase {phase} is {line}; its runner exited while this pause \
+                             waited for the state lock, so nothing was paused"
+                        )),
+                    ));
+                }
+                Err(error) => {
+                    return Ok((
+                        None,
+                        PauseOutcome::Refused(format!(
+                            "pause: phase {phase}: its runner lock could not be probed \
+                             ({error}); nothing was paused"
+                        )),
+                    ));
+                }
+            }
             // D-05 (OQ3): no boundary sits between a gate and the stage it leads to, so a
             // run waiting at one is refused naming approve, reject and stop.
             if s.gate_pending {
