@@ -2692,11 +2692,16 @@ fn resume_loaded(
     // the chain this resume launches through the state file.
     commit_notify_env(&mut state)?;
     if let Some((from, to)) = advance {
-        // The cap is spent by the advance, so a later plain resume after a raced
-        // handoff refusal below cannot re-halt on it.
+        // The cap is spent only by the advance its own halt asked for, so a later plain
+        // resume after a raced handoff refusal below cannot re-halt on it. A pause halt
+        // keeps it (#342, D-02): the capped stage has not run yet. Read before
+        // `enter_stage`, which moves the stage the check compares.
         commit(&mut state, |s| {
+            let cap_fired = crate::pipeline_gate::until_cap_fired(s);
             crate::pipeline_gate::enter_stage(s, from, to);
-            s.stop_until = None;
+            if cap_fired {
+                s.stop_until = None;
+            }
         })?;
         events::emit(
             project_root,
@@ -2752,7 +2757,13 @@ fn resume_loaded(
     for line in close_gates_for_resume(project_root, phase, saved_stage) {
         println!("{line}");
     }
+    let mut cleared_pause = false;
     commit(&mut state, |s| {
+        // #342 (D-09): every resume clears a pause request still pending, which a run
+        // stopped or crashed after the request was accepted leaves behind, so it cannot
+        // halt the resumed run after its first stage.
+        cleared_pause = s.pause_requested;
+        s.pause_requested = false;
         if s.stopped {
             // D-04: a reviews resume reruns the halted Plan, so it does not pass the
             // `--until plan` boundary and keeps the cap; `until_halt_target` stays as the
@@ -2779,6 +2790,15 @@ fn resume_loaded(
             s.fallback_consumed = false;
         }
     })?;
+    if cleared_pause {
+        events::emit(
+            project_root,
+            phase,
+            "pause_cleared",
+            serde_json::json!({ "stage": state.stage.to_string(), "reason": "resume" }),
+        );
+        println!("resume: phase {phase}'s pending pause was cleared");
+    }
     if reviews {
         println!(
             "resume: Plan reruns as a reviews pass (/gsd-plan-phase {phase} --reviews); the \
