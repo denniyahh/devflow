@@ -4925,6 +4925,140 @@ mod tests {
         );
     }
 
+    /// #342 (54.1 D-10, criterion 3): a paused run whose runner lock and phase holder
+    /// were held and then released, their holders gone as after a reboot, is not live,
+    /// and its resume launches the next stage. The holders are this process's claims,
+    /// dropped before the resume; no real reboot is exercised.
+    #[test]
+    fn a_paused_run_whose_lock_holders_exited_resumes_at_the_next_stage() {
+        const NAME: &str = "pipeline_launch::tests::a_paused_run_whose_lock_holders_exited_resumes_at_the_next_stage";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5416);
+        halt_at_boundary_after_a_pause(root, phase, Stage::Plan, Stage::Code, None);
+        let runner_lock = devflow_core::liveness::claim_runner_lock(root, phase).unwrap();
+        let holder = devflow_core::liveness::claim_phase_holder(root, phase).unwrap();
+        for path in [
+            devflow_core::liveness::runner_lock_path(root, phase),
+            devflow_core::liveness::phase_holder_path(root, phase),
+        ] {
+            assert_eq!(
+                devflow_core::liveness::probe(&path).unwrap(),
+                devflow_core::liveness::Held::Live,
+                "{} is held before its holder goes",
+                path.display()
+            );
+        }
+        drop(runner_lock);
+        drop(holder);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let (_, probe) = first_step_after_resume(root, phase);
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "resume of a paused run whose holders exited launched {probe:?}, not Code"
+        );
+    }
+
+    /// #342 (criterion 3 control): the same paused run with its runner lock held is
+    /// live, so its resume is refused, naming `devflow stop`, and the pause halt stays.
+    #[test]
+    fn resume_of_a_paused_run_with_a_live_runner_is_refused() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_of_a_paused_run_with_a_live_runner_is_refused";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5417);
+        halt_at_boundary_after_a_pause(root, phase, Stage::Plan, Stage::Code, None);
+        let _runner_lock = devflow_core::liveness::claim_runner_lock(root, phase).unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        let err = result.expect_err("resume of a live paused run is refused");
+
+        let text = err.to_string();
+        assert!(
+            text.contains("its runner holds the runner lock"),
+            "the refusal does not name the held lock: {text}"
+        );
+        assert!(
+            text.contains("devflow stop --phase"),
+            "the refusal does not name `devflow stop`: {text}"
+        );
+        assert!(
+            crate::pipeline_gate::pause_fired(&workflow::load_state(root, phase).unwrap()),
+            "the refused resume changed the pause halt"
+        );
+        let launched = crate::service::double::launched_units();
+        assert!(
+            launched.is_empty(),
+            "the refused resume launched {launched:?}"
+        );
+    }
+
+    /// #342 (54.1 D-09): a resumed run can be paused again: with its new runner's lock
+    /// held, `devflow pause` accepts and records the request.
+    #[test]
+    fn a_resumed_run_can_be_paused_again() {
+        const NAME: &str = "pipeline_launch::tests::a_resumed_run_can_be_paused_again";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5418);
+        halt_at_boundary_after_a_pause(root, phase, Stage::Plan, Stage::Code, None);
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+        // The resumed run's stand-in runner holds its runner lock, so the run is live.
+        assert_eq!(
+            devflow_core::liveness::probe(&devflow_core::liveness::runner_lock_path(root, phase))
+                .unwrap(),
+            devflow_core::liveness::Held::Live,
+            "the resumed run's runner holds its lock"
+        );
+
+        let line = crate::commands::pause_report(root, phase).expect("the second pause");
+
+        assert!(
+            line.contains("will stop after code completes"),
+            "the second pause reported: {line}"
+        );
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the second pause was not recorded"
+        );
+    }
+
     /// #258 (operator decision 3): a resume whose launch timed out with its runner not
     /// live keeps the `--until` halt the runner recorded during the launch, so the run
     /// still reads as halted by its cap rather than as a failed resume.
