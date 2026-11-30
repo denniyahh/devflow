@@ -379,6 +379,17 @@ pub struct State {
     /// which consumes it, so no later `start` or `resume` aborts again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_requested: Option<String>,
+    /// Whether `devflow pause` asked the runner to stop at the next stage
+    /// boundary (#342, 54.1 D-01/D-02). Committed by the `devflow pause` verb,
+    /// another process, under the state write lock; read by the runner inside
+    /// the commit that crosses a boundary (`transition`, the auto loop-back to
+    /// Code), which halts and clears it. Cleared too when a gate other than a
+    /// question gate opens, when the run finishes, and by every resume.
+    ///
+    /// `false` also means "the state was written by a binary predating this
+    /// field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_requested: bool,
     /// The commit a Validate agent PASS was recorded on (52-22, D-45 rule 1's
     /// input): the evidence root's HEAD, read when the Validate outcome was
     /// classified. Written only by the CLI's `handle_validate_outcome`, on every
@@ -516,6 +527,7 @@ impl State {
             code_fix_report: None,
             relaunch_note: None,
             abort_requested: None,
+            pause_requested: false,
             validate_pass_head: None,
             gap_closure_pass: false,
             reviews_pass: false,
@@ -808,6 +820,46 @@ mod tests {
         assert!(
             !unset.contains("abort_requested"),
             "a state with no abort request writes no abort_requested key: {unset}"
+        );
+    }
+
+    /// A pause request is persisted under its own key, reads as `false` from a
+    /// state written before the field existed, and is omitted when `false`.
+    #[test]
+    fn pause_requested_round_trips_and_defaults_to_false() {
+        let mut state = State::new(
+            PhaseId::new(1),
+            AgentKind::Claude,
+            Mode::Auto,
+            PathBuf::from("/repo"),
+        );
+        state.pause_requested = true;
+        let json = serde_json::to_string(&state).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.get("pause_requested"),
+            Some(&serde_json::json!(true)),
+            "pause_requested must be persisted under its own key: {json}"
+        );
+        let loaded: State = serde_json::from_str(&json).unwrap();
+        assert!(loaded.pause_requested, "a set pause request round-trips");
+
+        let predating = r#"{
+            "stage": "code",
+            "phase": 1,
+            "agent": "claude",
+            "mode": "auto",
+            "started_at": "0",
+            "project_root": "/repo"
+        }"#;
+        let loaded: State = serde_json::from_str(predating).unwrap();
+        assert!(!loaded.pause_requested, "an older state asks no pause");
+
+        state.pause_requested = false;
+        let unset = serde_json::to_string(&state).unwrap();
+        assert!(
+            !unset.contains("pause_requested"),
+            "a state with no pause request writes no pause_requested key: {unset}"
         );
     }
 

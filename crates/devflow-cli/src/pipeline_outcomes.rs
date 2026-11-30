@@ -14,8 +14,8 @@
 
 use crate::CliError;
 use crate::pipeline_gate::{
-    LoopBackReason, abort, finish_run, loop_back_to_code, run_gate, run_gate_with_event_context,
-    transition,
+    LoopBackReason, abort, finish_run, loop_back_to_code, pause_before_relaunch, run_gate,
+    run_gate_with_event_context, transition,
 };
 use crate::pipeline_launch::{
     StageLaunch, close_gate, commit, launch_stage, record_relaunch_note, recorded_canary_refusal,
@@ -1996,6 +1996,10 @@ fn run_status_less_step(
     state.gate_pending = false;
     match step {
         StatusLessStep::RetryStage | StatusLessStep::RelaunchNow => {
+            // WR-02: a pending pause stops the run before the relaunch.
+            if pause_before_relaunch(project_root, state, stage)? {
+                return Ok(None);
+            }
             launch_stage(state, None, Some(stage))
         }
         StatusLessStep::RelaunchWithNote(note) => {
@@ -2003,6 +2007,10 @@ fn run_status_less_step(
             // relaunch, committed before the launch. It is never the fix
             // request, so `code_fix` and `code_fix_note` are left alone.
             record_relaunch_note(state, Some(note))?;
+            // WR-02: after the note is on disk, so the resume relaunches with it.
+            if pause_before_relaunch(project_root, state, stage)? {
+                return Ok(None);
+            }
             launch_stage(state, None, Some(stage))
         }
         StatusLessStep::RelaunchRefused { refusal, note } => {
@@ -2654,16 +2662,21 @@ fn answer_stage_failure_gate(
 /// again, or the gaps Plan pass again), unless the run's recorded delivery
 /// canary refuses its agent, which [`refuse_relaunch`] reports. The
 /// stage-failure family's choice between the two is its routers' (D-39), not
-/// this function's.
+/// this function's. A pending pause stops the run before the relaunch, keeping
+/// the answer for `devflow resume` (WR-02); the canary refusal comes first, since
+/// it already stops the run.
 fn relaunch_or_refuse(
     project_root: &Path,
     state: &mut State,
     stage: Stage,
 ) -> Result<Option<StageLaunch>, CliError> {
-    match recorded_canary_refusal(state) {
-        Some(refusal) => refuse_relaunch(project_root, state, stage, &refusal).map(|()| None),
-        None => launch_stage(state, None, Some(stage)),
+    if let Some(refusal) = recorded_canary_refusal(state) {
+        return refuse_relaunch(project_root, state, stage, &refusal).map(|()| None);
     }
+    if pause_before_relaunch(project_root, state, stage)? {
+        return Ok(None);
+    }
+    launch_stage(state, None, Some(stage))
 }
 
 /// The relaunch-refused step (backlog 999.187): a delivery canary the run
@@ -6568,6 +6581,117 @@ mod tests {
             .into_iter()
             .filter(|event| event["event"] == name)
             .collect()
+    }
+
+    /// A message naming the hook-bypass token and the argv when any
+    /// whitespace-separated token of `argv` is `--no-verify`, else `None`.
+    fn hook_bypass_in(argv: &str) -> Option<String> {
+        argv.split_whitespace()
+            .any(|token| token == "--no-verify")
+            .then(|| format!("the GSD call skips the commit hooks with --no-verify: {argv}"))
+    }
+
+    /// D-13: DevFlow's completion commit goes through GSD's commit with no
+    /// hook bypass, so the repo's pre-commit drop-ins judge it.
+    #[test]
+    fn the_completion_commit_never_skips_the_commit_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("root");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&root).unwrap();
+        devflow_core::test_support::plant_gsd_run_stub(
+            &home,
+            &[r#"{"committed":true,"hash":"abc1234"}"#],
+            &logs,
+        );
+
+        let payload = commit_completion(&home, &root, PhaseId::new(7), &[".planning/ROADMAP.md"]);
+
+        assert_eq!(payload["committed"], true, "{payload}");
+        let calls = devflow_core::test_support::gsd_run_calls(&logs);
+        assert_eq!(calls.len(), 1, "exactly one GSD call: {calls:?}");
+        let argv = &calls[0].1;
+        assert!(
+            argv.starts_with("query commit docs(phase-7): complete phase execution"),
+            "the logged call is not the completion commit: {argv}"
+        );
+        assert_eq!(hook_bypass_in(argv), None, "{argv}");
+        let planted = hook_bypass_in(
+            "query commit docs: m --json-errors --no-verify --files .planning/ROADMAP.md",
+        )
+        .expect("a planted --no-verify trips the check");
+        assert!(planted.contains("--no-verify"), "{planted}");
+    }
+
+    /// D-14: a completion commit the repo's pre-commit refuses, answered as the
+    /// installed GSD answers one (exit 0, `committed: false`, an `error` key
+    /// holding the hook's stderr), is recorded as a commit failure. DevFlow does
+    /// not retry, does not rewrite the ROADMAP row, and the run stays finished.
+    #[test]
+    fn a_completion_commit_the_hook_refuses_is_recorded_as_a_commit_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(54);
+        let roadmap = root.join(".planning/ROADMAP.md");
+        std::fs::create_dir_all(roadmap.parent().unwrap()).unwrap();
+        std::fs::write(
+            &roadmap,
+            "# Roadmap\n\n## Progress\n\n| Phase | Plans | Status | Completed |\n\
+             |---|---|---|---|\n| 54 | 16/16 | In Progress | — |\n",
+        )
+        .unwrap();
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.stage = Stage::Validate;
+        state.stopped = true;
+        state.finished = true;
+        state.stop_reason = Some(crate::pipeline_gate::FINISHED_STOP_REASON.to_string());
+        workflow::save_state(&state).unwrap();
+        let state_file = workflow::state_path(root, phase);
+        let roadmap_before = std::fs::read(&roadmap).unwrap();
+        let state_before = std::fs::read(&state_file).unwrap();
+        let inspect = serde_json::json!({
+            "generated_from": { "cwd": root, "planning_root": root.join(".planning") }
+        })
+        .to_string();
+        let refused = r#"{"committed":false,"hash":null,"reason":"commit_failed","error":"pre-commit: progress-row: .planning/ROADMAP.md Progress row for phase 54 reads `In Progress` but its VERIFICATION.md is `status: passed`"}"#;
+        let gsd = GsdStub::answering(
+            root,
+            &[
+                &inspect,
+                r#"{"roadmap_updated":true,"state_updated":true,"requirements_updated":false,"auto_pruned":false}"#,
+                refused,
+            ],
+        );
+
+        record_gsd_phase_complete(root, &state);
+
+        let events = events_named(root, phase, "gsd_phase_complete");
+        assert_eq!(events.len(), 1, "one gsd_phase_complete event: {events:?}");
+        let event = &events[0];
+        assert_eq!(event["ok"], true, "{event}");
+        assert_eq!(event["committed"], false, "{event}");
+        assert_eq!(event["commit_failure"], "gsd_reader_error", "{event}");
+        let calls = gsd.calls();
+        assert_eq!(
+            calls.len(),
+            3,
+            "planning.inspect, phase.complete, commit: {calls:?}"
+        );
+        assert!(
+            calls[2].1.starts_with("query commit docs(phase-"),
+            "the last GSD call is the completion commit: {calls:?}"
+        );
+        assert_eq!(
+            std::fs::read(&roadmap).unwrap(),
+            roadmap_before,
+            "DevFlow rewrote the ROADMAP Progress row"
+        );
+        assert_eq!(
+            std::fs::read(&state_file).unwrap(),
+            state_before,
+            "the finished state changed"
+        );
     }
 
     /// The position of the first event of `phase` named `name`.
