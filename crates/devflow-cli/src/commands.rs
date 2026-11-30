@@ -4863,6 +4863,8 @@ enum PauseOutcome {
     Accepted {
         /// The stage that finishes before the run stops.
         stage: Stage,
+        /// The run's mode, which words the line for an auto-mode Validate.
+        mode: Mode,
     },
     /// A pause was already pending at `stage`; nothing was written (D-04).
     AlreadyPending {
@@ -4880,7 +4882,9 @@ enum PauseOutcome {
 /// the verb that applies, so nothing is created; a phase another verb holds is refused
 /// naming its pid. On a live run it claims the phase holder, then sets `pause_requested`
 /// in one state write, deciding on the state it re-reads under the write lock, and
-/// records `pause_requested` before that write.
+/// records `pause_requested` after that write lands, with the lock still held (WR-03).
+/// A supervise-mode run in Validate is refused (WR-01): that stage ends at a gate,
+/// and the gate clears a pause.
 pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String, CliError> {
     let refused =
         |why: String| CliError::Message(format!("pause: phase {phase}: {why}; nothing was paused"));
@@ -4929,7 +4933,7 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 liveness::phase_holder_path(project_root, phase).display()
             )),
         })?;
-    let outcome = workflow::update_state_with_within(
+    let outcome = workflow::update_state_with_within_after_write(
         project_root,
         phase,
         workflow::WRITE_LOCK_REPAIR_WAIT,
@@ -5010,20 +5014,45 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                     )),
                 ));
             }
+            // WR-01 (operator decision, option a): supervise mode always gates Validate
+            // and that gate clears a pending pause, so there is no boundary to stop at.
+            if s.stage == Stage::Validate && s.mode == Mode::Supervise {
+                return Ok((
+                    None,
+                    PauseOutcome::Refused(format!(
+                        "pause: phase {phase} is in validate under supervise mode; Validate \
+                         ends at a gate in supervise mode and that gate clears a pause, so \
+                         there is no boundary to stop at; answer the gate with `devflow gate \
+                         approve {phase}` or `devflow gate reject {phase} --note <reason>`, or \
+                         end the run with `devflow stop --phase {phase}`; nothing was paused"
+                    )),
+                ));
+            }
             if s.pause_requested {
                 return Ok((None, PauseOutcome::AlreadyPending { stage: s.stage }));
             }
-            let stage = s.stage;
+            let (stage, mode) = (s.stage, s.mode);
             s.pause_requested = true;
-            // D-03: recorded under the lock and before the write, so no runner event
-            // that acts on the request can precede it. `emit` takes no lock.
-            events::emit(
-                project_root,
-                phase,
-                "pause_requested",
-                serde_json::json!({ "stage": stage.to_string() }),
-            );
-            Ok((Some(s), PauseOutcome::Accepted { stage }))
+            #[cfg(test)]
+            {
+                if let Some(effect) = PAUSE_BEFORE_WRITE.with_borrow_mut(Option::take) {
+                    effect();
+                }
+            }
+            Ok((Some(s), PauseOutcome::Accepted { stage, mode }))
+        },
+        // D-03, WR-03: recorded after the write and under the lock, so a failed write
+        // records nothing and no runner event that acts on the request can precede it.
+        // `emit` takes no lock.
+        |outcome| {
+            if let PauseOutcome::Accepted { stage, .. } = outcome {
+                events::emit(
+                    project_root,
+                    phase,
+                    "pause_requested",
+                    serde_json::json!({ "stage": stage.to_string() }),
+                );
+            }
         },
     )
     .map_err(|err| match err {
@@ -5042,7 +5071,14 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
     match outcome {
         // D-06: the question's id is read only to word the line; no gate file is opened,
         // answered, closed or written.
-        PauseOutcome::Accepted { stage } => {
+        PauseOutcome::Accepted {
+            stage: Stage::Validate,
+            mode: Mode::Auto,
+        } => Ok(format!(
+            "pause: phase {phase} will stop after validate completes unless Validate passes, \
+             which finishes the run and clears the pause; {resume}"
+        )),
+        PauseOutcome::Accepted { stage, .. } => {
             Ok(match open_question_gate_id(project_root, phase, stage) {
                 Some(gate_id) => format!(
                     "pause: phase {phase} will stop after {stage} completes; its question gate \
@@ -5071,6 +5107,20 @@ thread_local! {
 #[cfg(test)]
 fn set_pause_after_commit(effect: impl FnOnce() + 'static) {
     PAUSE_AFTER_COMMIT.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAUSE_BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `effect` once, in the next [`pause_report`] on this thread that accepts a request,
+/// inside its state closure after the request is decided and before the state is written:
+/// where a test can make that write fail (WR-03).
+#[cfg(test)]
+fn set_pause_before_write(effect: impl FnOnce() + 'static) {
+    PAUSE_BEFORE_WRITE.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
 }
 
 /// `pause`'s refusal while another verb holds `phase` (D-08): it names the holder's `pid`.
@@ -17395,6 +17445,119 @@ mod tests {
             events.len() == 1 && events[0]["stage"] == "code",
             "the accepted pause did not record one pause_requested at code: {events:?}"
         );
+    }
+
+    /// WR-01 (operator decision, option a): a supervise-mode run in Validate ends at a gate
+    /// that clears a pause, so a pause there is refused naming approve, reject and stop,
+    /// and nothing is written or recorded.
+    #[test]
+    fn pause_in_validate_under_supervise_mode_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5461);
+        let _runner = live_run(root, phase, Stage::Validate, |_| {});
+        let before = state_bytes(root, phase);
+        let result = pause_report(root, phase);
+        let Err(err) = result else {
+            panic!("a pause in supervise-mode Validate was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        for want in [
+            "Validate ends at a gate in supervise mode".to_string(),
+            format!("devflow gate approve {phase}"),
+            format!("devflow gate reject {phase} --note <reason>"),
+            format!("devflow stop --phase {phase}"),
+            "nothing was paused".to_string(),
+        ] {
+            assert!(text.contains(&want), "{want:?} missing from {text:?}");
+        }
+        assert!(!text.contains("devflow gate answer"), "{text}");
+        assert_eq!(
+            state_bytes(root, phase),
+            before,
+            "the refusal wrote the state"
+        );
+        assert!(
+            pause_requested_events(root, phase).is_empty(),
+            "a refused pause recorded pause_requested"
+        );
+    }
+
+    /// WR-01 control: in auto mode a pause in Validate is accepted, and its line says a
+    /// passing Validate finishes the run and clears the pause.
+    #[test]
+    fn pause_in_validate_under_auto_mode_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5462);
+        let _runner = live_run(root, phase, Stage::Validate, |state| {
+            state.mode = Mode::Auto;
+        });
+        let result = pause_report(root, phase);
+        let Ok(line) = result else {
+            panic!("a pause in auto-mode Validate was refused: {result:?}");
+        };
+        for want in ["will stop after validate completes", "finishes the run"] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the accepted pause did not record its request"
+        );
+        let events = pause_requested_events(root, phase);
+        assert!(
+            events.len() == 1 && events[0]["stage"] == "validate",
+            "the accepted pause did not record one pause_requested at validate: {events:?}"
+        );
+    }
+
+    /// Pause a live supervise run at Code; when `write_fails`, the state path is replaced
+    /// by a directory inside the pause's state closure, so its write fails. Returns the
+    /// result and the `pause_requested` events recorded.
+    fn pause_with_write(
+        phase: PhaseId,
+        write_fails: bool,
+    ) -> (Result<String, CliError>, Vec<serde_json::Value>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        if write_fails {
+            let path = workflow::state_path(root, phase);
+            set_pause_before_write(move || {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            });
+        }
+        let result = pause_report(root, phase);
+        let recorded = workflow::load_state(root, phase).is_ok_and(|state| state.pause_requested);
+        (result, pause_requested_events(root, phase), recorded)
+    }
+
+    /// WR-03: a pause whose state write fails is refused and leaves no `pause_requested`
+    /// event, because the event is recorded only after the write lands.
+    #[test]
+    fn a_pause_whose_state_write_fails_records_no_pause_requested() {
+        let (result, events, _) = pause_with_write(PhaseId::new(5463), true);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("nothing was paused")),
+            "a pause whose write failed was not refused: {result:?}"
+        );
+        assert!(
+            events.is_empty(),
+            "a pause whose write failed recorded pause_requested: {events:?}"
+        );
+    }
+
+    /// WR-03 control: the same pause with the write left alone lands and records one
+    /// `pause_requested` event.
+    #[test]
+    fn a_pause_whose_state_write_lands_records_one_pause_requested() {
+        let (result, events, recorded) = pause_with_write(PhaseId::new(5464), false);
+        assert!(result.is_ok(), "the pause was not accepted: {result:?}");
+        assert!(recorded, "the accepted pause did not record its request");
+        assert_eq!(events.len(), 1, "{events:?}");
     }
 
     /// D-08: a pause on a finished run is refused naming `devflow discard`.
