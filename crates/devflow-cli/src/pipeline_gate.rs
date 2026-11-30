@@ -55,6 +55,17 @@ pub(crate) fn until_cap_fired(state: &State) -> bool {
         && state.stop_reason.as_deref() == Some(until_halt_reason(state.stage).as_str())
 }
 
+/// The stop reason a pause halt records after `stage` completed (#342, 54.1 D-03).
+pub(crate) fn pause_halt_reason(stage: Stage) -> String {
+    format!("paused after {stage} completed (devflow pause)")
+}
+
+/// The stage a pause halt completed, or `None` when `state` was not halted by a pause.
+pub(crate) fn paused_after(state: &State) -> Option<Stage> {
+    let _ = state;
+    None
+}
+
 /// Persist the new stage `to` and launch its agent.
 ///
 /// `infra_failures` resets unconditionally on every successful transition
@@ -2197,6 +2208,216 @@ mod tests {
             "the other writer's change survives the transition"
         );
         assert_eq!(after.stage, Stage::Validate, "the transition's own write");
+    }
+
+    /// Every event's name in `root`'s log, in the order recorded.
+    fn event_names(root: &Path) -> Vec<String> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|event| event["event"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// A state at `stage` saved for `phase`, a copy loaded from it, and then a pause
+    /// request committed by a second writer, so the copy predates the request.
+    fn a_copy_loaded_before_a_pause(root: &Path, phase: PhaseId, stage: Stage) -> State {
+        init_repo(root);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        workflow::save_state(&state).unwrap();
+        let copy = workflow::load_state(root, phase).unwrap();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.pause_requested = true;
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+        assert!(!copy.pause_requested, "the copy predates the request");
+        copy
+    }
+
+    /// #342 (54.1 D-02): a pause committed by another process after the runner loaded
+    /// its copy halts the next boundary: the decision reads the on-disk state inside
+    /// the commit that would enter the next stage.
+    #[test]
+    fn a_pause_committed_after_the_copy_loaded_halts_the_transition() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_pause_committed_after_the_copy_loaded_halts_the_transition";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5411);
+        let mut copy = a_copy_loaded_before_a_pause(root, phase, Stage::Plan);
+
+        let launch = transition(root, &mut copy, Stage::Code);
+
+        assert!(
+            matches!(launch, Ok(None)),
+            "a pause halts the transition: {launch:?}"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert!(after.stopped, "the pause stops the run");
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some("paused after plan completed (devflow pause)")
+        );
+        assert_eq!(after.until_halt_target, Some(Stage::Code));
+        assert_eq!(after.stage, Stage::Plan, "the halt enters no stage");
+        assert!(!after.pause_requested, "the halt clears the request");
+        let finished =
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_finished")
+                .expect("the pause halt ends the run");
+        assert_eq!(finished["reason"], "paused", "{finished}");
+        assert_eq!(finished["stage"], "plan", "{finished}");
+        assert!(
+            !devflow_core::events::has_event_for_phase(root, phase, "transition"),
+            "a pause halt records no transition"
+        );
+    }
+
+    /// The control for the test above: the same transition with no pause request
+    /// enters the next stage. Its launch fails on the agent-free PATH after the commit,
+    /// which is not this test's subject.
+    #[test]
+    fn without_a_pause_the_transition_enters_the_next_stage() {
+        const NAME: &str =
+            "pipeline_gate::tests::without_a_pause_the_transition_enters_the_next_stage";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5412);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Plan;
+        workflow::save_state(&state).unwrap();
+        let mut copy = workflow::load_state(root, phase).unwrap();
+
+        let _ = transition(root, &mut copy, Stage::Code);
+
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.stage, Stage::Code, "the transition entered Code");
+        assert!(!after.stopped, "no pause, no halt");
+        let moved = devflow_core::events::last_event_of_kind_for_phase(root, phase, "transition")
+            .expect("the move records a transition");
+        assert_eq!(moved["from"], "plan", "{moved}");
+        assert_eq!(moved["to"], "code", "{moved}");
+    }
+
+    /// A pause and an `--until` cap due at the same boundary halt as the cap (operator
+    /// decision 2026-11-30), at the collision `--until code` makes: the pause is
+    /// committed while Code runs and Code completes. The cleared request is recorded
+    /// with a `pause_cleared` event before the run's end.
+    #[test]
+    fn a_pause_and_an_until_cap_due_at_one_boundary_halt_as_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5413);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.stop_until = Some(Stage::Code);
+        workflow::save_state(&state).unwrap();
+        let mut copy = workflow::load_state(root, phase).unwrap();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.pause_requested = true;
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+
+        let launch = transition(root, &mut copy, Stage::Validate);
+
+        assert!(matches!(launch, Ok(None)), "the cap halts: {launch:?}");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some(until_halt_reason(Stage::Code).as_str())
+        );
+        assert!(until_cap_fired(&after), "the cap's halt, not a pause's");
+        assert_eq!(after.until_halt_target, Some(Stage::Validate));
+        assert!(!after.pause_requested, "the cap's halt clears the request");
+        let names = event_names(root);
+        let cleared_at = names
+            .iter()
+            .position(|name| name == "pause_cleared")
+            .expect("the cleared request is recorded");
+        let finished_at = names
+            .iter()
+            .position(|name| name == "workflow_finished")
+            .expect("the cap ends the run");
+        assert!(
+            cleared_at < finished_at,
+            "the clear precedes the end: {names:?}"
+        );
+        let cleared = events_named(root, "pause_cleared");
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["stage"], "code", "{cleared:?}");
+        assert_eq!(cleared[0]["reason"], "until", "{cleared:?}");
+        let finished = events_named(root, "workflow_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["reason"], "stopped_at", "{finished:?}");
+    }
+
+    /// Operator OQ1: a pause halts the gap-closure move from Validate to Plan, which
+    /// the `--until` halt never stops.
+    #[test]
+    fn a_pause_halts_the_gap_closure_move_from_validate_to_plan() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_pause_halts_the_gap_closure_move_from_validate_to_plan";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5414);
+        let mut copy = a_copy_loaded_before_a_pause(root, phase, Stage::Validate);
+
+        let launch = transition(root, &mut copy, Stage::Plan);
+
+        assert!(
+            matches!(launch, Ok(None)),
+            "a pause halts the gap-closure move: {launch:?}"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some("paused after validate completed (devflow pause)")
+        );
+        assert_eq!(after.until_halt_target, Some(Stage::Plan));
+        assert!(
+            !after.gap_closure_pass,
+            "the halt starts no gap-closure pass"
+        );
+    }
+
+    /// `paused_after` names the stage a pause halt completed, read from the stop
+    /// reason, so the loop-back halt (stage Code after Validate completed) names
+    /// Validate; every other stop and a running state give `None`.
+    #[test]
+    fn paused_after_names_the_stage_a_pause_halt_completed() {
+        let at = |stage: Stage, stopped: bool, reason: &str| {
+            let mut state = State::new(
+                PhaseId::new(5415),
+                AgentKind::Claude,
+                Mode::Auto,
+                std::path::PathBuf::from("/nonexistent"),
+            );
+            state.stage = stage;
+            state.stopped = stopped;
+            state.stop_reason = Some(reason.to_string());
+            state
+        };
+        let loop_back_halt = at(Stage::Code, true, &pause_halt_reason(Stage::Validate));
+        assert_eq!(paused_after(&loop_back_halt), Some(Stage::Validate));
+        let plan_halt = at(Stage::Plan, true, &pause_halt_reason(Stage::Plan));
+        assert_eq!(paused_after(&plan_halt), Some(Stage::Plan));
+        let until_halt = at(Stage::Plan, true, &until_halt_reason(Stage::Plan));
+        assert_eq!(paused_after(&until_halt), None, "an --until halt");
+        let operator_stop = at(Stage::Plan, true, "operator stop");
+        assert_eq!(paused_after(&operator_stop), None, "an operator stop");
+        let running = at(Stage::Plan, false, &pause_halt_reason(Stage::Plan));
+        assert_eq!(paused_after(&running), None, "a running state");
     }
 
     /// A PATH dir whose `codex` waits (bounded, about 60 s) for a file that never
