@@ -546,11 +546,11 @@ reboot are out of this phase (GitHub issues filed for each).
      ROADMAP.md and 54-VERIFICATION.md of commit 3807310. **Control:** the same commit with the row Complete passes,
      and a phase In Progress with no VERIFICATION.md passes. (#363)
 **Depends on:** Phase 54
-**Plans:** 5 plans
+**Plans:** 1/5 plans executed
 
 Plans:
 **Wave 1**
-- [ ] 54.1-01-PLAN.md — the runner halts at the stage boundary on a pause request; a non-question gate or a finish clears it
+- [x] 54.1-01-PLAN.md — the runner halts at the stage boundary on a pause request; a non-question gate or a finish clears it
 - [ ] 54.1-04-PLAN.md — Progress-row pre-commit drop-in (#363) proven on 3807310's files; the completion commit never skips hooks
 
 **Wave 2** *(blocked on Wave 1 completion)*
@@ -784,7 +784,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 55 | 0/? | Not started | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
-| 54.1. Pause at the stage boundary | 0/0 | Not started | - |
+| 54.1. Pause at the stage boundary | 1/5 | In Progress | - |
 | 54.2. Per-class idle budgets | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
