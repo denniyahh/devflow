@@ -17384,6 +17384,106 @@ mod tests {
         );
     }
 
+    /// D-05 as corrected by OQ3: a pause on a live run waiting at a gate is refused naming
+    /// the gate, approve, reject and stop, never the question-gate answer verb, and
+    /// writes nothing.
+    #[test]
+    fn pause_at_a_pending_gate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5441);
+        let _runner = live_run(root, phase, Stage::Validate, |state| {
+            state.gate_pending = true
+        });
+        let before = state_bytes(root, phase);
+        let result = pause_report(root, phase);
+        let Err(err) = result else {
+            panic!("a pause at a pending gate was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        for want in [
+            "waiting at its validate gate".to_string(),
+            format!("devflow gate approve {phase}"),
+            format!("devflow gate reject {phase} --note <reason>"),
+            format!("devflow stop --phase {phase}"),
+        ] {
+            assert!(text.contains(&want), "{want:?} missing from {text:?}");
+        }
+        assert!(!text.contains("devflow gate answer"), "{text}");
+        assert_eq!(
+            state_bytes(root, phase),
+            before,
+            "the refusal wrote the state"
+        );
+        assert!(
+            pause_requested_events(root, phase).is_empty(),
+            "a refused pause recorded pause_requested"
+        );
+    }
+
+    /// D-06: a pause while a `devflow_ask` question is open at the running stage is
+    /// accepted, says the question stays open, and touches no gate file.
+    #[test]
+    fn pause_with_an_open_question_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5442), Stage::Code);
+        let _runner = live_run(root, phase, stage, |_| {});
+        let (opened, registration) = open_budget_question(root, phase, stage);
+        let gate_file = Gates::gate_path(root, phase, stage);
+        let gate_before = std::fs::read(&gate_file).unwrap();
+        let result = pause_report(root, phase);
+        let line = result.expect("a pause during an open question is accepted");
+        for want in [
+            "will stop after code completes",
+            opened.gate_id.as_str(),
+            "stays open",
+        ] {
+            assert!(line.contains(want), "{want:?} missing from {line:?}");
+        }
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(workflow::load_state(root, phase).unwrap().pause_requested);
+        assert_eq!(
+            std::fs::read(&gate_file).unwrap(),
+            gate_before,
+            "the pause rewrote the question gate"
+        );
+        assert!(
+            gate_answer_files(root, phase, stage).is_empty(),
+            "the pause answered the question"
+        );
+        registration.finish();
+    }
+
+    /// D-04: a second pause while one is pending writes nothing and says so.
+    #[test]
+    fn a_second_pause_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5443);
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        pause_report(root, phase).expect("the first pause is accepted");
+        assert!(workflow::load_state(root, phase).unwrap().pause_requested);
+        let after_first = state_bytes(root, phase);
+        let second = pause_report(root, phase);
+        assert!(
+            second.as_ref().is_ok_and(|line| {
+                line.contains("already has a pause pending") && line.contains("nothing was written")
+            }),
+            "the second pause did not say one is pending: {second:?}"
+        );
+        assert_eq!(
+            state_bytes(root, phase),
+            after_first,
+            "the second pause wrote"
+        );
+        assert_eq!(
+            pause_requested_events(root, phase).len(),
+            1,
+            "the second pause recorded another pause_requested"
+        );
+    }
+
     /// D-03: `status` prints a paused run's stop reason verbatim and calls it stopped.
     #[test]
     fn status_prints_a_paused_runs_stop_reason_verbatim() {
