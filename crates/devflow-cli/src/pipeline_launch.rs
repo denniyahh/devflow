@@ -10809,11 +10809,12 @@ mod tests {
         );
     }
 
-    /// Review r2 agy-3: the runner exits 0 only for a run that reads finished or stopped
-    /// at its `--until` stage. Every other row, including an absent state (an abort
-    /// cleared it), exits 1.
+    /// Review r2 agy-3: the runner exits 0 only for a run that reads finished, stopped
+    /// at its `--until` stage, or halted by a pause (#342). Every other row, including
+    /// an absent state (an abort cleared it) and a stop with a pause still pending,
+    /// exits 1.
     #[test]
-    fn the_runner_exit_code_is_zero_only_for_a_finished_or_until_halted_run() {
+    fn the_runner_exit_code_is_zero_only_for_a_finished_until_halted_or_paused_run() {
         let root = std::path::PathBuf::from("/nonexistent/runner-exit-code");
         let at = |stage: Stage, edit: &dyn Fn(&mut State)| {
             let mut state = State::new(
@@ -10841,7 +10842,16 @@ mod tests {
         });
         let gate_pending = at(Stage::Validate, &|s| s.gate_pending = true);
         let running = at(Stage::Code, &|_| {});
-        let rows: [(&str, Option<&State>, i32); 7] = [
+        let paused_after_plan = at(Stage::Plan, &|s| {
+            s.stopped = true;
+            s.stop_reason = Some(crate::pipeline_gate::pause_halt_reason(Stage::Plan));
+        });
+        let stopped_with_pending_pause = at(Stage::Code, &|s| {
+            s.stopped = true;
+            s.stop_reason = Some("operator stop".to_string());
+            s.pause_requested = true;
+        });
+        let rows: [(&str, Option<&State>, i32); 9] = [
             ("no state (an abort cleared it)", None, 1),
             ("finished", Some(&finished), 0),
             ("stopped at its --until stage", Some(&until_halt), 0),
@@ -10853,6 +10863,12 @@ mod tests {
             ),
             ("gate pending", Some(&gate_pending), 1),
             ("running", Some(&running), 1),
+            ("paused after plan", Some(&paused_after_plan), 0),
+            (
+                "stopped with an operator reason and a pending pause request",
+                Some(&stopped_with_pending_pause),
+                1,
+            ),
         ];
         for (row, state, expected) in rows {
             assert_eq!(
