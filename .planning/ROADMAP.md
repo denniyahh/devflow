@@ -567,7 +567,7 @@ default, a Bash call's declared timeout plus a margin, a long budget while a sub
 MCP call is open), so a long tool call is not killed and a real hang is still killed at its class budget; then the 900 s
 stopgap default from #352 is lowered. Claude only: Antigravity's table is #353/#331, Codex and pi are #378, and tuning
 the 30-minute budget is #377 (operator, 2026-11-30).
-**Requirements**: GitHub issue #362 (operator 2026-11-29: its own phase after 54.1, before 55); #373
+**Requirements**: GitHub issue #362 (operator 2026-11-29: its own phase after 54.1, before 55); #373; #381 (operator 2026-11-30)
 **Success Criteria** (what must be TRUE):
 
   1. Running calls are tracked by `tool_use` id until their `tool_result`, subagent lines included; the budget in force
@@ -584,6 +584,7 @@ the 30-minute budget is #377 (operator, 2026-11-30).
      killed at it. `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` sets the short budget only. (#362)
   6. One live run on the built binary: a subagent Bash call silent past 120 s survives. (#362)
   7. The phase's completion commit passes through the Progress-row pre-commit hook end to end (54.1 D-13). (#373)
+  8. DevFlow's completion step flips the phase's Progress row to Complete before its completion commit, and the Progress-row hook accepts a verification commit but refuses a completion commit that leaves a passed phase's row stale, asserting on the refusal text. (#381)
 **Depends on:** Phase 54.1
 **Plans:** 5 plans
 
