@@ -4864,6 +4864,11 @@ enum PauseOutcome {
         /// The stage that finishes before the run stops.
         stage: Stage,
     },
+    /// A pause was already pending at `stage`; nothing was written (D-04).
+    AlreadyPending {
+        /// The stage that finishes before the run stops.
+        stage: Stage,
+    },
     /// Nothing was written; the text says why.
     Refused(String),
 }
@@ -4880,32 +4885,39 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
     let refused =
         |why: String| CliError::Message(format!("pause: phase {phase}: {why}; nothing was paused"));
     let runner = runner_liveness(project_root, phase).map_err(refused)?;
-    if !matches!(runner, RunnerLiveness::Live { .. }) {
-        let holder = liveness::phase_holder_path(project_root, phase);
-        match liveness::live_holder(&holder) {
-            Err(err) => {
-                return Err(refused(format!(
-                    "its holder file {} could not be read ({err})",
-                    holder.display()
-                )));
+    let pid = match runner {
+        RunnerLiveness::Live { pid } => pid,
+        runner => {
+            let holder = liveness::phase_holder_path(project_root, phase);
+            match liveness::live_holder(&holder) {
+                Err(err) => {
+                    return Err(refused(format!(
+                        "its holder file {} could not be read ({err})",
+                        holder.display()
+                    )));
+                }
+                Ok(Some((pid, _))) => {
+                    return Err(pause_refused_while_held(phase, &pid.to_string()));
+                }
+                Ok(None) => {}
             }
-            Ok(Some((pid, _))) => return Err(pause_refused_while_held(phase, &pid.to_string())),
-            Ok(None) => {}
+            let status = match runner {
+                RunnerLiveness::Stopping { unit, state } => {
+                    Some(RunStatus::Stopping { unit, state })
+                }
+                _ => not_live_status(project_root, phase, &existing_state(project_root, phase)),
+            };
+            return Err(CliError::Message(match status {
+                Some(status) => {
+                    format!(
+                        "pause: phase {phase} is {}; nothing was paused",
+                        status.line(phase)
+                    )
+                }
+                None => format!("pause: phase {phase} has no run; nothing was paused"),
+            }));
         }
-        let status = match runner {
-            RunnerLiveness::Stopping { unit, state } => Some(RunStatus::Stopping { unit, state }),
-            _ => not_live_status(project_root, phase, &existing_state(project_root, phase)),
-        };
-        return Err(CliError::Message(match status {
-            Some(status) => {
-                format!(
-                    "pause: phase {phase} is {}; nothing was paused",
-                    status.line(phase)
-                )
-            }
-            None => format!("pause: phase {phase} has no run; nothing was paused"),
-        }));
-    }
+    };
     let _phase_hold =
         liveness::claim_phase_holder(project_root, phase).map_err(|err| match err {
             liveness::HolderError::Held { holder } => {
@@ -4949,6 +4961,27 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 let resume = resume_verb(&s);
                 return Ok((None, is(RunStatus::Stopped { resume })));
             }
+            // D-05 (OQ3): no boundary sits between a gate and the stage it leads to, so a
+            // run waiting at one is refused naming approve, reject and stop.
+            if s.gate_pending {
+                let line = RunStatus::Live {
+                    pid,
+                    stage: Some(s.stage),
+                    gate_pending: true,
+                    question: None,
+                }
+                .line(phase);
+                return Ok((
+                    None,
+                    PauseOutcome::Refused(format!(
+                        "pause: phase {phase} is {line}; a pause takes effect only at a stage \
+                         boundary, so nothing was paused"
+                    )),
+                ));
+            }
+            if s.pause_requested {
+                return Ok((None, PauseOutcome::AlreadyPending { stage: s.stage }));
+            }
             let stage = s.stage;
             s.pause_requested = true;
             // D-03: recorded under the lock and before the write, so no runner event
@@ -4966,10 +4999,22 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
         CliError::Workflow(err) => refused(err.to_string()),
         other => other,
     })?;
+    let resume = format!("continue it then with `devflow resume --phase {phase}`");
     match outcome {
-        PauseOutcome::Accepted { stage } => Ok(format!(
-            "pause: phase {phase} will stop after {stage} completes; continue it then with \
-             `devflow resume --phase {phase}`"
+        // D-06: the question's id is read only to word the line; no gate file is opened,
+        // answered, closed or written.
+        PauseOutcome::Accepted { stage } => {
+            Ok(match open_question_gate_id(project_root, phase, stage) {
+                Some(gate_id) => format!(
+                    "pause: phase {phase} will stop after {stage} completes; its question gate \
+                 {gate_id} stays open and the pause takes effect once {stage} finishes; {resume}"
+                ),
+                None => format!("pause: phase {phase} will stop after {stage} completes; {resume}"),
+            })
+        }
+        PauseOutcome::AlreadyPending { stage } => Ok(format!(
+            "pause: phase {phase} already has a pause pending; it stops after {stage} completes; \
+             nothing was written"
         )),
         PauseOutcome::Refused(text) => Err(CliError::Message(text)),
     }
