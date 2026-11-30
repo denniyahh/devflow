@@ -585,10 +585,19 @@ the 30-minute budget is #377 (operator, 2026-11-30).
   6. One live run on the built binary: a subagent Bash call silent past 120 s survives. (#362)
   7. The phase's completion commit passes through the Progress-row pre-commit hook end to end (54.1 D-13). (#373)
 **Depends on:** Phase 54.1
-**Plans:** 0 plans
+**Plans:** 5 plans
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.2 to break down)
+**Wave 1**
+- [ ] 54.2-01-PLAN.md — tracer: the budget in force judges each silence and every idle kill names its class; question hold and Antigravity's single window
+- [ ] 54.2-02-PLAN.md — scrub tool and the 19 version-labelled replay fixtures, with control expectations from an independent model
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 54.2-03-PLAN.md — the full class rules: tool table, local_bash link, background list, api_retry, compaction, unknown events, item cap
+- [ ] 54.2-04-PLAN.md — `--include-partial-messages`: deltas are liveness, never captured, and classify the same
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 54.2-05-PLAN.md — fake-clock replays of every fixture and its control, Claude's default lowered to the replay value, docs, and the D-15/D-16 close-out checks
 
 ### Phase 54.3: Agent notification at every stop point (INSERTED)
 
