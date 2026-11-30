@@ -64,8 +64,3 @@ reason = "Test-only: #[cfg(test)] hold points in a launcher's reservation (reser
 kind = "source_to_docs"
 token = "DEVFLOW_TEST_GSD_HOME"
 reason = "Test-only: the CLI #[cfg(test)] build reads GSD's verification status under the stub home a unit test passes to its child process (and the supervisors it spawns) through this variable, so no unit test reaches a real GSD install; a release build reads HOME and never this variable, so it is not an operator setting (Phase 52, plan 52-22)."
-
-[[exceptions]]
-kind = "docs_to_source"
-token = "devflow pause"
-reason = "The runner's pause halt (54.1 Plan 01, #342) names the verb in its stop reason before Command::Pause exists; 54.1 Plan 02 adds the verb and removes this entry."

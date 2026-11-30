@@ -2876,6 +2876,17 @@ pub(crate) fn run_status(
         }
         Ok(RunnerLiveness::NotLive) => {}
     }
+    not_live_status(project_root, phase, existing)
+}
+
+/// D-09, D-20: the [`RunStatus`] of a run whose runner is not live, from `existing`
+/// alone; `None` when nothing says there is or was a run. It probes no liveness and
+/// takes no lock, so a caller that has already read [`runner_liveness`] reads it once.
+fn not_live_status(
+    project_root: &Path,
+    phase: PhaseId,
+    existing: &workflow::Existing,
+) -> Option<RunStatus> {
     Some(match existing {
         workflow::Existing::Missing => {
             if !Gates::phases_on_disk(project_root).contains(&phase) {
@@ -4837,10 +4848,139 @@ fn sweep_one_gate(
     }
 }
 
-/// [`pause`]'s work (#342): the line it prints, or its refusal.
+/// #342 (54.1 D-01): ask the phase's live run to stop once its running stage finishes.
+/// `pause` records the request and returns; the runner halts at the next stage boundary
+/// and `devflow resume` continues at the next stage. It signals nothing and answers no
+/// gate.
+pub(crate) fn pause(project_root: &Path, phase: PhaseId) -> Result<(), CliError> {
+    println!("{}", pause_report(project_root, phase)?);
+    Ok(())
+}
+
+/// What [`pause_report`]'s state write decided, on the state it re-read under the lock.
+enum PauseOutcome {
+    /// The request was recorded while the run was at `stage`.
+    Accepted {
+        /// The stage that finishes before the run stops.
+        stage: Stage,
+    },
+    /// Nothing was written; the text says why.
+    Refused(String),
+}
+
+/// [`pause`]'s work (D-01, D-08): the line it prints when it exits 0, or its refusal.
+///
+/// It reads the runner's liveness first, as [`stop_report`] does. A run that is not live
+/// is refused from the state read without the write lock, naming the run's liveness and
+/// the verb that applies, so nothing is created; a phase another verb holds is refused
+/// naming its pid. On a live run it claims the phase holder, then sets `pause_requested`
+/// in one state write, deciding on the state it re-reads under the write lock, and
+/// records `pause_requested` before that write.
 pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String, CliError> {
-    let _ = (project_root, phase);
-    Err(CliError::Message("pause: not available".into()))
+    let refused =
+        |why: String| CliError::Message(format!("pause: phase {phase}: {why}; nothing was paused"));
+    let runner = runner_liveness(project_root, phase).map_err(refused)?;
+    if !matches!(runner, RunnerLiveness::Live { .. }) {
+        let holder = liveness::phase_holder_path(project_root, phase);
+        match liveness::live_holder(&holder) {
+            Err(err) => {
+                return Err(refused(format!(
+                    "its holder file {} could not be read ({err})",
+                    holder.display()
+                )));
+            }
+            Ok(Some((pid, _))) => return Err(pause_refused_while_held(phase, &pid.to_string())),
+            Ok(None) => {}
+        }
+        let status = match runner {
+            RunnerLiveness::Stopping { unit, state } => Some(RunStatus::Stopping { unit, state }),
+            _ => not_live_status(project_root, phase, &existing_state(project_root, phase)),
+        };
+        return Err(CliError::Message(match status {
+            Some(status) => {
+                format!(
+                    "pause: phase {phase} is {}; nothing was paused",
+                    status.line(phase)
+                )
+            }
+            None => format!("pause: phase {phase} has no run; nothing was paused"),
+        }));
+    }
+    let _phase_hold =
+        liveness::claim_phase_holder(project_root, phase).map_err(|err| match err {
+            liveness::HolderError::Held { holder } => {
+                let pid = holder.map_or_else(|| "unknown".to_string(), |(pid, _)| pid.to_string());
+                pause_refused_while_held(phase, &pid)
+            }
+            liveness::HolderError::Io(err) => refused(format!(
+                "could not claim its holder file {} ({err})",
+                liveness::phase_holder_path(project_root, phase).display()
+            )),
+        })?;
+    let outcome = workflow::update_state_with_within(
+        project_root,
+        phase,
+        workflow::WRITE_LOCK_REPAIR_WAIT,
+        |existing| {
+            let is = |status: RunStatus| {
+                PauseOutcome::Refused(format!(
+                    "pause: phase {phase} is {}; nothing was paused",
+                    status.line(phase)
+                ))
+            };
+            let mut s = match existing {
+                workflow::Existing::Missing => {
+                    return Ok::<_, CliError>((
+                        None,
+                        PauseOutcome::Refused(format!(
+                            "pause: phase {phase} has no run state; nothing was paused"
+                        )),
+                    ));
+                }
+                workflow::Existing::Unloadable(error) => {
+                    return Ok((None, is(RunStatus::Unloadable(error.to_string()))));
+                }
+                workflow::Existing::Loaded(s) => s,
+            };
+            if s.finished {
+                return Ok((None, is(RunStatus::Finished)));
+            }
+            if s.stopped {
+                let resume = resume_verb(&s);
+                return Ok((None, is(RunStatus::Stopped { resume })));
+            }
+            let stage = s.stage;
+            s.pause_requested = true;
+            // D-03: recorded under the lock and before the write, so no runner event
+            // that acts on the request can precede it. `emit` takes no lock.
+            events::emit(
+                project_root,
+                phase,
+                "pause_requested",
+                serde_json::json!({ "stage": stage.to_string() }),
+            );
+            Ok((Some(s), PauseOutcome::Accepted { stage }))
+        },
+    )
+    .map_err(|err| match err {
+        CliError::Workflow(err) => refused(err.to_string()),
+        other => other,
+    })?;
+    match outcome {
+        PauseOutcome::Accepted { stage } => Ok(format!(
+            "pause: phase {phase} will stop after {stage} completes; continue it then with \
+             `devflow resume --phase {phase}`"
+        )),
+        PauseOutcome::Refused(text) => Err(CliError::Message(text)),
+    }
+}
+
+/// `pause`'s refusal while another verb holds `phase` (D-08): it names the holder's `pid`.
+fn pause_refused_while_held(phase: PhaseId, pid: &str) -> CliError {
+    CliError::Message(format!(
+        "another DevFlow verb holds phase {phase} (pid {pid}) and is in progress; run devflow \
+         pause --phase {phase} again once it returns"
+    ))
 }
 
 /// D-05: end the phase's run by stopping its user unit, then report how it ended from
