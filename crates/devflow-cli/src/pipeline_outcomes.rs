@@ -14,8 +14,8 @@
 
 use crate::CliError;
 use crate::pipeline_gate::{
-    LoopBackReason, abort, finish_run, loop_back_to_code, run_gate, run_gate_with_event_context,
-    transition,
+    LoopBackReason, abort, finish_run, loop_back_to_code, pause_before_relaunch, run_gate,
+    run_gate_with_event_context, transition,
 };
 use crate::pipeline_launch::{
     StageLaunch, close_gate, commit, launch_stage, record_relaunch_note, recorded_canary_refusal,
@@ -1996,6 +1996,10 @@ fn run_status_less_step(
     state.gate_pending = false;
     match step {
         StatusLessStep::RetryStage | StatusLessStep::RelaunchNow => {
+            // WR-02: a pending pause stops the run before the relaunch.
+            if pause_before_relaunch(project_root, state, stage)? {
+                return Ok(None);
+            }
             launch_stage(state, None, Some(stage))
         }
         StatusLessStep::RelaunchWithNote(note) => {
@@ -2003,6 +2007,10 @@ fn run_status_less_step(
             // relaunch, committed before the launch. It is never the fix
             // request, so `code_fix` and `code_fix_note` are left alone.
             record_relaunch_note(state, Some(note))?;
+            // WR-02: after the note is on disk, so the resume relaunches with it.
+            if pause_before_relaunch(project_root, state, stage)? {
+                return Ok(None);
+            }
             launch_stage(state, None, Some(stage))
         }
         StatusLessStep::RelaunchRefused { refusal, note } => {
@@ -2654,16 +2662,21 @@ fn answer_stage_failure_gate(
 /// again, or the gaps Plan pass again), unless the run's recorded delivery
 /// canary refuses its agent, which [`refuse_relaunch`] reports. The
 /// stage-failure family's choice between the two is its routers' (D-39), not
-/// this function's.
+/// this function's. A pending pause stops the run before the relaunch, keeping
+/// the answer for `devflow resume` (WR-02); the canary refusal comes first, since
+/// it already stops the run.
 fn relaunch_or_refuse(
     project_root: &Path,
     state: &mut State,
     stage: Stage,
 ) -> Result<Option<StageLaunch>, CliError> {
-    match recorded_canary_refusal(state) {
-        Some(refusal) => refuse_relaunch(project_root, state, stage, &refusal).map(|()| None),
-        None => launch_stage(state, None, Some(stage)),
+    if let Some(refusal) = recorded_canary_refusal(state) {
+        return refuse_relaunch(project_root, state, stage, &refusal).map(|()| None);
     }
+    if pause_before_relaunch(project_root, state, stage)? {
+        return Ok(None);
+    }
+    launch_stage(state, None, Some(stage))
 }
 
 /// The relaunch-refused step (backlog 999.187): a delivery canary the run

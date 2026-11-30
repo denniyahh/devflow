@@ -9148,6 +9148,295 @@ mod tests {
         );
     }
 
+    /// A gate at `stage` answered with `answer`, whose route relaunches `stage`, on a
+    /// live Supervise run whose answer was already claimed (`gate_pending` false),
+    /// dispatched after a pause when `pause`. `gap_closure_pass` marks the run as in
+    /// a gap-closure pass first. Returns whether the dispatch returned `Ok(None)`, and
+    /// its launches.
+    fn relaunch_answer_after(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        answer: crate::pipeline_outcomes::Answer,
+        gap_closure_pass: bool,
+        pause: bool,
+    ) -> (bool, Vec<(Stage, AgentKind)>) {
+        let _runner = save_live_supervise_run(root, phase, stage);
+        if gap_closure_pass {
+            let mut state = workflow::load_state(root, phase).unwrap();
+            state.gap_closure_pass = true;
+            workflow::save_state(&state).unwrap();
+        }
+        let mut copy = workflow::load_state(root, phase).unwrap();
+        if pause {
+            let line = crate::commands::pause_report(root, phase).expect("the pause is accepted");
+            assert!(
+                line.contains(&format!("will stop after {stage} completes")),
+                "{line}"
+            );
+        }
+        LAUNCH_PROBE.set(Some(Vec::new()));
+        let result =
+            crate::pipeline_outcomes::dispatch_answer(root, &mut copy, stage, answer, false);
+        let probe = LAUNCH_PROBE.take().expect("the probe was set");
+        (matches!(result, Ok(None)), probe)
+    }
+
+    /// A reject with a note at a status-less gate: relaunch the stage with the note.
+    fn reject_with_note(note: &str) -> crate::pipeline_outcomes::Answer {
+        crate::pipeline_outcomes::Answer::Reject(crate::pipeline_outcomes::RejectRoute::StatusLess(
+            crate::pipeline_outcomes::StatusLessStep::RelaunchWithNote(note.into()),
+        ))
+    }
+
+    /// A reject at a gaps Plan gate: run the gaps Plan pass again.
+    fn gap_loop_reject() -> crate::pipeline_outcomes::Answer {
+        crate::pipeline_outcomes::Answer::Reject(
+            crate::pipeline_outcomes::RejectRoute::Verification(
+                crate::pipeline_outcomes::Step::GapLoop,
+            ),
+        )
+    }
+
+    /// Assert the run at `root` was halted by the pause at `stage`, before a relaunch,
+    /// with no halt target and a `workflow_finished` event with reason `paused`.
+    fn assert_paused_before_relaunch(root: &Path, phase: PhaseId, stage: Stage) -> State {
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (
+                state.stage,
+                state.stopped,
+                state.stop_reason.as_deref(),
+                state.until_halt_target,
+                state.pause_requested,
+            ),
+            (
+                stage,
+                true,
+                Some(crate::pipeline_gate::pause_halt_reason(stage).as_str()),
+                None,
+                false,
+            ),
+            "the paused run's state"
+        );
+        let finished = events_named(root, "workflow_finished");
+        assert!(
+            finished.iter().any(|event| event["reason"] == "paused"),
+            "no workflow_finished {{reason: paused}}: {finished:?}"
+        );
+        state
+    }
+
+    /// WR-02 (operator decision, option b): a pause committed after a reject with a note
+    /// stops the run before the stage relaunches, keeping the note for resume.
+    #[test]
+    fn a_pause_after_a_reject_with_a_note_halts_before_the_relaunch() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_pause_after_a_reject_with_a_note_halts_before_the_relaunch";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_git_only_path_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5471);
+        let (halted, probe) = relaunch_answer_after(
+            dir.path(),
+            phase,
+            Stage::Code,
+            reject_with_note("try the other approach"),
+            false,
+            true,
+        );
+        assert!(
+            halted && probe.is_empty(),
+            "the paused answer launched {probe:?}"
+        );
+        let state = assert_paused_before_relaunch(dir.path(), phase, Stage::Code);
+        assert_eq!(
+            state.relaunch_note.as_deref(),
+            Some("try the other approach")
+        );
+    }
+
+    /// WR-02: a pause committed after a retry answer stops the run before the retry.
+    #[test]
+    fn a_pause_after_a_retry_answer_halts_before_the_relaunch() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_pause_after_a_retry_answer_halts_before_the_relaunch";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_git_only_path_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5472);
+        let retry = crate::pipeline_outcomes::Answer::Approve(
+            crate::pipeline_outcomes::ApproveRoute::StatusLess(
+                crate::pipeline_outcomes::StatusLessStep::RetryStage,
+            ),
+        );
+        let (halted, probe) =
+            relaunch_answer_after(dir.path(), phase, Stage::Code, retry, false, true);
+        assert!(
+            halted && probe.is_empty(),
+            "the paused answer launched {probe:?}"
+        );
+        assert_paused_before_relaunch(dir.path(), phase, Stage::Code);
+    }
+
+    /// WR-02: at a gaps Plan gate, a pause committed after a reject (run the gaps Plan
+    /// pass again) stops the run before that relaunch, keeping the gap-closure marker.
+    #[test]
+    fn a_pause_after_a_gap_loop_answer_at_a_gaps_plan_gate_halts_before_the_relaunch() {
+        const NAME: &str = "pipeline_launch::tests::a_pause_after_a_gap_loop_answer_at_a_gaps_plan_gate_halts_before_the_relaunch";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_git_only_path_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5473);
+        let (halted, probe) = relaunch_answer_after(
+            dir.path(),
+            phase,
+            Stage::Plan,
+            gap_loop_reject(),
+            true,
+            true,
+        );
+        assert!(
+            halted && probe.is_empty(),
+            "the paused answer launched {probe:?}"
+        );
+        let state = assert_paused_before_relaunch(dir.path(), phase, Stage::Plan);
+        assert!(
+            state.gap_closure_pass,
+            "the halt dropped the gap-closure marker"
+        );
+    }
+
+    /// WR-02 control: the same reject with a note and no pause relaunches the stage once.
+    #[test]
+    fn without_a_pause_a_reject_with_a_note_relaunches_the_stage() {
+        const NAME: &str =
+            "pipeline_launch::tests::without_a_pause_a_reject_with_a_note_relaunches_the_stage";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_git_only_path_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5474);
+        let (_, probe) = relaunch_answer_after(
+            dir.path(),
+            phase,
+            Stage::Code,
+            reject_with_note("try the other approach"),
+            false,
+            false,
+        );
+        assert_eq!(probe, vec![(Stage::Code, AgentKind::Codex)], "the launches");
+        assert!(
+            !workflow::load_state(dir.path(), phase).unwrap().stopped,
+            "the unpaused answer stopped the run"
+        );
+    }
+
+    /// WR-02 control: the same gaps Plan reject with no pause relaunches Plan once.
+    #[test]
+    fn without_a_pause_a_gap_loop_answer_relaunches_the_gaps_plan() {
+        const NAME: &str =
+            "pipeline_launch::tests::without_a_pause_a_gap_loop_answer_relaunches_the_gaps_plan";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_git_only_path_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5475);
+        let (_, probe) = relaunch_answer_after(
+            dir.path(),
+            phase,
+            Stage::Plan,
+            gap_loop_reject(),
+            true,
+            false,
+        );
+        assert_eq!(probe, vec![(Stage::Plan, AgentKind::Codex)], "the launches");
+        assert!(
+            !workflow::load_state(dir.path(), phase).unwrap().stopped,
+            "the unpaused answer stopped the run"
+        );
+    }
+
+    /// WR-02, run-notes decision 7: a run paused before a reject's relaunch keeps the
+    /// stage and the note with no halt target, so its resume relaunches that stage once
+    /// with the note and records no transition.
+    #[test]
+    fn resume_after_a_relaunch_pause_relaunches_the_stage_with_its_note() {
+        const NAME: &str = "pipeline_launch::tests::resume_after_a_relaunch_pause_relaunches_the_stage_with_its_note";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5476);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.relaunch_note = Some("try the other approach".to_string());
+        state.stopped = true;
+        state.stop_reason = Some(crate::pipeline_gate::pause_halt_reason(Stage::Code));
+        state.until_halt_target = None;
+        workflow::save_state(&state).unwrap();
+        let runner_lock = devflow_core::liveness::claim_runner_lock(root, phase).unwrap();
+        let holder = devflow_core::liveness::claim_phase_holder(root, phase).unwrap();
+        drop(runner_lock);
+        drop(holder);
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let (launched, probe) = first_step_after_resume(root, phase);
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Codex)],
+            "resume after the relaunch pause launched {probe:?}, not Code"
+        );
+        assert_eq!(
+            launched.relaunch_note.as_deref(),
+            Some("try the other approach")
+        );
+        let transitions = events_named(root, "transition");
+        assert!(
+            transitions.is_empty(),
+            "the relaunch resume recorded a transition: {transitions:?}"
+        );
+    }
+
     /// A question a test opens at `stage`, with its registration dropped unfinished
     /// as a SIGKILLed server leaves it: the spec and the gate id.
     fn open_abandoned_question(

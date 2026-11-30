@@ -124,6 +124,50 @@ fn end_paused_run(project_root: &Path, state: &State, completed: Stage) {
     );
 }
 
+/// Halt the run before a gate answer relaunches `stage` when a pause is pending
+/// (WR-02, operator decision option b; run-notes decision 7: stop before that stage
+/// launches, the answer is saved and resume launches it). Returns whether it halted.
+///
+/// Who meets this halt: a pause committed after `open_and_await` committed the
+/// answer's `gate_pending = false`, since the verb refuses while a gate is pending.
+/// It decides on the on-disk state under the write lock. With no pause pending it
+/// writes nothing and leaves `state` untouched. On a halt the run stays at `stage`
+/// with no halt target, so `devflow resume` relaunches it (`resume_advance`); the
+/// answer stays with it: a reject's relaunch note, a fix and the gap-closure and
+/// reviews markers are kept.
+pub(crate) fn pause_before_relaunch(
+    project_root: &Path,
+    state: &mut State,
+    stage: Stage,
+) -> Result<bool, CliError> {
+    let halted =
+        devflow_core::workflow::update_state_with(project_root, state.phase, |existing| {
+            let devflow_core::workflow::Existing::Loaded(mut s) = existing else {
+                // Nothing to decide on: the relaunch that follows reports the state.
+                return Ok::<_, CliError>((None, None));
+            };
+            if !s.pause_requested {
+                return Ok((None, None));
+            }
+            s.stopped = true;
+            s.stop_reason = Some(pause_halt_reason(stage));
+            s.until_halt_target = None;
+            s.gate_pending = false;
+            s.pause_requested = false;
+            Ok((Some(s.clone()), Some(s)))
+        })?;
+    let Some(halted) = halted else {
+        return Ok(false);
+    };
+    *state = halted;
+    println!(
+        "pause: phase {phase} paused after {stage} completed (devflow pause); {stage} relaunches when `devflow resume --phase {phase}` runs",
+        phase = state.phase
+    );
+    end_paused_run(project_root, state, stage);
+    Ok(true)
+}
+
 /// What the one commit at a boundary decided (see [`transition`]).
 enum Boundary {
     /// The `--until` cap halted the run; `cleared_pause` says a pending pause went
