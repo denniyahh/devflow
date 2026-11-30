@@ -4607,6 +4607,11 @@ mod tests {
             !saved.pause_requested,
             "no pause is pending after the resume"
         );
+        let cleared = resume_pause_clears(root);
+        assert!(
+            cleared.is_empty(),
+            "the pause halt left no request to clear: {cleared:?}"
+        );
         let events = all_events(root);
         let paused = position_of(&events, "workflow_finished", |e| e["reason"] == "paused")
             .expect("the pause halt recorded its run end");
@@ -4761,6 +4766,142 @@ mod tests {
         assert!(
             paused < advanced,
             "the transition at {advanced} came before the paused run end at {paused}"
+        );
+    }
+
+    /// The `pause_cleared` events whose reason is `resume`.
+    fn resume_pause_clears(root: &Path) -> Vec<serde_json::Value> {
+        events_named(root, "pause_cleared")
+            .into_iter()
+            .filter(|event| event["reason"] == "resume")
+            .collect()
+    }
+
+    /// #342 (54.1 D-02): a pause that halted after Plan, before the `--until code` cap's
+    /// stage ran, keeps the cap through the resume, so the run still halts after Code.
+    #[test]
+    fn resume_after_a_pause_keeps_the_until_cap() {
+        const NAME: &str = "pipeline_launch::tests::resume_after_a_pause_keeps_the_until_cap";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5413);
+        halt_at_boundary_after_a_pause(root, phase, Stage::Plan, Stage::Code, Some(Stage::Code));
+        assert!(crate::pipeline_gate::pause_fired(
+            &workflow::load_state(root, phase).unwrap()
+        ));
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let (_, probe) = first_step_after_resume(root, phase);
+        assert_eq!(probe, vec![(Stage::Code, AgentKind::Codex)]);
+        let stop_until = workflow::load_state(root, phase).unwrap().stop_until;
+        assert_eq!(
+            stop_until,
+            Some(Stage::Code),
+            "the resume of a pause halt removed the --until code cap"
+        );
+    }
+
+    /// #342 (54.1 D-09): a pause request a run left pending when it was stopped
+    /// mid-stage is cleared by the resume, which reruns the stopped stage and records
+    /// the clear.
+    #[test]
+    fn resume_clears_a_pause_left_pending_by_a_stopped_run() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_clears_a_pause_left_pending_by_a_stopped_run";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5414);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some("operator stop".to_string());
+        state.pause_requested = true;
+        workflow::save_state(&state).unwrap();
+        std::fs::write(agent_result::stdout_path(root, phase), "code output\n").unwrap();
+        std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let (_, probe) = first_step_after_resume(root, phase);
+        assert_eq!(probe, vec![(Stage::Code, AgentKind::Codex)]);
+        assert!(
+            !workflow::load_state(root, phase).unwrap().pause_requested,
+            "the resume left the pending pause set"
+        );
+        let cleared = events_named(root, "pause_cleared");
+        let [cleared] = cleared.as_slice() else {
+            panic!("the resume recorded one pause_cleared: {cleared:?}");
+        };
+        assert_eq!(cleared["stage"], "code");
+        assert_eq!(cleared["reason"], "resume");
+    }
+
+    /// #342 (operator decision 2026-11-30): a pause and the `--until code` cap due at
+    /// the same boundary halt as the cap, so the resume launches Validate and spends the
+    /// cap. The opposite case is `resume_after_a_pause_keeps_the_until_cap`.
+    #[test]
+    fn resume_after_a_pause_and_cap_tie_at_code_spends_the_cap() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_after_a_pause_and_cap_tie_at_code_spends_the_cap";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = agent_free_dir_with_agent_stub("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5415);
+        halt_at_boundary_after_a_pause(
+            root,
+            phase,
+            Stage::Code,
+            Stage::Validate,
+            Some(Stage::Code),
+        );
+        assert!(crate::pipeline_gate::until_cap_fired(
+            &workflow::load_state(root, phase).unwrap()
+        ));
+
+        let result = resume(root, phase, None);
+        let _runners = crate::service::double::LaunchedRunners;
+        result.unwrap();
+
+        let (_, probe) = first_step_after_resume(root, phase);
+        assert_eq!(probe, vec![(Stage::Validate, AgentKind::Codex)]);
+        let stop_until = workflow::load_state(root, phase).unwrap().stop_until;
+        assert_eq!(stop_until, None, "the resume kept the cap that fired");
+        let cleared = resume_pause_clears(root);
+        assert!(
+            cleared.is_empty(),
+            "the cap halt had already cleared the pause: {cleared:?}"
         );
     }
 
