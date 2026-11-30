@@ -2507,6 +2507,137 @@ mod tests {
         assert_eq!(paused_after(&running), None, "a running state");
     }
 
+    /// An auto-mode state at Validate for `phase`, saved, with a pause committed to
+    /// it when `pause` is set; returns the state as it stands on disk.
+    fn an_auto_state_at_validate(root: &Path, phase: PhaseId, pause: bool) -> State {
+        init_repo(root);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+        if pause {
+            workflow::update_state(root, phase, |on_disk| {
+                on_disk.pause_requested = true;
+                Ok::<(), workflow::WorkflowError>(())
+            })
+            .unwrap();
+        }
+        workflow::load_state(root, phase).unwrap()
+    }
+
+    /// The re-verify report auto mode's loop-back carries.
+    fn stale_report() -> ReverifyReport {
+        ReverifyReport {
+            status: "stale".to_string(),
+            route: "execute-phase".to_string(),
+            next_action: None,
+        }
+    }
+
+    /// Operator OQ1: a pause halts auto mode's re-verify loop-back from Validate to
+    /// Code after the loop-back commit, keeping the fix so a resume relaunches it.
+    #[test]
+    fn a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix() {
+        const NAME: &str = "pipeline_gate::tests::a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5421);
+        let mut state = an_auto_state_at_validate(root, phase, true);
+
+        crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
+        let launch = loop_back_to_code(
+            root,
+            &mut state,
+            FixType::StaleReverify,
+            None,
+            Some(stale_report()),
+            LoopBackReason::ValidateFailure,
+        );
+        let probe = crate::pipeline_launch::LAUNCH_PROBE
+            .take()
+            .expect("the probe was set");
+
+        assert!(
+            matches!(launch, Ok(None)),
+            "a pause halts the loop-back: {launch:?}"
+        );
+        assert!(probe.is_empty(), "the halt launches nothing: {probe:?}");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            after.stage,
+            Stage::Code,
+            "the loop-back commit moved to Code"
+        );
+        assert_eq!(
+            after.code_fix,
+            Some(FixType::StaleReverify),
+            "the fix is kept"
+        );
+        assert_eq!(
+            after.code_fix_report,
+            Some(stale_report()),
+            "its report is kept"
+        );
+        assert!(after.stopped, "the pause stops the run");
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some("paused after validate completed (devflow pause)")
+        );
+        assert_eq!(after.until_halt_target, None, "resume relaunches Code");
+        assert!(!after.pause_requested, "the halt clears the request");
+        assert_eq!(paused_after(&after), Some(Stage::Validate));
+        let names = event_names(root);
+        let loop_back_at = names
+            .iter()
+            .position(|name| name == "loop_back")
+            .expect("the loop-back is recorded");
+        let finished_at = names
+            .iter()
+            .position(|name| name == "workflow_finished")
+            .expect("the pause halt ends the run");
+        assert!(loop_back_at < finished_at, "{names:?}");
+        let loop_back = events_named(root, "loop_back");
+        assert_eq!(loop_back[0]["fix"], "StaleReverify", "{loop_back:?}");
+        let finished = events_named(root, "workflow_finished");
+        assert_eq!(finished[0]["reason"], "paused", "{finished:?}");
+        assert_eq!(finished[0]["stage"], "validate", "{finished:?}");
+    }
+
+    /// The control for the test above: with no pause the same loop-back launches
+    /// Code once. The launch fails on the agent-free PATH after the probe records it.
+    #[test]
+    fn without_a_pause_the_auto_loop_back_launches_code() {
+        const NAME: &str = "pipeline_gate::tests::without_a_pause_the_auto_loop_back_launches_code";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5422);
+        let mut state = an_auto_state_at_validate(root, phase, false);
+
+        crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
+        let _ = loop_back_to_code(
+            root,
+            &mut state,
+            FixType::StaleReverify,
+            None,
+            Some(stale_report()),
+            LoopBackReason::ValidateFailure,
+        );
+        let probe = crate::pipeline_launch::LAUNCH_PROBE
+            .take()
+            .expect("the probe was set");
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "one Code launch"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert!(!after.stopped, "no pause, no halt");
+    }
+
     /// A PATH dir whose `codex` waits (bounded, about 60 s) for a file that never
     /// appears, with `sleep` for that wait, so a stage launched onto it stays
     /// running and its supervisor writes no state while the test reads it.
