@@ -345,15 +345,24 @@ pub(crate) fn finish_run(
         Stage::Validate,
         "finished",
         &format!(
-            "phase {} finished: Validate passed; the worktree and branch are kept",
-            state.phase
+            "phase {} finished: Validate passed; the worktree and branch are kept{}",
+            state.phase,
+            finish_pause_note(false)
         ),
     );
     println!(
-        "phase {} finished — Validate passed; the worktree and branch are kept",
-        state.phase
+        "phase {} finished — Validate passed; the worktree and branch are kept{}",
+        state.phase,
+        finish_pause_note(false)
     );
     Ok(())
+}
+
+/// What the finish line and its notify context add when the finish cleared a
+/// pending pause (54.1 D-07): nothing when none was pending.
+fn finish_pause_note(pause_cleared: bool) -> &'static str {
+    let _ = pause_cleared;
+    ""
 }
 
 /// Fire the notify command once for a run that has ended at `stage`, then
@@ -1934,9 +1943,21 @@ mod tests {
         hold_across_wait: bool,
         during_wait: impl FnOnce() -> T,
     ) -> T {
+        with_a_waiter_at_the_gate_of(root, phase, hold_across_wait, |_| {}, during_wait)
+    }
+
+    /// [`with_a_waiter_at_its_gate`] over a saved state `edit` changed first.
+    fn with_a_waiter_at_the_gate_of<T>(
+        root: &Path,
+        phase: PhaseId,
+        hold_across_wait: bool,
+        edit: impl FnOnce(&mut State),
+        during_wait: impl FnOnce() -> T,
+    ) -> T {
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Code;
         state.gate_notify_cmd = Some("true".to_string());
+        edit(&mut state);
         workflow::save_state(&state).unwrap();
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -3501,6 +3522,175 @@ mod tests {
         assert!(
             workflow::load_state(root, phase).unwrap().finished,
             "the run is finished"
+        );
+    }
+
+    /// Operator OQ2: opening a gate other than a question gate clears a pending pause
+    /// in the commit that sets `gate_pending`, with a `pause_cleared` event.
+    #[test]
+    fn opening_a_gate_clears_a_pending_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5431);
+        let (on_disk, cleared) = with_a_waiter_at_the_gate_of(
+            root,
+            phase,
+            false,
+            |state| state.pause_requested = true,
+            || {
+                (
+                    workflow::load_state(root, phase).unwrap(),
+                    events_named(root, "pause_cleared"),
+                )
+            },
+        );
+        assert!(on_disk.gate_pending, "the gate is pending");
+        assert!(!on_disk.pause_requested, "the gate cleared the pause");
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["stage"], "code", "{cleared:?}");
+        assert_eq!(cleared[0]["reason"], "gate", "{cleared:?}");
+    }
+
+    /// D-06, the control for the test above with the gate kind changed: a question
+    /// gate, opened the way the `__ask` server opens it, keeps a pending pause.
+    #[test]
+    fn a_question_gate_keeps_a_pending_pause() {
+        use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5432);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.pause_requested = true;
+        workflow::save_state(&state).unwrap();
+        let option = |id: &str| QuestionOption {
+            id: id.to_string(),
+            label: id.to_string(),
+            description: None,
+        };
+        let spec = QuestionSpec {
+            question_id: devflow_core::question::new_question_id(),
+            question: "Pick one".to_string(),
+            options: vec![option("one"), option("two")],
+            context: None,
+            kind: QuestionKind::Decision,
+            recommended: None,
+        };
+
+        let (_opened, _registration) =
+            Gates::open_question_registered(root, phase, Stage::Code, &spec).unwrap();
+
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "a question gate keeps the pending pause"
+        );
+        assert!(
+            !devflow_core::events::has_event_for_phase(root, phase, "pause_cleared"),
+            "a question gate clears nothing"
+        );
+    }
+
+    /// Runs `name` in its own child with the notify variable removed, as
+    /// `gate_entry_fires_a_notify_cmd_edited_after_the_advance_loaded` does, so the
+    /// state's notify command is the one that runs. Returns whether the caller is
+    /// the child and should run the test body.
+    fn in_a_child_without_the_notify_variable(name: &str) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1"])
+            .env(devflow_core::test_support::CHILD_TEST_ENV, name)
+            .env_remove(devflow_core::gates::GATE_NOTIFY_CMD_ENV)
+            .output()
+            .unwrap();
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        false
+    }
+
+    /// Finishes a Validate state for `phase` saved with `pause_requested` set as
+    /// given, under a notify command that writes its context to a file; returns the
+    /// context the command received.
+    fn the_finish_notify_context(root: &Path, phase: PhaseId, pause_requested: bool) -> String {
+        let sentinels = tempfile::tempdir().unwrap();
+        let sentinel = sentinels.path().join("finish-context");
+        let mut state = noted_state(root, phase, Stage::Validate);
+        state.pause_requested = pause_requested;
+        state.gate_notify_cmd = Some(format!(
+            "printf '%s' \"$DEVFLOW_GATE_CONTEXT\" > '{}'",
+            sentinel.display()
+        ));
+        workflow::save_state(&state).unwrap();
+        let inspect = planning_inspect_reply(root, &root.join(".planning"));
+        let _gsd = GsdStub::answering(
+            root,
+            &[
+                &inspect,
+                PHASE_COMPLETE_REPLY,
+                r#"{"committed":true,"hash":"abc1234"}"#,
+            ],
+        );
+
+        finish_run(root, &mut state, test_permit()).unwrap();
+
+        std::fs::read_to_string(&sentinel).expect("the notify command ran")
+    }
+
+    /// D-07: a pause pending when Validate passes loses to the finish, which clears
+    /// it with a `pause_cleared` event and says so in the notify context the
+    /// operator's hook receives.
+    #[test]
+    fn a_finish_clears_a_pending_pause_and_says_so() {
+        const NAME: &str = "pipeline_gate::tests::a_finish_clears_a_pending_pause_and_says_so";
+        if !in_a_child_without_the_notify_variable(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5433);
+
+        let context = the_finish_notify_context(root, phase, true);
+
+        let after = workflow::load_state(root, phase).unwrap();
+        assert!(after.finished, "the run finished");
+        assert!(!after.pause_requested, "the finish cleared the pause");
+        let cleared = events_named(root, "pause_cleared");
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["stage"], "validate", "{cleared:?}");
+        assert_eq!(cleared[0]["reason"], "finished", "{cleared:?}");
+        assert!(
+            last_event_position(root, "pause_cleared")
+                < last_event_position(root, "workflow_finished"),
+            "the clear precedes the run's end"
+        );
+        assert!(
+            context.ends_with("; its pending pause was cleared because the run finished"),
+            "{context}"
+        );
+    }
+
+    /// The control for the test above with only the request removed: the finish's
+    /// notify context is today's text exactly, and nothing is cleared.
+    #[test]
+    fn a_finish_with_no_pending_pause_says_nothing_of_one() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_finish_with_no_pending_pause_says_nothing_of_one";
+        if !in_a_child_without_the_notify_variable(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5434);
+
+        let context = the_finish_notify_context(root, phase, false);
+
+        assert_eq!(
+            context,
+            format!("phase {phase} finished: Validate passed; the worktree and branch are kept")
+        );
+        assert!(
+            !devflow_core::events::has_event_for_phase(root, phase, "pause_cleared"),
+            "no pending pause, nothing cleared"
         );
     }
 
