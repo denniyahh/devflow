@@ -407,7 +407,7 @@ pub fn update_state_with<T, E: From<WorkflowError>>(
     phase: PhaseId,
     apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
 ) -> Result<T, E> {
-    update_state_with_wait(project_root, phase, None, apply)
+    update_state_with_wait(project_root, phase, None, apply, |_| ())
 }
 
 /// [`update_state_with`] for the verbs whose job is to diagnose a wedge: `stop`,
@@ -422,7 +422,26 @@ pub fn update_state_with_within<T, E: From<WorkflowError>>(
     wait: Duration,
     apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
 ) -> Result<T, E> {
-    update_state_with_wait(project_root, phase, Some(wait), apply)
+    update_state_with_wait(project_root, phase, Some(wait), apply, |_| ())
+}
+
+/// [`update_state_with_within`] with an `after_write` step: once the state `apply`
+/// returned has been written durably, `after_write` runs with the write lock still
+/// held and is given `apply`'s value. A caller that records something about the
+/// write (an event) uses it so the record exists only for a write that landed, and
+/// no other writer can act on the new state before the record is made.
+///
+/// `after_write` is not run when `apply` returns `None` (nothing is written) or
+/// when the write fails. Like `apply`, it must not block, spawn or take another
+/// lock.
+pub fn update_state_with_within_after_write<T, E: From<WorkflowError>>(
+    project_root: &Path,
+    phase: PhaseId,
+    wait: Duration,
+    apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
+    after_write: impl FnOnce(&T),
+) -> Result<T, E> {
+    update_state_with_wait(project_root, phase, Some(wait), apply, after_write)
 }
 
 /// What is on disk for `phase`, as a caller holding the write lock sees it.
@@ -439,6 +458,7 @@ fn update_state_with_wait<T, E: From<WorkflowError>>(
     phase: PhaseId,
     wait: Option<Duration>,
     apply: impl FnOnce(Existing) -> Result<(Option<State>, T), E>,
+    after_write: impl FnOnce(&T),
 ) -> Result<T, E> {
     let _lock = lock_for_write(project_root, phase, wait)?;
     let (next, value) = apply(read_existing(project_root, phase))?;
@@ -452,6 +472,7 @@ fn update_state_with_wait<T, E: From<WorkflowError>>(
         }
         let contents = serde_json::to_string_pretty(&state).map_err(WorkflowError::from)?;
         write_state_atomic(&state_path(project_root, phase), &contents)?;
+        after_write(&value);
     }
     Ok(value)
 }
@@ -1135,6 +1156,67 @@ mod tests {
 
         assert!(unloadable);
         assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+    }
+
+    #[test]
+    fn after_write_runs_after_the_write_with_the_lock_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(50));
+        save_state(&state_in(root, phase, Stage::Code)).unwrap();
+        let mut calls = Vec::new();
+
+        let value = update_state_with_within_after_write(
+            root,
+            phase,
+            Duration::from_secs(5),
+            |existing| {
+                let Existing::Loaded(mut state) = existing else {
+                    panic!("the saved state must load, got {existing:?}");
+                };
+                state.stage = Stage::Validate;
+                Ok::<_, WorkflowError>((Some(state), 7_u32))
+            },
+            |value| {
+                assert_eq!(
+                    load_state(root, phase).unwrap().stage,
+                    Stage::Validate,
+                    "after_write must see the written state on disk"
+                );
+                assert!(
+                    !write_lock_is_free(root, phase),
+                    "after_write must run with the write lock held"
+                );
+                calls.push(*value);
+            },
+        )
+        .unwrap();
+
+        assert_eq!(value, 7);
+        assert_eq!(calls, vec![7], "after_write runs once with apply's value");
+    }
+
+    #[test]
+    fn after_write_does_not_run_when_the_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(50));
+        let path = state_path(root, phase);
+        std::fs::create_dir_all(&path).unwrap();
+        let mut ran = false;
+
+        let result = update_state_with_within_after_write(
+            root,
+            phase,
+            Duration::from_secs(5),
+            |_| Ok::<_, WorkflowError>((Some(state_in(root, phase, Stage::Code)), ())),
+            |()| ran = true,
+        );
+
+        assert!(
+            result.is_err(),
+            "renaming a file onto a directory must fail the write"
+        );
+        assert!(!ran, "after_write must not run for a write that failed");
+        assert!(path.is_dir());
     }
 
     #[test]

@@ -55,6 +55,130 @@ pub(crate) fn until_cap_fired(state: &State) -> bool {
         && state.stop_reason.as_deref() == Some(until_halt_reason(state.stage).as_str())
 }
 
+/// The stop reason a pause halt records after `stage` completed (#342, 54.1 D-03).
+pub(crate) fn pause_halt_reason(stage: Stage) -> String {
+    format!("paused after {stage} completed (devflow pause)")
+}
+
+/// The stage a pause halt completed, or `None` when `state` was not halted by a pause.
+///
+/// Read from the stop reason, never from `state.stage`: the halt at auto mode's
+/// loop-back to Code leaves `stage` at Code after Validate completed.
+pub(crate) fn paused_after(state: &State) -> Option<Stage> {
+    if !state.stopped {
+        return None;
+    }
+    let reason = state.stop_reason.as_deref()?;
+    [Stage::Plan, Stage::Code, Stage::Validate]
+        .into_iter()
+        .find(|stage| pause_halt_reason(*stage) == reason)
+}
+
+/// Whether `state` is stopped because a pause request halted it at a boundary.
+pub(crate) fn pause_fired(state: &State) -> bool {
+    paused_after(state).is_some()
+}
+
+/// The halt a boundary makes, for the `--until` cap and for a pause alike: the
+/// run stops before entering `target`, which the resume launches (#281). The
+/// caller commits it.
+fn apply_boundary_halt(s: &mut State, reason: String, target: Stage) {
+    s.stopped = true;
+    s.stop_reason = Some(reason);
+    // #281 (D-09): the resume launches the stage this move was going to.
+    s.until_halt_target = Some(target);
+    // T-20-03b / doctor gap (D-09): clear gate_pending so doctor does
+    // not misreport this intentional stop as a gate with no waiter.
+    s.gate_pending = false;
+    // D-09: a run halted after its stage is no longer mid-fix, and the
+    // fix pass's note goes with it.
+    s.code_fix = None;
+    s.code_fix_note = None;
+    s.code_fix_report = None;
+    // U7: the run leaves the stage, so the stage's relaunch note goes.
+    s.relaunch_note = None;
+    // D-04: a finished reviews pass is spent here, as `enter_stage` would.
+    s.reviews_pass = false;
+    // #342: a halt at the boundary spends a pending pause, whichever halt it is.
+    s.pause_requested = false;
+}
+
+/// End a run a pause halted after `completed` (#342, 54.1 D-03): records the
+/// run's end with reason `paused`, then notifies once, as the `--until` halt does.
+fn end_paused_run(project_root: &Path, state: &State, completed: Stage) {
+    events::emit(
+        project_root,
+        state.phase,
+        "workflow_finished",
+        serde_json::json!({ "reason": "paused", "stage": completed.to_string() }),
+    );
+    notify_run_end(
+        project_root,
+        state,
+        completed,
+        "paused",
+        &format!(
+            "phase {} paused after {completed} completed (devflow pause); continue it with `devflow resume --phase {}`",
+            state.phase, state.phase
+        ),
+    );
+}
+
+/// Halt the run before a gate answer relaunches `stage` when a pause is pending
+/// (WR-02, operator decision option b; run-notes decision 7: stop before that stage
+/// launches, the answer is saved and resume launches it). Returns whether it halted.
+///
+/// Who meets this halt: a pause committed after `open_and_await` committed the
+/// answer's `gate_pending = false`, since the verb refuses while a gate is pending.
+/// It decides on the on-disk state under the write lock. With no pause pending it
+/// writes nothing and leaves `state` untouched. On a halt the run stays at `stage`
+/// with no halt target, so `devflow resume` relaunches it (`resume_advance`); the
+/// answer stays with it: a reject's relaunch note, a fix and the gap-closure and
+/// reviews markers are kept.
+pub(crate) fn pause_before_relaunch(
+    project_root: &Path,
+    state: &mut State,
+    stage: Stage,
+) -> Result<bool, CliError> {
+    let halted =
+        devflow_core::workflow::update_state_with(project_root, state.phase, |existing| {
+            let devflow_core::workflow::Existing::Loaded(mut s) = existing else {
+                // Nothing to decide on: the relaunch that follows reports the state.
+                return Ok::<_, CliError>((None, None));
+            };
+            if !s.pause_requested {
+                return Ok((None, None));
+            }
+            s.stopped = true;
+            s.stop_reason = Some(pause_halt_reason(stage));
+            s.until_halt_target = None;
+            s.gate_pending = false;
+            s.pause_requested = false;
+            Ok((Some(s.clone()), Some(s)))
+        })?;
+    let Some(halted) = halted else {
+        return Ok(false);
+    };
+    *state = halted;
+    println!(
+        "pause: phase {phase} paused after {stage} completed (devflow pause); {stage} relaunches when `devflow resume --phase {phase}` runs",
+        phase = state.phase
+    );
+    end_paused_run(project_root, state, stage);
+    Ok(true)
+}
+
+/// What the one commit at a boundary decided (see [`transition`]).
+enum Boundary {
+    /// The `--until` cap halted the run; `cleared_pause` says a pending pause went
+    /// with it.
+    UntilHalt { cleared_pause: bool },
+    /// A pending pause halted the run.
+    PauseHalt,
+    /// The run entered the next stage.
+    Entered,
+}
+
 /// Persist the new stage `to` and launch its agent.
 ///
 /// `infra_failures` resets unconditionally on every successful transition
@@ -92,61 +216,79 @@ pub(crate) fn transition(
     // transition is the gap-closure route to Plan (GATE-03), which runs under
     // `--until validate` as the loop-back to Code does: `--until validate`
     // halts nothing.
-    if state.stop_until == Some(from) && from != Stage::Validate {
-        commit(state, |s| {
-            s.stopped = true;
-            s.stop_reason = Some(until_halt_reason(from));
-            // #281 (D-09): the resume launches the stage this move was going to.
-            s.until_halt_target = Some(to);
-            // T-20-03b / doctor gap (D-09): clear gate_pending so doctor does
-            // not misreport this intentional stop as a gate with no waiter.
-            s.gate_pending = false;
-            // D-09: a run halted after its stage is no longer mid-fix, and the
-            // fix pass's note goes with it.
-            s.code_fix = None;
-            s.code_fix_note = None;
-            s.code_fix_report = None;
-            // U7: the run leaves the stage, so the stage's relaunch note goes.
-            s.relaunch_note = None;
-            // D-04: a finished reviews pass is spent here, as `enter_stage` would.
-            s.reviews_pass = false;
-        })?;
-        events::emit(
-            project_root,
-            state.phase,
-            "workflow_finished",
-            serde_json::json!({
-                "reason": "stopped_at",
-                "stage": from.to_string(),
-            }),
-        );
-        // D-06/D-29: the halt ends the run too, so it notifies once, after
-        // `workflow_finished`. `finish_run` is the other end site; one run end
-        // reaches only one of them.
-        notify_run_end(
-            project_root,
-            state,
-            from,
-            "stopped_at",
-            &format!(
-                "phase {} stopped after {from} completed (--until {from})",
-                state.phase
-            ),
-        );
-        return Ok(None);
+    //
+    // #342 (54.1 D-02): a pause is decided in the same commit, read from the
+    // on-disk state under the write lock, so a request another process wrote
+    // after this copy loaded is never missed. Unlike the cap it also halts
+    // after Validate (operator OQ1). A pause and a cap due at this boundary halt
+    // as the cap (operator decision 2026-11-30), and the cleared request is
+    // recorded with a `pause_cleared` event.
+    let until_due = state.stop_until == Some(from) && from != Stage::Validate;
+    let mut boundary = Boundary::Entered;
+    commit(state, |s| {
+        boundary = if until_due {
+            let cleared_pause = s.pause_requested;
+            apply_boundary_halt(s, until_halt_reason(from), to);
+            Boundary::UntilHalt { cleared_pause }
+        } else if s.pause_requested {
+            apply_boundary_halt(s, pause_halt_reason(from), to);
+            Boundary::PauseHalt
+        } else {
+            enter_stage(s, from, to);
+            Boundary::Entered
+        };
+    })?;
+    match boundary {
+        Boundary::UntilHalt { cleared_pause } => {
+            if cleared_pause {
+                events::emit(
+                    project_root,
+                    state.phase,
+                    "pause_cleared",
+                    serde_json::json!({ "stage": from.to_string(), "reason": "until" }),
+                );
+            }
+            events::emit(
+                project_root,
+                state.phase,
+                "workflow_finished",
+                serde_json::json!({
+                    "reason": "stopped_at",
+                    "stage": from.to_string(),
+                }),
+            );
+            // D-06/D-29: the halt ends the run too, so it notifies once, after
+            // `workflow_finished`. `finish_run` is the other end site; one run end
+            // reaches only one of them.
+            notify_run_end(
+                project_root,
+                state,
+                from,
+                "stopped_at",
+                &format!(
+                    "phase {} stopped after {from} completed (--until {from})",
+                    state.phase
+                ),
+            );
+            Ok(None)
+        }
+        Boundary::PauseHalt => {
+            end_paused_run(project_root, state, from);
+            Ok(None)
+        }
+        Boundary::Entered => {
+            events::emit(
+                project_root,
+                state.phase,
+                "transition",
+                serde_json::json!({
+                    "from": from.to_string(),
+                    "to": to.to_string(),
+                }),
+            );
+            launch_stage(state, None, Some(from))
+        }
     }
-
-    commit(state, |s| enter_stage(s, from, to))?;
-    events::emit(
-        project_root,
-        state.phase,
-        "transition",
-        serde_json::json!({
-            "from": from.to_string(),
-            "to": to.to_string(),
-        }),
-    );
-    launch_stage(state, None, Some(from))
 }
 
 /// Enter `to` from `from`: the bookkeeping a stage advance makes, shared by
@@ -222,7 +364,11 @@ pub(crate) fn finish_run(
     // the finish, never a hand-off. A stop that lands
     // where no finish is permitted keeps its handling at the next safe point.
     let _ = close_gate(project_root, state.phase, state.stage);
+    // D-07 (#342): a finish wins over a pending pause, clearing it in this commit.
+    let mut cleared_pause = false;
     commit(state, |s| {
+        cleared_pause = s.pause_requested;
+        s.pause_requested = false;
         s.stopped = true;
         s.finished = true;
         s.stop_reason = Some(FINISHED_STOP_REASON.to_string());
@@ -234,6 +380,14 @@ pub(crate) fn finish_run(
         s.gap_closure_pass = false;
     })?;
     registry::deregister(project_root, state.phase);
+    if cleared_pause {
+        events::emit(
+            project_root,
+            state.phase,
+            "pause_cleared",
+            serde_json::json!({ "stage": "validate", "reason": "finished" }),
+        );
+    }
     events::emit(
         project_root,
         state.phase,
@@ -247,15 +401,27 @@ pub(crate) fn finish_run(
         Stage::Validate,
         "finished",
         &format!(
-            "phase {} finished: Validate passed; the worktree and branch are kept",
-            state.phase
+            "phase {} finished: Validate passed; the worktree and branch are kept{}",
+            state.phase,
+            finish_pause_note(cleared_pause)
         ),
     );
     println!(
-        "phase {} finished — Validate passed; the worktree and branch are kept",
-        state.phase
+        "phase {} finished — Validate passed; the worktree and branch are kept{}",
+        state.phase,
+        finish_pause_note(cleared_pause)
     );
     Ok(())
+}
+
+/// What the finish line and its notify context add when the finish cleared a
+/// pending pause (54.1 D-07): nothing when none was pending.
+fn finish_pause_note(pause_cleared: bool) -> &'static str {
+    if pause_cleared {
+        "; its pending pause was cleared because the run finished"
+    } else {
+        ""
+    }
 }
 
 /// Fire the notify command once for a run that has ended at `stage`, then
@@ -318,6 +484,17 @@ impl LoopBackReason {
 /// for an unattended loop-back or an approval: the fix pass carries it to its
 /// agent. `reverify_report` is what GSD said when the fix is `StaleReverify`
 /// (D-32 part 1); it is ignored for every other fix.
+///
+/// A pending pause halts the loop-back after its commit (#342, operator OQ1): the
+/// run stops at Code with the fix committed and launches nothing, so a resume
+/// relaunches the fix pass. It applies to every `reason`: an auto loop-back
+/// (`ValidateFailure`, `ValidateFailureNoBaseline`) meets a pause accepted while
+/// Validate ran; a gate answer's loop-back (`GateResponse`) meets one only when the
+/// request was committed after `open_and_await` committed the answer's
+/// `gate_pending = false` and before this commit, since `devflow pause` refuses
+/// while `gate_pending` is set. Such a request belongs to the boundary the answer's
+/// route crosses: the run halts before launching the answered fix, and resume
+/// launches it (operator decision 2026-11-30).
 pub(crate) fn loop_back_to_code(
     project_root: &Path,
     state: &mut State,
@@ -329,6 +506,10 @@ pub(crate) fn loop_back_to_code(
     let from = state.stage;
     let prompt =
         prepare_loop_back_to_code(project_root, state, fix, note, reverify_report, reason)?;
+    if pause_fired(state) {
+        end_paused_run(project_root, state, from);
+        return Ok(None);
+    }
     launch_stage(state, Some(prompt), Some(from))
 }
 
@@ -339,6 +520,12 @@ pub(crate) fn loop_back_to_code(
 /// and returns the fix prompt the caller should launch with. The fix type and
 /// its `note` are persisted in one commit (`code_fix`, `code_fix_note`), so a
 /// replay of the fix pass renders the same note.
+///
+/// The same commit reads a pending pause on the on-disk state (#342): when one is
+/// set it records the run stopped with [`pause_halt_reason`] of the stage that
+/// completed and clears the request, keeping the move to Code and the fix, so
+/// [`loop_back_to_code`] launches nothing and a resume relaunches the fix pass (see
+/// there for who meets this halt).
 pub(crate) fn prepare_loop_back_to_code(
     project_root: &Path,
     state: &mut State,
@@ -371,6 +558,14 @@ pub(crate) fn prepare_loop_back_to_code(
         // relaunch note itself; the prompt below is built with none, so the
         // prompt and the persisted state agree.
         s.relaunch_note = None;
+        // #342 (operator OQ1): a pending pause halts here, at Code with the fix
+        // kept; with no halt target the resume relaunches Code, not an advance.
+        if s.pause_requested {
+            s.stopped = true;
+            s.stop_reason = Some(pause_halt_reason(gate_stage));
+            s.until_halt_target = None;
+            s.pause_requested = false;
+        }
     })?;
     events::emit(
         project_root,
@@ -384,10 +579,17 @@ pub(crate) fn prepare_loop_back_to_code(
             "fix": format!("{fix:?}"),
         }),
     );
-    println!(
-        "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
-        state.phase_validate_failures, state.consecutive_failures
-    );
+    if pause_fired(state) {
+        println!(
+            "pause: phase {phase} paused after {gate_stage} completed (devflow pause); its fix pass runs when `devflow resume --phase {phase}` relaunches Code",
+            phase = state.phase
+        );
+    } else {
+        println!(
+            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
+            state.phase_validate_failures, state.consecutive_failures
+        );
+    }
     Ok(devflow_core::agents::driver_for(state.agent).render_prompt(
         &devflow_core::prompt::StageIntent::Code {
             phase: state.phase,
@@ -807,12 +1009,40 @@ fn open_and_await(
     let (question, question_event) = contexts;
     let mut context = question.to_string();
     let mut event_context = question_event.to_string();
-    commit(state, |s| s.gate_pending = true)?;
+    // Operator OQ2 (#342): opening a gate clears a pending pause in the commit that
+    // sets `gate_pending`; `devflow pause` is then refused at this gate. This is the
+    // only production writer of `gate_pending = true`, so every gate but a question
+    // gate (the `__ask` server opens those) passes here.
+    let mut cleared_pause = false;
+    commit(state, |s| {
+        cleared_pause = s.pause_requested;
+        s.gate_pending = true;
+        s.pause_requested = false;
+    })?;
+    if cleared_pause {
+        // The clear is durable now, so it is recorded whether or not the gate publishes.
+        events::emit(
+            project_root,
+            state.phase,
+            "pause_cleared",
+            serde_json::json!({ "stage": stage.to_string(), "reason": "gate" }),
+        );
+    }
+    let mut announce_cleared_pause = cleared_pause;
     loop {
         // A crash inside this call before the publish leaves `gate_pending` with no
         // gate file, which `doctor`'s `check_gate_pending_without_gate` reports.
         let (opened, registration) =
             Gates::open_registered(project_root, state.phase, stage, label, &context)?;
+        if announce_cleared_pause {
+            // Only once the gate is published, so a gate that never opened is never
+            // announced.
+            println!(
+                "pause: the pending pause of phase {} was cleared: the run waits at its {stage} gate",
+                state.phase
+            );
+            announce_cleared_pause = false;
+        }
         let gate_id = &opened.gate_id;
         println!(
             "gate written: .devflow/gates/{}-{stage}.json — awaiting response",
@@ -1800,9 +2030,21 @@ mod tests {
         hold_across_wait: bool,
         during_wait: impl FnOnce() -> T,
     ) -> T {
+        with_a_waiter_at_the_gate_of(root, phase, hold_across_wait, |_| {}, during_wait)
+    }
+
+    /// [`with_a_waiter_at_its_gate`] over a saved state `edit` changed first.
+    fn with_a_waiter_at_the_gate_of<T>(
+        root: &Path,
+        phase: PhaseId,
+        hold_across_wait: bool,
+        edit: impl FnOnce(&mut State),
+        during_wait: impl FnOnce() -> T,
+    ) -> T {
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Code;
         state.gate_notify_cmd = Some("true".to_string());
+        edit(&mut state);
         workflow::save_state(&state).unwrap();
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -2197,6 +2439,347 @@ mod tests {
             "the other writer's change survives the transition"
         );
         assert_eq!(after.stage, Stage::Validate, "the transition's own write");
+    }
+
+    /// Every event's name in `root`'s log, in the order recorded.
+    fn event_names(root: &Path) -> Vec<String> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|event| event["event"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// A state at `stage` saved for `phase`, a copy loaded from it, and then a pause
+    /// request committed by a second writer, so the copy predates the request.
+    fn a_copy_loaded_before_a_pause(root: &Path, phase: PhaseId, stage: Stage) -> State {
+        init_repo(root);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = stage;
+        workflow::save_state(&state).unwrap();
+        let copy = workflow::load_state(root, phase).unwrap();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.pause_requested = true;
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+        assert!(!copy.pause_requested, "the copy predates the request");
+        copy
+    }
+
+    /// #342 (54.1 D-02): a pause committed by another process after the runner loaded
+    /// its copy halts the next boundary: the decision reads the on-disk state inside
+    /// the commit that would enter the next stage.
+    #[test]
+    fn a_pause_committed_after_the_copy_loaded_halts_the_transition() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_pause_committed_after_the_copy_loaded_halts_the_transition";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5411);
+        let mut copy = a_copy_loaded_before_a_pause(root, phase, Stage::Plan);
+
+        let launch = transition(root, &mut copy, Stage::Code);
+
+        assert!(
+            matches!(launch, Ok(None)),
+            "a pause halts the transition: {launch:?}"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert!(after.stopped, "the pause stops the run");
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some("paused after plan completed (devflow pause)")
+        );
+        assert_eq!(after.until_halt_target, Some(Stage::Code));
+        assert_eq!(after.stage, Stage::Plan, "the halt enters no stage");
+        assert!(!after.pause_requested, "the halt clears the request");
+        let finished =
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_finished")
+                .expect("the pause halt ends the run");
+        assert_eq!(finished["reason"], "paused", "{finished}");
+        assert_eq!(finished["stage"], "plan", "{finished}");
+        assert!(
+            !devflow_core::events::has_event_for_phase(root, phase, "transition"),
+            "a pause halt records no transition"
+        );
+    }
+
+    /// The control for the test above: the same transition with no pause request
+    /// enters the next stage. Its launch fails on the agent-free PATH after the commit,
+    /// which is not this test's subject.
+    #[test]
+    fn without_a_pause_the_transition_enters_the_next_stage() {
+        const NAME: &str =
+            "pipeline_gate::tests::without_a_pause_the_transition_enters_the_next_stage";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5412);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Plan;
+        workflow::save_state(&state).unwrap();
+        let mut copy = workflow::load_state(root, phase).unwrap();
+
+        let _ = transition(root, &mut copy, Stage::Code);
+
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.stage, Stage::Code, "the transition entered Code");
+        assert!(!after.stopped, "no pause, no halt");
+        let moved = devflow_core::events::last_event_of_kind_for_phase(root, phase, "transition")
+            .expect("the move records a transition");
+        assert_eq!(moved["from"], "plan", "{moved}");
+        assert_eq!(moved["to"], "code", "{moved}");
+    }
+
+    /// A pause and an `--until` cap due at the same boundary halt as the cap (operator
+    /// decision 2026-11-30), at the collision `--until code` makes: the pause is
+    /// committed while Code runs and Code completes. The cleared request is recorded
+    /// with a `pause_cleared` event before the run's end.
+    #[test]
+    fn a_pause_and_an_until_cap_due_at_one_boundary_halt_as_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5413);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.stop_until = Some(Stage::Code);
+        workflow::save_state(&state).unwrap();
+        let mut copy = workflow::load_state(root, phase).unwrap();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.pause_requested = true;
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+
+        let launch = transition(root, &mut copy, Stage::Validate);
+
+        assert!(matches!(launch, Ok(None)), "the cap halts: {launch:?}");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some(until_halt_reason(Stage::Code).as_str())
+        );
+        assert!(until_cap_fired(&after), "the cap's halt, not a pause's");
+        assert_eq!(after.until_halt_target, Some(Stage::Validate));
+        assert!(!after.pause_requested, "the cap's halt clears the request");
+        let names = event_names(root);
+        let cleared_at = names
+            .iter()
+            .position(|name| name == "pause_cleared")
+            .expect("the cleared request is recorded");
+        let finished_at = names
+            .iter()
+            .position(|name| name == "workflow_finished")
+            .expect("the cap ends the run");
+        assert!(
+            cleared_at < finished_at,
+            "the clear precedes the end: {names:?}"
+        );
+        let cleared = events_named(root, "pause_cleared");
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["stage"], "code", "{cleared:?}");
+        assert_eq!(cleared[0]["reason"], "until", "{cleared:?}");
+        let finished = events_named(root, "workflow_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(finished[0]["reason"], "stopped_at", "{finished:?}");
+    }
+
+    /// Operator OQ1: a pause halts the gap-closure move from Validate to Plan, which
+    /// the `--until` halt never stops.
+    #[test]
+    fn a_pause_halts_the_gap_closure_move_from_validate_to_plan() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_pause_halts_the_gap_closure_move_from_validate_to_plan";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5414);
+        let mut copy = a_copy_loaded_before_a_pause(root, phase, Stage::Validate);
+
+        let launch = transition(root, &mut copy, Stage::Plan);
+
+        assert!(
+            matches!(launch, Ok(None)),
+            "a pause halts the gap-closure move: {launch:?}"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some("paused after validate completed (devflow pause)")
+        );
+        assert_eq!(after.until_halt_target, Some(Stage::Plan));
+        assert!(
+            !after.gap_closure_pass,
+            "the halt starts no gap-closure pass"
+        );
+    }
+
+    /// `paused_after` names the stage a pause halt completed, read from the stop
+    /// reason, so the loop-back halt (stage Code after Validate completed) names
+    /// Validate; every other stop and a running state give `None`.
+    #[test]
+    fn paused_after_names_the_stage_a_pause_halt_completed() {
+        let at = |stage: Stage, stopped: bool, reason: &str| {
+            let mut state = State::new(
+                PhaseId::new(5415),
+                AgentKind::Claude,
+                Mode::Auto,
+                std::path::PathBuf::from("/nonexistent"),
+            );
+            state.stage = stage;
+            state.stopped = stopped;
+            state.stop_reason = Some(reason.to_string());
+            state
+        };
+        let loop_back_halt = at(Stage::Code, true, &pause_halt_reason(Stage::Validate));
+        assert_eq!(paused_after(&loop_back_halt), Some(Stage::Validate));
+        let plan_halt = at(Stage::Plan, true, &pause_halt_reason(Stage::Plan));
+        assert_eq!(paused_after(&plan_halt), Some(Stage::Plan));
+        let until_halt = at(Stage::Plan, true, &until_halt_reason(Stage::Plan));
+        assert_eq!(paused_after(&until_halt), None, "an --until halt");
+        let operator_stop = at(Stage::Plan, true, "operator stop");
+        assert_eq!(paused_after(&operator_stop), None, "an operator stop");
+        let running = at(Stage::Plan, false, &pause_halt_reason(Stage::Plan));
+        assert_eq!(paused_after(&running), None, "a running state");
+    }
+
+    /// An auto-mode state at Validate for `phase`, saved, with a pause committed to
+    /// it when `pause` is set; returns the state as it stands on disk.
+    fn an_auto_state_at_validate(root: &Path, phase: PhaseId, pause: bool) -> State {
+        init_repo(root);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+        if pause {
+            workflow::update_state(root, phase, |on_disk| {
+                on_disk.pause_requested = true;
+                Ok::<(), workflow::WorkflowError>(())
+            })
+            .unwrap();
+        }
+        workflow::load_state(root, phase).unwrap()
+    }
+
+    /// The re-verify report auto mode's loop-back carries.
+    fn stale_report() -> ReverifyReport {
+        ReverifyReport {
+            status: "stale".to_string(),
+            route: "execute-phase".to_string(),
+            next_action: None,
+        }
+    }
+
+    /// Operator OQ1: a pause halts auto mode's re-verify loop-back from Validate to
+    /// Code after the loop-back commit, keeping the fix so a resume relaunches it.
+    #[test]
+    fn a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix() {
+        const NAME: &str = "pipeline_gate::tests::a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5421);
+        let mut state = an_auto_state_at_validate(root, phase, true);
+
+        crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
+        let launch = loop_back_to_code(
+            root,
+            &mut state,
+            FixType::StaleReverify,
+            None,
+            Some(stale_report()),
+            LoopBackReason::ValidateFailure,
+        );
+        let probe = crate::pipeline_launch::LAUNCH_PROBE
+            .take()
+            .expect("the probe was set");
+
+        assert!(
+            matches!(launch, Ok(None)),
+            "a pause halts the loop-back: {launch:?}"
+        );
+        assert!(probe.is_empty(), "the halt launches nothing: {probe:?}");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            after.stage,
+            Stage::Code,
+            "the loop-back commit moved to Code"
+        );
+        assert_eq!(
+            after.code_fix,
+            Some(FixType::StaleReverify),
+            "the fix is kept"
+        );
+        assert_eq!(
+            after.code_fix_report,
+            Some(stale_report()),
+            "its report is kept"
+        );
+        assert!(after.stopped, "the pause stops the run");
+        assert_eq!(
+            after.stop_reason.as_deref(),
+            Some("paused after validate completed (devflow pause)")
+        );
+        assert_eq!(after.until_halt_target, None, "resume relaunches Code");
+        assert!(!after.pause_requested, "the halt clears the request");
+        assert_eq!(paused_after(&after), Some(Stage::Validate));
+        let names = event_names(root);
+        let loop_back_at = names
+            .iter()
+            .position(|name| name == "loop_back")
+            .expect("the loop-back is recorded");
+        let finished_at = names
+            .iter()
+            .position(|name| name == "workflow_finished")
+            .expect("the pause halt ends the run");
+        assert!(loop_back_at < finished_at, "{names:?}");
+        let loop_back = events_named(root, "loop_back");
+        assert_eq!(loop_back[0]["fix"], "StaleReverify", "{loop_back:?}");
+        let finished = events_named(root, "workflow_finished");
+        assert_eq!(finished[0]["reason"], "paused", "{finished:?}");
+        assert_eq!(finished[0]["stage"], "validate", "{finished:?}");
+    }
+
+    /// The control for the test above: with no pause the same loop-back launches
+    /// Code once. The launch fails on the agent-free PATH after the probe records it.
+    #[test]
+    fn without_a_pause_the_auto_loop_back_launches_code() {
+        const NAME: &str = "pipeline_gate::tests::without_a_pause_the_auto_loop_back_launches_code";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5422);
+        let mut state = an_auto_state_at_validate(root, phase, false);
+
+        crate::pipeline_launch::LAUNCH_PROBE.set(Some(Vec::new()));
+        let _ = loop_back_to_code(
+            root,
+            &mut state,
+            FixType::StaleReverify,
+            None,
+            Some(stale_report()),
+            LoopBackReason::ValidateFailure,
+        );
+        let probe = crate::pipeline_launch::LAUNCH_PROBE
+            .take()
+            .expect("the probe was set");
+
+        assert_eq!(
+            probe,
+            vec![(Stage::Code, AgentKind::Claude)],
+            "one Code launch"
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert!(!after.stopped, "no pause, no halt");
     }
 
     /// A PATH dir whose `codex` waits (bounded, about 60 s) for a file that never
@@ -2713,9 +3296,10 @@ mod tests {
         sites
     }
 
-    /// Why `sites` breaks the rule, or nothing when exactly two sites exist,
-    /// both in `pipeline_gate.rs`: `finish_run` with reason `finished` and
-    /// `transition` with reason `stopped_at`, and no constant names the event.
+    /// Why `sites` breaks the rule, or nothing when exactly three sites exist,
+    /// all in `pipeline_gate.rs`: `finish_run` with reason `finished`,
+    /// `transition` with reason `stopped_at` and `end_paused_run` with reason
+    /// `paused`, and no constant names the event.
     fn workflow_finished_violations(sites: &[FinishedSite]) -> Vec<String> {
         let mut violations: Vec<String> = sites
             .iter()
@@ -2727,18 +3311,23 @@ mod tests {
                 && ((site.function == "finish_run"
                     && site.payload.contains(r#""reason": "finished""#))
                     || (site.function == "transition"
-                        && site.payload.contains(r#""reason": "stopped_at""#)))
+                        && site.payload.contains(r#""reason": "stopped_at""#))
+                    || (site.function == "end_paused_run"
+                        && site.payload.contains(r#""reason": "paused""#)))
         };
-        violations.extend(
-            sites.iter().filter(|site| !allowed(site)).map(|site| {
-                format!("an emission outside finish_run and the --until halt: {site:?}")
-            }),
-        );
+        violations.extend(sites.iter().filter(|site| !allowed(site)).map(|site| {
+            format!("an emission outside finish_run, the --until halt and the pause halt: {site:?}")
+        }));
         let functions: std::collections::BTreeSet<&str> =
             sites.iter().map(|site| site.function.as_str()).collect();
-        if sites.len() != 2 || functions != ["finish_run", "transition"].into_iter().collect() {
+        if sites.len() != 3
+            || functions
+                != ["end_paused_run", "finish_run", "transition"]
+                    .into_iter()
+                    .collect()
+        {
             violations.push(format!(
-                "expected exactly two sites (finish_run, transition), found {}: {sites:?}",
+                "expected exactly three sites (finish_run, transition, end_paused_run), found {}: {sites:?}",
                 sites.len()
             ));
         }
@@ -2762,16 +3351,17 @@ mod tests {
         files
     }
 
-    /// D-45 rule 1 beside D-29: outside test code in both crates' `src/`, the
-    /// `"workflow_finished"` literal occurs exactly twice, both in
-    /// `pipeline_gate.rs`: in `finish_run` (reason `finished`) and in
-    /// `transition`'s `--until` halt (reason `stopped_at`). The tree is walked at
-    /// test time, so a new file is covered. Controls in the same test: a planted
-    /// third emission in another function and a planted constant naming the
-    /// event each report a violation; and since the real tree must yield exactly
-    /// two sites, a walk that reads no file fails too.
+    /// D-45 rule 1 beside D-29 and #342: outside test code in both crates' `src/`,
+    /// the `"workflow_finished"` literal occurs exactly three times, all in
+    /// `pipeline_gate.rs`: in `finish_run` (reason `finished`), in `transition`'s
+    /// `--until` halt (reason `stopped_at`) and in `end_paused_run` (reason
+    /// `paused`). The tree is walked at test time, so a new file is covered.
+    /// Controls in the same test: a planted fourth emission in another function,
+    /// a planted `paused` emission in `transition` and a planted constant naming
+    /// the event each report a violation; and since the real tree must yield
+    /// exactly three sites, a walk that reads no file fails too.
     #[test]
-    fn workflow_finished_is_emitted_only_by_finish_run_and_the_until_halt() {
+    fn workflow_finished_is_emitted_only_by_finish_run_the_until_halt_and_the_pause_halt() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut sites = Vec::new();
         for dir in [manifest.join("src"), manifest.join("../devflow-core/src")] {
@@ -2793,7 +3383,19 @@ mod tests {
         ));
         assert!(
             !workflow_finished_violations(&with_third).is_empty(),
-            "control: a third emission site is a violation"
+            "control: a fourth emission site is a violation"
+        );
+        let planted_paused = format!(
+            "fn transition() {{\n    events::emit(root, phase, {emit}, json!({{ \"reason\": \"paused\" }}));\n}}\n"
+        );
+        let mut with_paused_in_transition = sites.clone();
+        with_paused_in_transition.extend(workflow_finished_sites(
+            "src/pipeline_gate.rs",
+            &planted_paused,
+        ));
+        assert!(
+            !workflow_finished_violations(&with_paused_in_transition).is_empty(),
+            "control: a paused emission outside end_paused_run is a violation"
         );
         let planted_const = format!("const EVENT: &str = {emit};\n");
         let mut with_const = sites.clone();
@@ -3007,6 +3609,175 @@ mod tests {
         assert!(
             workflow::load_state(root, phase).unwrap().finished,
             "the run is finished"
+        );
+    }
+
+    /// Operator OQ2: opening a gate other than a question gate clears a pending pause
+    /// in the commit that sets `gate_pending`, with a `pause_cleared` event.
+    #[test]
+    fn opening_a_gate_clears_a_pending_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5431);
+        let (on_disk, cleared) = with_a_waiter_at_the_gate_of(
+            root,
+            phase,
+            false,
+            |state| state.pause_requested = true,
+            || {
+                (
+                    workflow::load_state(root, phase).unwrap(),
+                    events_named(root, "pause_cleared"),
+                )
+            },
+        );
+        assert!(on_disk.gate_pending, "the gate is pending");
+        assert!(!on_disk.pause_requested, "the gate cleared the pause");
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["stage"], "code", "{cleared:?}");
+        assert_eq!(cleared[0]["reason"], "gate", "{cleared:?}");
+    }
+
+    /// D-06, the control for the test above with the gate kind changed: a question
+    /// gate, opened the way the `__ask` server opens it, keeps a pending pause.
+    #[test]
+    fn a_question_gate_keeps_a_pending_pause() {
+        use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5432);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.pause_requested = true;
+        workflow::save_state(&state).unwrap();
+        let option = |id: &str| QuestionOption {
+            id: id.to_string(),
+            label: id.to_string(),
+            description: None,
+        };
+        let spec = QuestionSpec {
+            question_id: devflow_core::question::new_question_id(),
+            question: "Pick one".to_string(),
+            options: vec![option("one"), option("two")],
+            context: None,
+            kind: QuestionKind::Decision,
+            recommended: None,
+        };
+
+        let (_opened, _registration) =
+            Gates::open_question_registered(root, phase, Stage::Code, &spec).unwrap();
+
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "a question gate keeps the pending pause"
+        );
+        assert!(
+            !devflow_core::events::has_event_for_phase(root, phase, "pause_cleared"),
+            "a question gate clears nothing"
+        );
+    }
+
+    /// Runs `name` in its own child with the notify variable removed, as
+    /// `gate_entry_fires_a_notify_cmd_edited_after_the_advance_loaded` does, so the
+    /// state's notify command is the one that runs. Returns whether the caller is
+    /// the child and should run the test body.
+    fn in_a_child_without_the_notify_variable(name: &str) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1"])
+            .env(devflow_core::test_support::CHILD_TEST_ENV, name)
+            .env_remove(devflow_core::gates::GATE_NOTIFY_CMD_ENV)
+            .output()
+            .unwrap();
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        false
+    }
+
+    /// Finishes a Validate state for `phase` saved with `pause_requested` set as
+    /// given, under a notify command that writes its context to a file; returns the
+    /// context the command received.
+    fn the_finish_notify_context(root: &Path, phase: PhaseId, pause_requested: bool) -> String {
+        let sentinels = tempfile::tempdir().unwrap();
+        let sentinel = sentinels.path().join("finish-context");
+        let mut state = noted_state(root, phase, Stage::Validate);
+        state.pause_requested = pause_requested;
+        state.gate_notify_cmd = Some(format!(
+            "printf '%s' \"$DEVFLOW_GATE_CONTEXT\" > '{}'",
+            sentinel.display()
+        ));
+        workflow::save_state(&state).unwrap();
+        let inspect = planning_inspect_reply(root, &root.join(".planning"));
+        let _gsd = GsdStub::answering(
+            root,
+            &[
+                &inspect,
+                PHASE_COMPLETE_REPLY,
+                r#"{"committed":true,"hash":"abc1234"}"#,
+            ],
+        );
+
+        finish_run(root, &mut state, test_permit()).unwrap();
+
+        std::fs::read_to_string(&sentinel).expect("the notify command ran")
+    }
+
+    /// D-07: a pause pending when Validate passes loses to the finish, which clears
+    /// it with a `pause_cleared` event and says so in the notify context the
+    /// operator's hook receives.
+    #[test]
+    fn a_finish_clears_a_pending_pause_and_says_so() {
+        const NAME: &str = "pipeline_gate::tests::a_finish_clears_a_pending_pause_and_says_so";
+        if !in_a_child_without_the_notify_variable(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5433);
+
+        let context = the_finish_notify_context(root, phase, true);
+
+        let after = workflow::load_state(root, phase).unwrap();
+        assert!(after.finished, "the run finished");
+        assert!(!after.pause_requested, "the finish cleared the pause");
+        let cleared = events_named(root, "pause_cleared");
+        assert_eq!(cleared.len(), 1, "{cleared:?}");
+        assert_eq!(cleared[0]["stage"], "validate", "{cleared:?}");
+        assert_eq!(cleared[0]["reason"], "finished", "{cleared:?}");
+        assert!(
+            last_event_position(root, "pause_cleared")
+                < last_event_position(root, "workflow_finished"),
+            "the clear precedes the run's end"
+        );
+        assert!(
+            context.ends_with("; its pending pause was cleared because the run finished"),
+            "{context}"
+        );
+    }
+
+    /// The control for the test above with only the request removed: the finish's
+    /// notify context is today's text exactly, and nothing is cleared.
+    #[test]
+    fn a_finish_with_no_pending_pause_says_nothing_of_one() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_finish_with_no_pending_pause_says_nothing_of_one";
+        if !in_a_child_without_the_notify_variable(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5434);
+
+        let context = the_finish_notify_context(root, phase, false);
+
+        assert_eq!(
+            context,
+            format!("phase {phase} finished: Validate passed; the worktree and branch are kept")
+        );
+        assert!(
+            !devflow_core::events::has_event_for_phase(root, phase, "pause_cleared"),
+            "no pending pause, nothing cleared"
         );
     }
 

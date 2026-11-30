@@ -416,6 +416,112 @@ fn a_second_runner_refuses_while_the_first_holds_the_lock() {
     );
 }
 
+/// The runner for a fresh phase-`phase` fixture whose Plan agent waits for `release`,
+/// once it has launched Plan.
+fn runner_mid_plan(phase: PhaseId, release: &Path) -> (RunnerFixture, RunnerChild) {
+    let fixture = RunnerFixture::new(phase, None, &codex_waiting_for(release));
+    let runner = fixture.spawn_runner();
+    common::wait_for(
+        || !fixture.events_of("stage_launched").is_empty(),
+        RUNNER_WAIT,
+        "the runner to launch Plan",
+    );
+    (fixture, runner)
+}
+
+/// #342 criterion 1 (D-01, D-02, D-03): `devflow pause` from a second process while Plan
+/// runs returns at once with one line; Plan then finishes and the runner stops at the
+/// Plan boundary, exits 0 and launches nothing more.
+#[test]
+fn a_pause_from_a_second_process_mid_stage_halts_after_that_stage() {
+    let phase = PhaseId::new(98);
+    let release_dir = tempfile::tempdir().unwrap();
+    let release = release_dir.path().join("release");
+    let (fixture, mut runner) = runner_mid_plan(phase, &release);
+
+    let pause = fixture
+        .devflow()
+        .args(["pause", "--phase", &phase.to_string()])
+        .output()
+        .expect("run devflow pause");
+    let stdout = String::from_utf8_lossy(&pause.stdout);
+    assert!(
+        exited_zero(pause.status)
+            && stdout.lines().count() == 1
+            && stdout.contains("will stop after plan completes")
+            && stdout.contains(&format!("devflow resume --phase {phase}")),
+        "devflow pause did not accept the request: {}",
+        shown(&pause)
+    );
+    assert!(
+        runner.running(),
+        "the runner ended before Plan was released"
+    );
+
+    fs::write(&release, "").unwrap();
+    let output = runner.wait();
+    assert!(
+        exited_zero(output.status),
+        "the paused runner did not exit 0: {}",
+        shown(&output)
+    );
+    assert_eq!(
+        fixture.events_of("stage_launched").len(),
+        1,
+        "the paused runner launched another stage: {:?}",
+        all_events(&fixture)
+    );
+    let state = fixture.state().expect("a paused run keeps its state");
+    assert_eq!(
+        (
+            state.stopped,
+            state.finished,
+            state.stage,
+            state.stop_reason.as_deref(),
+            state.until_halt_target,
+        ),
+        (
+            true,
+            false,
+            Stage::Plan,
+            Some("paused after plan completed (devflow pause)"),
+            Some(Stage::Code),
+        ),
+        "the paused run's state"
+    );
+    let requested = fixture.events_of("pause_requested");
+    assert!(
+        requested.len() == 1 && requested[0]["stage"] == "plan",
+        "pause_requested events: {requested:?}"
+    );
+    let finished = fixture.events_of("workflow_finished");
+    assert!(
+        finished.iter().any(|event| event["reason"] == "paused"),
+        "no paused workflow_finished: {finished:?}"
+    );
+}
+
+/// Control for the pause e2e: the same fixture with no pause launches Code after Plan.
+#[test]
+fn without_a_pause_the_runner_advances_past_the_stage() {
+    let phase = PhaseId::new(99);
+    let release_dir = tempfile::tempdir().unwrap();
+    let release = release_dir.path().join("release");
+    let (fixture, _runner) = runner_mid_plan(phase, &release);
+
+    fs::write(&release, "").unwrap();
+    common::wait_for(
+        || {
+            fixture
+                .events_of("stage_launched")
+                .iter()
+                .any(|event| event["stage"] == "code")
+        },
+        RUNNER_WAIT,
+        "the runner to launch Code after Plan",
+    );
+}
+
 /// A `codex` stub for a full run: on every stage it appends `$PPID` to a `ppids` file
 /// beside itself, commits its "work" and reports a passing turn.
 const FULL_RUN_CODEX: &str = r#"here=$(dirname "$0")

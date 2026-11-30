@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.1"
-current_phase_name: Pause at the stage boundary
+current_phase: "54.2"
+current_phase_name: Per-class idle budgets
 status: planning
-stopped_at: Phase 54.1 context gathered
-last_updated: "2026-11-30T02:01:48.363Z"
-last_activity: 2026-11-28
-state_head: 6b8a80c43f1959a64a62993add662999d487adc4
+stopped_at: Phase 54.1 complete, ready to plan Phase 54.2
+last_updated: "2026-11-30T18:26:24.471Z"
+last_activity: 2026-11-30
+last_activity_desc: Phase 54.1 complete, transitioned to Phase 54.2
+state_head: 55393dfba66316698d07808aa18d28a2591272a5
 progress:
   total_phases: 10
   completed_phases: 1
-  total_plans: 123
-  completed_plans: 123
+  total_plans: 128
+  completed_plans: 128
   percent: 10
-last_activity_desc: Phase 54 complete, transitioned to Phase 54.1
 ---
 
 # DevFlow — Project State
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.1 — Pause at the stage boundary
+Phase: 54.2 — Per-class idle budgets
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-11-28
+Last activity: 2026-11-30 — Phase 54.1 complete, transitioned to Phase 54.2
 
 
 ## Recently Shipped
@@ -701,6 +701,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261123-bv2 | Fix #341 by option B: discard refuses while stop holds the phase holder; rewrite the straggler service_e2e test, add service suite to final gate | 2026-11-23 | 921fca6 | [261123-bv2-fix-341-by-option-b-discard-refuses-whil](./quick/261123-bv2-fix-341-by-option-b-discard-refuses-whil/) |
 | 261123-fp8 | Fix the Phase 53.2 external code review findings (VERDICTS.md, operator 2026-11-23) | 2026-11-23 | 56f2eac | [261123-fp8-fix-the-phase-53-2-external-code-review-](./quick/261123-fp8-fix-the-phase-53-2-external-code-review-/) |
 | 261127-8qu | Fix 54-REVIEW warnings WR-03, WR-04, WR-05 | 2026-11-27 | b9bcdd6 | [261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05](./quick/261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05/) |
+| 261130-azp | Phase 54.1 Validate fix pass: WR-01..WR-04 (operator decisions 2026-11-30) | 2026-11-30 | 5d1e55c | [261130-azp-phase-54-1-validate-fix-pass-wr-01-wr-04](./quick/261130-azp-phase-54-1-validate-fix-pass-wr-01-wr-04/) |
 
 ## Decisions
 
@@ -1114,6 +1115,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54]: 54-15: Jev call ignores proxy env vars for every base URL (operator answer all); proxy-only networks fall back as unreachable
 - [Phase 54]: 54-15: a 3xx from the Jev endpoint is returned as HttpStatus, never followed (WR-01)
 - [Phase 54]: 54-16: WR-02 closed at the source; Jev fallback details name only the field path and a fixed problem, never a response value
+- [Phase 54.1]: 54.1-01: doc_check allowlists devflow pause until Plan 02 adds Command::Pause; Plan 02 removes the entry
+- [Phase 54.1]: Progress-row drop-in passes rows from awk to bash on an ASCII unit separator, not a tab, so raw lines with tabs compare exactly against HEAD
+- [Phase 54.1]: Progress-row drop-in feeds text to awk through here-strings, never a pipe, so an early awk exit cannot become a pipefail refusal
+- [Phase 54.1]: devflow pause keeps its own preamble rather than sharing stop_report's: stop takes no state write lock and pause does (54.1-02)
+- [Phase 54.1]: Resume of a pause halt advances to its recorded until_halt_target with no Stage::next fallback; the loop-back pause relaunches Code with its fix
+- [Phase 54.1]: 54.1-05: pause re-probes the runner lock inside its state-lock closure (non-blocking try-lock) and refuses a runner that exited during the wait as crashed
 
 ## Roadmap Evolution
 
@@ -1346,12 +1353,17 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54 P13 | 25 min | 3 tasks | 6 files |
 | Phase 54 P15 | 12min | 2 tasks | 5 files |
 | Phase 54 P16 | 11m | 2 tasks | 2 files |
+| Phase 54.1 P01 | 29min | 3 tasks | 5 files |
+| Phase 54.1 P04 | 10min | 3 tasks | 10 files |
+| Phase 54.1 P02 | 15min | 2 tasks | 7 files |
+| Phase 54.1 P03 | 10m | 3 tasks | 2 files |
+| Phase 54.1 P05 | 8m | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-11-30T01:24:40.941Z
-**Stopped at:** Phase 54.1 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.planning/phases/54.1-pause-at-the-stage-boundary/54.1-CONTEXT.md
+**Last session:** 2026-11-30T07:25:26.565Z
+**Stopped at:** Phase 54.1 complete, ready to plan Phase 54.2
+**Resume file:** None
 
 ## Operator Next Steps
 

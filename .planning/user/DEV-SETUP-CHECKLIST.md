@@ -122,6 +122,16 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   `.workspace-divergence`) **refuses a commit that adds a `### Phase 999.` heading or `## Backlog` to
   `.planning/ROADMAP.md`, or a new `.planning/phases/999.*` directory**: issues live in GitHub Issues only
   (2026-11-22). The drop-in must be committed `100755` (`git update-index --chmod=+x`).
+- [ ] **[PROJECT]** Workspace-only drop-in `scripts/hooks/pre-commit.d/20-progress-row.sh` (declared `only` in
+  `.workspace-divergence`, #363) **refuses a commit that leaves a phase's `## Progress` row in
+  `.planning/ROADMAP.md` not Complete while that phase's VERIFICATION.md is `status: passed`**, reading the
+  staged index (the temporary one for a pathspec or `-a` commit), never the working tree. Needs bash, awk and
+  git; a missing awk refuses the commit rather than skipping. It reads the staged and indexed paths
+  NUL-delimited (`-z`), so a path git quotes (non-ASCII, a quote, a backslash, a control character) is
+  still checked. Committed `100755`. Exercised by
+  `crates/devflow-cli/tests/progress_row_hook.rs`. The drop-ins run from the directory `core.hooksPath` names,
+  which on this machine is the primary checkout's `scripts/hooks`, so a phase worktree's own copy runs only
+  after it is merged there.
 - [ ] **[PROJECT]** `scripts/hooks/pre-commit` also **refuses phase source committed outside the
   phase's own worktree**. When `.planning/STATE.md`'s `current_phase` is N and a worktree exists on
   `feature/phase-N`, a commit made from any other branch is refused if it stages `crates/**`, and
