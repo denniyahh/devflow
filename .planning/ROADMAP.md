@@ -546,10 +546,18 @@ reboot are out of this phase (GitHub issues filed for each).
      ROADMAP.md and 54-VERIFICATION.md of commit 3807310. **Control:** the same commit with the row Complete passes,
      and a phase In Progress with no VERIFICATION.md passes. (#363)
 **Depends on:** Phase 54
-**Plans:** 0 plans
+**Plans:** 4 plans
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.1 to break down)
+**Wave 1**
+- [ ] 54.1-01-PLAN.md — the runner halts at the stage boundary on a pause request; a non-question gate or a finish clears it
+- [ ] 54.1-04-PLAN.md — Progress-row pre-commit drop-in (#363) proven on 3807310's files; the completion commit never skips hooks
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 54.1-02-PLAN.md — `devflow pause` verb and its refusals, proven by a second-process e2e
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 54.1-03-PLAN.md — resume after a pause launches the next stage, keeps the --until cap, accepts a run whose lock holders are gone
 
 ### Phase 54.2: Per-class idle budgets (INSERTED)
 
