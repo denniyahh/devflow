@@ -593,7 +593,7 @@ Plans:
 ### Phase 54.3: Agent notification at every stop point (INSERTED)
 
 **Goal:** DevFlow tells the driving agent, with no flag and nothing for the agent to remember, whenever a run reaches a stop point (a gate opens; the run finishes, pauses, hits its `--until` cap, fails or stops): `start`, `resume` and the gate answers follow the run to its next stop point, and `devflow wait --phase N` re-attaches. Desktop notification stays optional and off by default. Operator decisions and proposed design: #376.
-**Requirements**: #376; #379 (standing answers, operator 2026-11-30)
+**Requirements**: #376; #379 (standing answers, operator 2026-11-30); #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30)
 **Depends on:** Phase 54.2
 **Plans:** 0 plans
 
