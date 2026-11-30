@@ -2250,8 +2250,13 @@ pub(crate) fn resume_with_fallback(
     #[cfg(test)]
     launch_test_hold("holder_claimed");
     // 999.251: a resume past a fired `--until` cap archives the halted stage's capture
-    // under that stage, not the one it advances to.
-    let archived_stage = resume_advance(&reserved.state, reviews).map(|(from, _)| from);
+    // under that stage, not the one it advances to. #342: a pause halt archives it under
+    // the stage that completed, which for the loop-back halt is Validate while the
+    // state's stage reads Code; a pause halt through `transition` gives the same stage
+    // both ways (Validate for the gap-closure halt).
+    let archived_stage = resume_advance(&reserved.state, reviews)
+        .map(|(from, _)| from)
+        .or_else(|| crate::pipeline_gate::paused_after(&reserved.state));
     let mut state = resume_loaded(
         project_root,
         phase,
@@ -2787,22 +2792,34 @@ fn resume_loaded(
 }
 
 /// The advance a resume makes when the run's own `--until` cap stopped it
-/// ([`crate::pipeline_gate::until_cap_fired`]), else `None`: the halted stage and the
-/// stage the halted transition was moving to ([`State::until_halt_target`], #281), so a
-/// halt reached through Plan->Validate resumes at Validate. A state without a recorded
+/// ([`crate::pipeline_gate::until_cap_fired`]) or a pause did (below), else `None`: the
+/// halted stage and the stage the halted transition was moving to
+/// ([`State::until_halt_target`], #281), so a halt reached through Plan->Validate
+/// resumes at Validate. A state without a recorded
 /// target advances to [`Stage::next`]; an `--until` halt never happens after Validate,
 /// so a fired cap always has a next.
+///
+/// A pause halt (#342, [`crate::pipeline_gate::pause_fired`]) advances to the target
+/// its halt recorded, which a pause after Validate (the gap-closure move) sets to Plan,
+/// with no [`Stage::next`] fallback: the pause at auto mode's loop-back to Code records
+/// none, so its resume relaunches Code with the fix pass the state kept.
 ///
 /// A reviews resume (`resume --reviews`, D-04) never advances: it reruns the halted
 /// Plan as a reviews pass, so it is `None` too.
 fn resume_advance(state: &State, reviews: bool) -> Option<(Stage, Stage)> {
-    if reviews || !crate::pipeline_gate::until_cap_fired(state) {
+    if reviews {
         return None;
     }
-    state
-        .until_halt_target
-        .or_else(|| state.stage.next())
-        .map(|to| (state.stage, to))
+    if crate::pipeline_gate::until_cap_fired(state) {
+        return state
+            .until_halt_target
+            .or_else(|| state.stage.next())
+            .map(|to| (state.stage, to));
+    }
+    if crate::pipeline_gate::pause_fired(state) {
+        return state.until_halt_target.map(|to| (state.stage, to));
+    }
+    None
 }
 
 /// The refusal of a `resume --reviews` (D-04) on a run that is not halted after Plan by
