@@ -31,7 +31,7 @@ mod service;
 mod commands;
 use commands::{
     GateAnswerKind, cleanup, discard, doctor, gate_list, gate_respond, gate_show, gate_sweep,
-    history_cmd, logs, start, status, stop,
+    history_cmd, logs, pause, start, status, stop,
 };
 use devflow_core::phase_id::PhaseId;
 
@@ -285,6 +285,22 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// Project root (optional — doctor works without a project too).
+        #[arg(default_value = ".")]
+        project: PathBuf,
+    },
+    /// Stop the phase's run once its running stage finishes; `devflow resume` continues at the next stage.
+    ///
+    /// Records a pause request on a live run and returns at once; the runner halts at the
+    /// next stage boundary instead of mid-stage. It signals nothing, answers no gate, and is
+    /// refused on a run that is not live or waits at a gate.
+    Pause {
+        /// Phase to pause.
+        #[arg(long)]
+        phase: PhaseId,
+        /// Project root. Overrides the positional argument when supplied.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
     },
@@ -749,6 +765,11 @@ fn run() -> Result<(), CliError> {
         ),
         Command::Status { project } => status(&project_root(project)?),
         Command::Doctor { json, project } => doctor(&project_root(project)?, json),
+        Command::Pause {
+            phase,
+            root,
+            project,
+        } => pause(&project_root(root.unwrap_or(project))?, phase),
         Command::Stop {
             phase,
             root,
