@@ -562,19 +562,28 @@ Plans:
 
 ### Phase 54.2: Per-class idle budgets (INSERTED)
 
-**Goal:** The idle timeout gives each silence the budget for what is running (a short budget by default, a Bash call's
-declared timeout plus a margin, a long budget while a subagent, background task, compaction or MCP call is open), so
-a long tool call is not killed and a real hang is still killed at its class budget; then the 900 s stopgap default
-from #352 is lowered back toward the 120 s floor.
-**Requirements**: GitHub issue #362 (operator 2026-11-29: its own phase after 54.1, before 55)
+**Goal:** For Claude stream stages, the idle timeout gives each silence the budget for what is running (short by
+default, a Bash call's declared timeout plus a margin, a long budget while a subagent, background task, compaction or
+MCP call is open), so a long tool call is not killed and a real hang is still killed at its class budget; then the 900 s
+stopgap default from #352 is lowered. Claude only: Antigravity's table is #353/#331, Codex and pi are #378, and tuning
+the 30-minute budget is #377 (operator, 2026-11-30).
+**Requirements**: GitHub issue #362 (operator 2026-11-29: its own phase after 54.1, before 55); #373
 **Success Criteria** (what must be TRUE):
 
-  1. Replays of the recorded trial streams (arrival times kept, fake clock) each survive; each one's control, the same
-     stream cut before its closing line, is killed at its class budget, asserting on the verdict text. (#362)
-  2. Running calls are tracked by `tool_use` id until their `tool_result`, subagent lines included, and the
-     ceiling bounds one continuous silence. (#362)
-  3. Antigravity and codex each have a measured in-flight signal, or the phase records why one cannot be found and
-     that agent keeps the stopgap default. (#362)
+  1. Running calls are tracked by `tool_use` id until their `tool_result`, subagent lines included; the budget in force
+     is chosen by class (short, bounded, extended, question hold) and bounds one continuous silence, never the stage.
+     Discuss settles which budget applies when a subagent has a call running with a known timeout. (#362)
+  2. Replays of the recorded trial streams (arrival times kept, fake clock) each survive; each one's control, the same
+     stream cut before its closing line, is killed at its class budget. The replays run from scrubbed fixtures committed
+     to the repo (event types and timings only), labelled with the Claude Code version they were measured on. (#362)
+  3. Every idle kill's message and record name the budget class and the call still open, and the replay controls
+     assert on that text. (#362)
+  4. Claude launches with `--include-partial-messages`; its `stream_event` lines count as liveness but are not
+     written to the capture, and a partial-messages stream classifies to the same stage outcome as one without. (#362)
+  5. The default idle timeout is lowered from 900 s to a value set from the replays, and a replayed real hang is
+     killed at it. `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` sets the short budget only. (#362)
+  6. One live run on the built binary: a subagent Bash call silent past 120 s survives. (#362)
+  7. The phase's completion commit passes through the Progress-row pre-commit hook end to end (54.1 D-13). (#373)
 **Depends on:** Phase 54.1
 **Plans:** 0 plans
 
