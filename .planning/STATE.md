@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.1"
 current_phase_name: Pause at the stage boundary
 status: executing
-stopped_at: Completed 54.1-02-PLAN.md
-last_updated: "2026-11-30T07:04:23.606Z"
+stopped_at: Completed 54.1-03-PLAN.md
+last_updated: "2026-11-30T07:16:40.011Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 54.1 execution started
-state_head: e830514f9876420252afc518eece83f02242f197
+state_head: 527013e9175630f4e095b9e4a097f16d094dfaf2
 progress:
   total_phases: 10
   completed_phases: 1
   total_plans: 128
-  completed_plans: 126
+  completed_plans: 127
   percent: 10
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.1 (Pause at the stage boundary) — EXECUTING
-Plan: 4 of 5
+Plan: 5 of 5
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 54.1 execution started
 
@@ -1118,6 +1118,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.1]: Progress-row drop-in passes rows from awk to bash on an ASCII unit separator, not a tab, so raw lines with tabs compare exactly against HEAD
 - [Phase 54.1]: Progress-row drop-in feeds text to awk through here-strings, never a pipe, so an early awk exit cannot become a pipefail refusal
 - [Phase 54.1]: devflow pause keeps its own preamble rather than sharing stop_report's: stop takes no state write lock and pause does (54.1-02)
+- [Phase 54.1]: Resume of a pause halt advances to its recorded until_halt_target with no Stage::next fallback; the loop-back pause relaunches Code with its fix
 
 ## Roadmap Evolution
 
@@ -1353,11 +1354,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.1 P01 | 29min | 3 tasks | 5 files |
 | Phase 54.1 P04 | 10min | 3 tasks | 10 files |
 | Phase 54.1 P02 | 15min | 2 tasks | 7 files |
+| Phase 54.1 P03 | 10m | 3 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-11-30T07:04:20.342Z
-**Stopped at:** Completed 54.1-02-PLAN.md
+**Last session:** 2026-11-30T07:16:36.832Z
+**Stopped at:** Completed 54.1-03-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

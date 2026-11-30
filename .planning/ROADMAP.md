@@ -546,7 +546,7 @@ reboot are out of this phase (GitHub issues filed for each).
      ROADMAP.md and 54-VERIFICATION.md of commit 3807310. **Control:** the same commit with the row Complete passes,
      and a phase In Progress with no VERIFICATION.md passes. (#363)
 **Depends on:** Phase 54
-**Plans:** 3/5 plans executed
+**Plans:** 4/5 plans executed
 
 Plans:
 **Wave 1**
@@ -557,7 +557,7 @@ Plans:
 - [x] 54.1-02-PLAN.md — `devflow pause` verb and its refusals, proven by a second-process e2e
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 54.1-03-PLAN.md — resume after a pause launches the next stage, keeps the --until cap, accepts a run whose lock holders are gone
+- [x] 54.1-03-PLAN.md — resume after a pause launches the next stage, keeps the --until cap, accepts a run whose lock holders are gone
 - [ ] 54.1-05-PLAN.md — `devflow pause` refuses a run whose runner exited during the lock wait; the request event precedes the halt
 
 ### Phase 54.2: Per-class idle budgets (INSERTED)
@@ -784,7 +784,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 55 | 0/? | Not started | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
-| 54.1. Pause at the stage boundary | 3/5 | In Progress | - |
+| 54.1. Pause at the stage boundary | 4/5 | In Progress | - |
 | 54.2. Per-class idle budgets | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
