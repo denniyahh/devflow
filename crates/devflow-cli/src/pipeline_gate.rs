@@ -320,7 +320,11 @@ pub(crate) fn finish_run(
     // the finish, never a hand-off. A stop that lands
     // where no finish is permitted keeps its handling at the next safe point.
     let _ = close_gate(project_root, state.phase, state.stage);
+    // D-07 (#342): a finish wins over a pending pause, clearing it in this commit.
+    let mut cleared_pause = false;
     commit(state, |s| {
+        cleared_pause = s.pause_requested;
+        s.pause_requested = false;
         s.stopped = true;
         s.finished = true;
         s.stop_reason = Some(FINISHED_STOP_REASON.to_string());
@@ -332,6 +336,14 @@ pub(crate) fn finish_run(
         s.gap_closure_pass = false;
     })?;
     registry::deregister(project_root, state.phase);
+    if cleared_pause {
+        events::emit(
+            project_root,
+            state.phase,
+            "pause_cleared",
+            serde_json::json!({ "stage": "validate", "reason": "finished" }),
+        );
+    }
     events::emit(
         project_root,
         state.phase,
@@ -347,13 +359,13 @@ pub(crate) fn finish_run(
         &format!(
             "phase {} finished: Validate passed; the worktree and branch are kept{}",
             state.phase,
-            finish_pause_note(false)
+            finish_pause_note(cleared_pause)
         ),
     );
     println!(
         "phase {} finished — Validate passed; the worktree and branch are kept{}",
         state.phase,
-        finish_pause_note(false)
+        finish_pause_note(cleared_pause)
     );
     Ok(())
 }
@@ -361,8 +373,11 @@ pub(crate) fn finish_run(
 /// What the finish line and its notify context add when the finish cleared a
 /// pending pause (54.1 D-07): nothing when none was pending.
 fn finish_pause_note(pause_cleared: bool) -> &'static str {
-    let _ = pause_cleared;
-    ""
+    if pause_cleared {
+        "; its pending pause was cleared because the run finished"
+    } else {
+        ""
+    }
 }
 
 /// Fire the notify command once for a run that has ended at `stage`, then
@@ -950,12 +965,40 @@ fn open_and_await(
     let (question, question_event) = contexts;
     let mut context = question.to_string();
     let mut event_context = question_event.to_string();
-    commit(state, |s| s.gate_pending = true)?;
+    // Operator OQ2 (#342): opening a gate clears a pending pause in the commit that
+    // sets `gate_pending`; `devflow pause` is then refused at this gate. This is the
+    // only production writer of `gate_pending = true`, so every gate but a question
+    // gate (the `__ask` server opens those) passes here.
+    let mut cleared_pause = false;
+    commit(state, |s| {
+        cleared_pause = s.pause_requested;
+        s.gate_pending = true;
+        s.pause_requested = false;
+    })?;
+    if cleared_pause {
+        // The clear is durable now, so it is recorded whether or not the gate publishes.
+        events::emit(
+            project_root,
+            state.phase,
+            "pause_cleared",
+            serde_json::json!({ "stage": stage.to_string(), "reason": "gate" }),
+        );
+    }
+    let mut announce_cleared_pause = cleared_pause;
     loop {
         // A crash inside this call before the publish leaves `gate_pending` with no
         // gate file, which `doctor`'s `check_gate_pending_without_gate` reports.
         let (opened, registration) =
             Gates::open_registered(project_root, state.phase, stage, label, &context)?;
+        if announce_cleared_pause {
+            // Only once the gate is published, so a gate that never opened is never
+            // announced.
+            println!(
+                "pause: the pending pause of phase {} was cleared: the run waits at its {stage} gate",
+                state.phase
+            );
+            announce_cleared_pause = false;
+        }
         let gate_id = &opened.gate_id;
         println!(
             "gate written: .devflow/gates/{}-{stage}.json — awaiting response",
