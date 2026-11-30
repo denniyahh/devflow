@@ -5030,6 +5030,14 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
         CliError::Workflow(err) => refused(err.to_string()),
         other => other,
     })?;
+    #[cfg(test)]
+    {
+        if matches!(outcome, PauseOutcome::Accepted { .. })
+            && let Some(effect) = PAUSE_AFTER_COMMIT.with_borrow_mut(Option::take)
+        {
+            effect();
+        }
+    }
     let resume = format!("continue it then with `devflow resume --phase {phase}`");
     match outcome {
         // D-06: the question's id is read only to word the line; no gate file is opened,
@@ -5049,6 +5057,20 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
         )),
         PauseOutcome::Refused(text) => Err(CliError::Message(text)),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAUSE_AFTER_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `effect` once, in the next [`pause_report`] on this thread that records a request,
+/// right after its state write commits and before it builds its line: where an emit made
+/// after the lock would sit (D-03).
+#[cfg(test)]
+fn set_pause_after_commit(effect: impl FnOnce() + 'static) {
+    PAUSE_AFTER_COMMIT.with_borrow_mut(|slot| *slot = Some(Box::new(effect)));
 }
 
 /// `pause`'s refusal while another verb holds `phase` (D-08): it names the holder's `pid`.
@@ -17640,6 +17662,70 @@ mod tests {
         assert!(
             workflow::load_state(root, phase).unwrap().pause_requested,
             "the accepted pause did not write its request"
+        );
+    }
+
+    /// D-03: the `pause_requested` event precedes the `workflow_finished {reason: paused}`
+    /// of a halt the runner makes right after pause's commit, where an emit placed after
+    /// the lock would sit. The halt calls `transition`, which reaches `launch_stage` if
+    /// the halt regresses, so it runs in a child on a git-only PATH, where that launch
+    /// fails at `ensure_agent_binary` instead of waiting at a preflight gate.
+    #[test]
+    fn the_pause_request_event_precedes_a_halt_made_right_after_the_commit() {
+        const NAME: &str =
+            "commands::tests::the_pause_request_event_precedes_a_halt_made_right_after_the_commit";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_git_only_path_dir();
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5452);
+        let _runner = live_run(root, phase, Stage::Plan, |_| {});
+        let mut copy = workflow::load_state(root, phase).unwrap();
+        {
+            let root = root.to_path_buf();
+            set_pause_after_commit(move || {
+                let launch = crate::pipeline_gate::transition(&root, &mut copy, Stage::Code)
+                    .expect("the runner's transition after the pause");
+                assert!(launch.is_none(), "the paused transition launched a stage");
+            });
+        }
+        let result = pause_report(root, phase);
+        assert!(result.is_ok(), "the pause was not accepted: {result:?}");
+        let state = workflow::load_state(root, phase).unwrap();
+        assert!(
+            state.stopped
+                && state.stop_reason.as_deref()
+                    == Some("paused after plan completed (devflow pause)"),
+            "the halt after the commit did not happen: stopped {}, reason {:?}",
+            state.stopped,
+            state.stop_reason
+        );
+        let events: Vec<serde_json::Value> =
+            std::fs::read_to_string(devflow_core::events::events_path(root))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let position = |name: &str, reason: Option<&str>| {
+            events
+                .iter()
+                .position(|event| {
+                    event["event"] == name
+                        && event["phase"] == serde_json::to_value(phase).unwrap()
+                        && reason.is_none_or(|reason| event["reason"] == reason)
+                })
+                .unwrap_or_else(|| panic!("no {name} event in {events:?}"))
+        };
+        let requested = position("pause_requested", None);
+        let halted = position("workflow_finished", Some("paused"));
+        assert!(
+            requested < halted,
+            "workflow_finished {{reason: paused}} came before pause_requested: {events:?}"
         );
     }
 
