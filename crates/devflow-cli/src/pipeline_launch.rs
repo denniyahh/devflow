@@ -10854,7 +10854,12 @@ mod tests {
             s.stop_reason = Some("operator stop".to_string());
             s.pause_requested = true;
         });
-        let rows: [(&str, Option<&State>, i32); 9] = [
+        let paused_at_the_loop_back = at(Stage::Code, &|s| {
+            s.stopped = true;
+            s.stop_reason = Some(crate::pipeline_gate::pause_halt_reason(Stage::Validate));
+            s.code_fix = Some(devflow_core::prompt::FixType::StaleReverify);
+        });
+        let rows: [(&str, Option<&State>, i32); 10] = [
             ("no state (an abort cleared it)", None, 1),
             ("finished", Some(&finished), 0),
             ("stopped at its --until stage", Some(&until_halt), 0),
@@ -10867,6 +10872,7 @@ mod tests {
             ("gate pending", Some(&gate_pending), 1),
             ("running", Some(&running), 1),
             ("paused after plan", Some(&paused_after_plan), 0),
+            ("paused at the loop-back", Some(&paused_at_the_loop_back), 0),
             (
                 "stopped with an operator reason and a pending pause request",
                 Some(&stopped_with_pending_pause),
