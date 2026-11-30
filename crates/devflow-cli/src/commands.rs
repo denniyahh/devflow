@@ -4837,6 +4837,12 @@ fn sweep_one_gate(
     }
 }
 
+/// [`pause`]'s work (#342): the line it prints, or its refusal.
+pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String, CliError> {
+    let _ = (project_root, phase);
+    Err(CliError::Message("pause: not available".into()))
+}
+
 /// D-05: end the phase's run by stopping its user unit, then report how it ended from
 /// the state. `stop` writes nothing but the unit's stop.
 ///
@@ -17042,6 +17048,219 @@ mod tests {
             entries.is_empty(),
             "stop on a root with no run created {entries:?}"
         );
+    }
+
+    /// A Codex Supervise state for `phase` at `stage`, prepared and neither stopped nor
+    /// finished, with `adjust` applied before it is saved.
+    fn save_run(root: &Path, phase: PhaseId, stage: Stage, adjust: impl FnOnce(&mut State)) {
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.verification_baseline_captured = true;
+        state.stage = stage;
+        state.stopped = false;
+        adjust(&mut state);
+        workflow::save_state(&state).unwrap();
+    }
+
+    /// [`save_run`] with its runner lock claimed in this process, so the run reads live.
+    fn live_run(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        adjust: impl FnOnce(&mut State),
+    ) -> liveness::Hold {
+        save_run(root, phase, stage, adjust);
+        liveness::claim_runner_lock(root, phase).expect("hold the runner lock")
+    }
+
+    /// The phase's state file bytes.
+    fn state_bytes(root: &Path, phase: PhaseId) -> Vec<u8> {
+        std::fs::read(workflow::state_path(root, phase)).unwrap()
+    }
+
+    /// The `pause_requested` events recorded for `phase` under `root`.
+    fn pause_requested_events(root: &Path, phase: PhaseId) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| {
+                event["event"] == "pause_requested"
+                    && event["phase"] == serde_json::to_value(phase).unwrap()
+            })
+            .collect()
+    }
+
+    /// Pause `phase`, saved by `adjust` with no runner lock held, and assert it is refused
+    /// with text containing every one of `expected`, leaving the state file unchanged.
+    fn assert_pause_refused_on_a_not_live_run(
+        phase: PhaseId,
+        adjust: impl FnOnce(&mut State),
+        expected: &[&str],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        save_run(root, phase, Stage::Code, adjust);
+        let before = state_bytes(root, phase);
+        let result = pause_report(root, phase);
+        let Err(err) = result else {
+            panic!("a pause on a run that is not live was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        for want in expected {
+            assert!(text.contains(want), "{want:?} missing from {text:?}");
+        }
+        assert_eq!(
+            state_bytes(root, phase),
+            before,
+            "the refusal wrote the state"
+        );
+    }
+
+    /// D-08: a pause on a stopped run is refused naming `devflow resume`.
+    #[test]
+    fn pause_on_a_stopped_run_is_refused() {
+        let phase = PhaseId::new(5411);
+        assert_pause_refused_on_a_not_live_run(
+            phase,
+            |state| {
+                state.stopped = true;
+                state.stop_reason = Some("operator stop".to_string());
+            },
+            &[
+                &format!("pause: phase {phase} is stopped"),
+                &format!("devflow resume --phase {phase}"),
+            ],
+        );
+    }
+
+    /// D-01: the opposite-direction control for the not-live refusals: the same phase and
+    /// setup with the runner lock held is accepted and records the request.
+    #[test]
+    fn pause_on_a_live_run_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5411);
+        let _runner = live_run(root, phase, Stage::Code, |_| {});
+        let result = pause_report(root, phase);
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|line| line.contains("will stop after")),
+            "a pause on a live run was not accepted: {result:?}"
+        );
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the accepted pause did not record its request"
+        );
+        let events = pause_requested_events(root, phase);
+        assert!(
+            events.len() == 1 && events[0]["stage"] == "code",
+            "the accepted pause did not record one pause_requested at code: {events:?}"
+        );
+    }
+
+    /// D-08: a pause on a finished run is refused naming `devflow discard`.
+    #[test]
+    fn pause_on_a_finished_run_is_refused() {
+        let phase = PhaseId::new(5412);
+        assert_pause_refused_on_a_not_live_run(
+            phase,
+            |state| {
+                state.stopped = true;
+                state.finished = true;
+            },
+            &["finished", &format!("devflow discard --phase {phase}")],
+        );
+    }
+
+    /// D-08: a pause on a run whose runner is gone, neither stopped nor finished, is
+    /// refused as crashed.
+    #[test]
+    fn pause_on_a_crashed_run_is_refused() {
+        assert_pause_refused_on_a_not_live_run(PhaseId::new(5413), |_| {}, &["crashed"]);
+    }
+
+    /// D-08: a pause with no run is refused and creates nothing under the root.
+    #[test]
+    fn pause_with_no_run_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5414);
+        let result = pause_report(dir.path(), phase);
+        let Err(err) = result else {
+            panic!("a pause with no run was accepted: {result:?}");
+        };
+        assert_eq!(
+            err.to_string(),
+            format!("pause: phase {phase} has no run; nothing was paused")
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "a pause on a root with no run created {entries:?}"
+        );
+    }
+
+    /// D-08: a pause on a live run whose phase another verb holds is refused naming that
+    /// verb's pid, and records nothing.
+    #[test]
+    fn pause_while_another_verb_holds_the_phase_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let phase = PhaseId::new(5415);
+        let _runner = live_run(&root, phase, Stage::Code, |_| {});
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                let hold = liveness::claim_phase_holder(&root, phase).expect("hold the phase");
+                held.send(()).unwrap();
+                let _ = wait_release.recv_timeout(std::time::Duration::from_secs(30));
+                drop(hold);
+            })
+        };
+        wait_held.recv().unwrap();
+        let result = pause_report(&root, phase);
+        drop(release);
+        holder.join().unwrap();
+        let Err(err) = result else {
+            panic!("a pause on a held phase was accepted: {result:?}");
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("another DevFlow verb holds phase {phase} (pid")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("devflow pause --phase {phase}")),
+            "{text}"
+        );
+        assert!(
+            !workflow::load_state(&root, phase).unwrap().pause_requested,
+            "a refused pause recorded its request"
+        );
+    }
+
+    /// D-03: `status` prints a paused run's stop reason verbatim and calls it stopped.
+    #[test]
+    fn status_prints_a_paused_runs_stop_reason_verbatim() {
+        let mut state = State::new(
+            PhaseId::new(5416),
+            AgentKind::Codex,
+            Mode::Supervise,
+            PathBuf::from("/repo"),
+        );
+        state.stopped = true;
+        state.stop_reason = Some(crate::pipeline_gate::pause_halt_reason(Stage::Plan));
+        let lines = status_run_lines(&state).join("\n");
+        assert!(
+            lines.contains("stop reason: paused after plan completed (devflow pause)"),
+            "{lines}"
+        );
+        assert!(lines.contains("run: stopped"), "{lines}");
     }
 
     /// How long a released state write lock may keep reading held before the test
