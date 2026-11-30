@@ -581,6 +581,16 @@ from #352 is lowered back toward the 120 s floor.
 Plans:
 - [ ] TBD (run /gsd-plan-phase 54.2 to break down)
 
+### Phase 54.3: Agent notification at every stop point (INSERTED)
+
+**Goal:** DevFlow tells the driving agent, with no flag and nothing for the agent to remember, whenever a run reaches a stop point (a gate opens; the run finishes, pauses, hits its `--until` cap, fails or stops): `start`, `resume` and the gate answers follow the run to its next stop point, and `devflow wait --phase N` re-attaches. Desktop notification stays optional and off by default. Operator decisions and proposed design: #376.
+**Requirements**: TBD
+**Depends on:** Phase 54.2
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 54.3 to break down)
+
 ### Phase 55: Failover Generalized
 
 **Goal**: A quota denial at any stage — or rate-limit telemetry crossing a configured threshold before a denial —
@@ -786,6 +796,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
 | 54.2. Per-class idle budgets | 0/0 | Not started | - |
+| 54.3. Agent notification at every stop point | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 
