@@ -17529,6 +17529,89 @@ mod tests {
         );
     }
 
+    /// How long a test waits for a pause on another thread to claim the phase holder.
+    const PAUSE_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Pause a live run at Code while the state write lock is held, so the pause passes
+    /// its first liveness probe, claims the phase holder and waits for the lock. Once it
+    /// holds the holder, the runner exits when `runner_exits`; then the lock is released.
+    /// Returns the pause's result as text.
+    fn pause_waiting_on_the_state_lock(
+        root: &Path,
+        phase: PhaseId,
+        runner_exits: bool,
+    ) -> Result<String, String> {
+        let runner = live_run(root, phase, Stage::Code, |_| {});
+        let (lock_holder, release) = hold_state_write_lock(root, phase);
+        let pause = {
+            let root = root.to_path_buf();
+            std::thread::spawn(move || pause_report(&root, phase).map_err(|err| err.to_string()))
+        };
+        let holder = liveness::phase_holder_path(root, phase);
+        let deadline = std::time::Instant::now() + PAUSE_CLAIM_WAIT;
+        while liveness::probe(&holder).unwrap() != liveness::Held::Live {
+            assert!(
+                std::time::Instant::now() < deadline && !pause.is_finished(),
+                "the pause never claimed the phase holder while it waited for the state lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if runner_exits {
+            drop(runner);
+        }
+        drop(release);
+        lock_holder.join().unwrap();
+        pause.join().unwrap()
+    }
+
+    /// D-08: a runner that exits while pause waits for the state write lock is refused as
+    /// crashed, naming `devflow resume`, and nothing is written or recorded.
+    #[test]
+    fn pause_refuses_a_runner_that_exits_while_it_waits_for_the_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let result = pause_waiting_on_the_state_lock(root, phase, true);
+        let Err(text) = result else {
+            panic!("a pause on a runner that exited during the lock wait was accepted: {result:?}");
+        };
+        for want in [
+            "crashed".to_string(),
+            format!("devflow resume --phase {phase}"),
+            "nothing was paused".to_string(),
+        ] {
+            assert!(text.contains(&want), "{want:?} missing from {text:?}");
+        }
+        assert!(
+            !workflow::load_state(root, phase).unwrap().pause_requested,
+            "the refused pause wrote its request"
+        );
+        assert!(
+            pause_requested_events(root, phase).is_empty(),
+            "a refused pause recorded pause_requested"
+        );
+    }
+
+    /// D-08: the control for the exited-runner refusal, with only the runner's exit
+    /// removed: the same wait on a runner that stays live is accepted and writes.
+    #[test]
+    fn pause_waiting_on_the_state_lock_of_a_live_runner_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let result = pause_waiting_on_the_state_lock(root, phase, false);
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|line| line.contains("will stop after code completes")),
+            "a pause that waited on a live runner's state lock was not accepted: {result:?}"
+        );
+        assert!(
+            workflow::load_state(root, phase).unwrap().pause_requested,
+            "the accepted pause did not write its request"
+        );
+    }
+
     /// D-03: `status` prints a paused run's stop reason verbatim and calls it stopped.
     #[test]
     fn status_prints_a_paused_runs_stop_reason_verbatim() {
