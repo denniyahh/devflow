@@ -416,6 +416,17 @@ impl LoopBackReason {
 /// for an unattended loop-back or an approval: the fix pass carries it to its
 /// agent. `reverify_report` is what GSD said when the fix is `StaleReverify`
 /// (D-32 part 1); it is ignored for every other fix.
+///
+/// A pending pause halts the loop-back after its commit (#342, operator OQ1): the
+/// run stops at Code with the fix committed and launches nothing, so a resume
+/// relaunches the fix pass. It applies to every `reason`: an auto loop-back
+/// (`ValidateFailure`, `ValidateFailureNoBaseline`) meets a pause accepted while
+/// Validate ran; a gate answer's loop-back (`GateResponse`) meets one only when the
+/// request was committed after `open_and_await` committed the answer's
+/// `gate_pending = false` and before this commit, since `devflow pause` refuses
+/// while `gate_pending` is set. Such a request belongs to the boundary the answer's
+/// route crosses: the run halts before launching the answered fix, and resume
+/// launches it (operator decision 2026-11-30).
 pub(crate) fn loop_back_to_code(
     project_root: &Path,
     state: &mut State,
@@ -427,6 +438,10 @@ pub(crate) fn loop_back_to_code(
     let from = state.stage;
     let prompt =
         prepare_loop_back_to_code(project_root, state, fix, note, reverify_report, reason)?;
+    if pause_fired(state) {
+        end_paused_run(project_root, state, from);
+        return Ok(None);
+    }
     launch_stage(state, Some(prompt), Some(from))
 }
 
@@ -437,6 +452,12 @@ pub(crate) fn loop_back_to_code(
 /// and returns the fix prompt the caller should launch with. The fix type and
 /// its `note` are persisted in one commit (`code_fix`, `code_fix_note`), so a
 /// replay of the fix pass renders the same note.
+///
+/// The same commit reads a pending pause on the on-disk state (#342): when one is
+/// set it records the run stopped with [`pause_halt_reason`] of the stage that
+/// completed and clears the request, keeping the move to Code and the fix, so
+/// [`loop_back_to_code`] launches nothing and a resume relaunches the fix pass (see
+/// there for who meets this halt).
 pub(crate) fn prepare_loop_back_to_code(
     project_root: &Path,
     state: &mut State,
@@ -469,6 +490,14 @@ pub(crate) fn prepare_loop_back_to_code(
         // relaunch note itself; the prompt below is built with none, so the
         // prompt and the persisted state agree.
         s.relaunch_note = None;
+        // #342 (operator OQ1): a pending pause halts here, at Code with the fix
+        // kept; with no halt target the resume relaunches Code, not an advance.
+        if s.pause_requested {
+            s.stopped = true;
+            s.stop_reason = Some(pause_halt_reason(gate_stage));
+            s.until_halt_target = None;
+            s.pause_requested = false;
+        }
     })?;
     events::emit(
         project_root,
@@ -482,10 +511,17 @@ pub(crate) fn prepare_loop_back_to_code(
             "fix": format!("{fix:?}"),
         }),
     );
-    println!(
-        "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
-        state.phase_validate_failures, state.consecutive_failures
-    );
+    if pause_fired(state) {
+        println!(
+            "pause: phase {phase} paused after {gate_stage} completed (devflow pause); its fix pass runs when `devflow resume --phase {phase}` relaunches Code",
+            phase = state.phase
+        );
+    } else {
+        println!(
+            "looping back to Code ({} validate failure(s) this phase, {} in the current streak)",
+            state.phase_validate_failures, state.consecutive_failures
+        );
+    }
     Ok(devflow_core::agents::driver_for(state.agent).render_prompt(
         &devflow_core::prompt::StageIntent::Code {
             phase: state.phase,
