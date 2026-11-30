@@ -6,9 +6,9 @@ current_phase: "54.1"
 current_phase_name: Pause at the stage boundary
 status: planning
 stopped_at: Phase 54.1 context gathered
-last_updated: "2026-11-30T01:24:43.892Z"
+last_updated: "2026-11-30T02:01:48.363Z"
 last_activity: 2026-11-28
-state_head: 8733dedf4f3ef1ba7a305979714a1c449dd267b8
+state_head: 6b8a80c43f1959a64a62993add662999d487adc4
 progress:
   total_phases: 10
   completed_phases: 1
@@ -1384,3 +1384,4 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.2 inserted after Phase 54.1: Per-class idle budgets (GitHub #362), operator 2026-11-29
 - Phase 54.1 edited: edited fields: goal, success_criteria (handoff flag and reboot auto-resume cut, gate cases pinned; operator 2026-11-29)
 - Phase 54.1 edited: success criterion 4 retargeted: #363 as a repo pre-commit hook that sees the runner commit (operator 2026-11-29)
+- Phase 54.1 edited: success criterion 2: a pause at a gate is refused (no gate sits between stages), operator 2026-11-29
