@@ -802,6 +802,14 @@ A pause and an `--until` cap due at the same boundary end as the cap
 `--until`, a pause also halts after Validate when the run moves on to the
 gap-closure Plan or an auto fix pass.
 
+A pending pause is cleared, with a `pause_cleared` event naming the stage
+and the reason, when the run opens a failed-stage, rate-limit, preflight or
+Validate gate (`gate`; a pause is then refused at that gate), when Validate
+passes and the run finishes (`finished`; the finish line and the notify
+context say so), or when an `--until` cap halts at the same boundary
+(`until`). A question gate a stage opens through `devflow_ask` keeps it, and
+the pause takes effect when that stage finishes.
+
 Validate is the last stage, so `--until validate` halts nothing: a run whose
 Validate passes ends as `finished`, exactly like a run without `--until`, and
 a `gaps_found` verdict runs the gap-closure loop (see
