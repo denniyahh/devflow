@@ -546,7 +546,7 @@ reboot are out of this phase (GitHub issues filed for each).
      ROADMAP.md and 54-VERIFICATION.md of commit 3807310. **Control:** the same commit with the row Complete passes,
      and a phase In Progress with no VERIFICATION.md passes. (#363)
 **Depends on:** Phase 54
-**Plans:** 4 plans
+**Plans:** 5 plans
 
 Plans:
 **Wave 1**
@@ -558,6 +558,7 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 54.1-03-PLAN.md — resume after a pause launches the next stage, keeps the --until cap, accepts a run whose lock holders are gone
+- [ ] 54.1-05-PLAN.md — `devflow pause` refuses a run whose runner exited during the lock wait; the request event precedes the halt
 
 ### Phase 54.2: Per-class idle budgets (INSERTED)
 
