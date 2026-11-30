@@ -546,7 +546,7 @@ reboot are out of this phase (GitHub issues filed for each).
      ROADMAP.md and 54-VERIFICATION.md of commit 3807310. **Control:** the same commit with the row Complete passes,
      and a phase In Progress with no VERIFICATION.md passes. (#363)
 **Depends on:** Phase 54
-**Plans:** 5/5 plans executed
+**Plans:** 5/5 plans complete
 
 Plans:
 **Wave 1**

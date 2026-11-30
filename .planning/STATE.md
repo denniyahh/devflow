@@ -2,14 +2,14 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.1"
-current_phase_name: Pause at the stage boundary
-status: verifying
-stopped_at: Completed 54.1-05-PLAN.md
-last_updated: "2026-11-30T13:24:53.737Z"
+current_phase: "54.2"
+current_phase_name: Per-class idle budgets
+status: planning
+stopped_at: Phase 54.1 complete, ready to plan Phase 54.2
+last_updated: "2026-11-30T18:26:24.471Z"
 last_activity: 2026-11-30
-last_activity_desc: Phase 54.1 execution started
-state_head: 5d1e55ce1b66ad64351325721ae60a8098102b4e
+last_activity_desc: Phase 54.1 complete, transitioned to Phase 54.2
+state_head: 55393dfba66316698d07808aa18d28a2591272a5
 progress:
   total_phases: 10
   completed_phases: 1
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.1 (Pause at the stage boundary) — EXECUTING
-Plan: 5 of 5
-Status: Phase complete — ready for verification
-Last activity: 2026-11-30 - Completed quick task 261130-azp: Phase 54.1 Validate fix pass WR-01..WR-04
+Phase: 54.2 — Per-class idle budgets
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-11-30 — Phase 54.1 complete, transitioned to Phase 54.2
 
 
 ## Recently Shipped
@@ -1362,7 +1362,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 ## Session
 
 **Last session:** 2026-11-30T07:25:26.565Z
-**Stopped at:** Completed 54.1-05-PLAN.md
+**Stopped at:** Phase 54.1 complete, ready to plan Phase 54.2
 **Resume file:** None
 
 ## Operator Next Steps
