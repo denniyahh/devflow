@@ -1580,13 +1580,16 @@ fn failed_advance(
 }
 
 /// The runner's exit code for the state on disk after its loop (review r2 agy-3): 0 for
-/// a run that reads finished, or stopped at its `--until` stage (transition's clean stop
-/// leaves `stage` at the stage that completed, with `stop_until == Some(stage)`); 1 when
-/// the state is absent (an abort cleared it), stopped any other way, or anything else.
+/// a run that reads finished, stopped at its `--until` stage (transition's clean stop
+/// leaves `stage` at the stage that completed, with `stop_until == Some(stage)`), or
+/// halted by a pause (#342, a clean stop, read from its stop reason because the
+/// loop-back halt leaves `stage` at Code); 1 when the state is absent (an abort cleared
+/// it), stopped any other way, or anything else.
 fn runner_exit_code(state: Option<&State>) -> i32 {
     match state {
         Some(state) if state.finished => 0,
         Some(state) if state.stopped && state.stop_until == Some(state.stage) => 0,
+        Some(state) if crate::pipeline_gate::pause_fired(state) => 0,
         _ => 1,
     }
 }

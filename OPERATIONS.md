@@ -795,6 +795,12 @@ complete](#gsd-marks-the-phase-complete)).
 |---|---|---|
 | `{"reason":"finished","shipped":false}` | Validate passed: on the pass in auto mode, on the approved Validate gate in supervise mode | kept, with `stopped: true`, `finished: true` and a stop reason naming the finish |
 | `{"reason":"stopped_at","stage":"<stage>"}` | `--until plan` or `--until code` halted the run after that stage | kept, with `stopped: true`, `finished: false` |
+| `{"reason":"paused","stage":"<stage>"}` | `devflow pause` halted the run after that stage completed | kept, with `stopped: true`, `finished: false` and stop reason `paused after <stage> completed (devflow pause)` |
+
+A pause and an `--until` cap due at the same boundary end as the cap
+(`stopped_at`), recording `pause_cleared` with reason `until` first. Unlike
+`--until`, a pause also halts after Validate when the run moves on to the
+gap-closure Plan or an auto fix pass.
 
 Validate is the last stage, so `--until validate` halts nothing: a run whose
 Validate passes ends as `finished`, exactly like a run without `--until`, and
