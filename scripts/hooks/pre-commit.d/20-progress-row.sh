@@ -10,11 +10,18 @@
 # :<path>` and `git ls-files`, never the working tree. For a pathspec or `-a`
 # commit git exports its temporary index as GIT_INDEX_FILE and plain git
 # plumbing honours it, so this script never sets or reads that variable.
+# Both path listings are read NUL-delimited (`-z`), so a path git would quote
+# (non-ASCII, a quote, a backslash, a control character) is still checked.
 #
 # It runs no external program other than git and awk; everything else is a
 # bash builtin. ROADMAP and VERIFICATION text is data: it is fed to awk on
 # stdin and printed with printf '%s', never evaluated.
 set -euo pipefail
+# The last element of a pipeline runs in this shell, so the loops below that
+# read a NUL-delimited git listing keep what they set. Job control is off in a
+# hook, as lastpipe requires; under pipefail a failing git still fails the
+# pipeline, and set -e then refuses the commit.
+shopt -s lastpipe
 
 readonly ROADMAP=".planning/ROADMAP.md"
 readonly PHASES_DIR=".planning/phases"
@@ -61,10 +68,9 @@ trim($0) == "---" { exit }
 END { exit !found }'
 
 # 1. Does the commit stage ROADMAP.md or a phase VERIFICATION.md?
-staged_paths="$(git diff --cached --name-only)"
 touches=0
 declare -A reverified=()
-while IFS= read -r path; do
+git diff --cached --name-only -z | while IFS= read -r -d '' path; do
     case "$path" in
         "$ROADMAP") touches=1 ;;
         "$PHASES_DIR"/*-VERIFICATION.md)
@@ -76,7 +82,7 @@ while IFS= read -r path; do
             fi
             ;;
     esac
-done <<< "$staged_paths"
+done
 if [[ "$touches" -eq 0 ]]; then
     exit 0
 fi
@@ -109,12 +115,13 @@ done <<< "$head_listing"
 
 # True when the index holds .planning/phases/<phase>-<dir>/<phase>-VERIFICATION.md
 # (one directory level, compared as strings) whose frontmatter says passed.
-indexed_phase_files="$(git ls-files -- "$PHASES_DIR")"
+indexed_phase_files=()
+git ls-files -z -- "$PHASES_DIR" | mapfile -d '' -t indexed_phase_files
 verification_passed() {
     local phase="$1" candidate rest dir text
     local prefix="$PHASES_DIR/$phase-"
     local suffix="/$phase-VERIFICATION.md"
-    while IFS= read -r candidate; do
+    for candidate in "${indexed_phase_files[@]}"; do
         [[ "$candidate" == "$prefix"* ]] || continue
         rest="${candidate#"$prefix"}"
         [[ "$rest" == *"$suffix" ]] || continue
@@ -124,7 +131,7 @@ verification_passed() {
         if awk "$STATUS_PASSED" <<< "$text"; then
             return 0
         fi
-    done <<< "$indexed_phase_files"
+    done
     return 1
 }
 

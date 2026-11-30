@@ -372,3 +372,51 @@ fn an_unchanged_older_row_is_not_judged() {
     let out = fixture.commit(&["-q", "-m", "x"]);
     assert_committed(&fixture, &out, &before);
 }
+
+const PHASE_541_QUOTED_VERIFICATION: &str = ".planning/phases/54.1-café/54.1-VERIFICATION.md";
+const COMPLETE_541_ROW: &str = "| 54.1 | 7/7 | Complete | 2026-11-30 |";
+
+#[test]
+fn a_stale_row_whose_verification_path_git_quotes_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
+    fixture.write(PHASE_541_QUOTED_VERIFICATION, PASSED_VERIFICATION);
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.git(&["add", ROADMAP]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
+}
+
+#[test]
+fn a_reverified_verification_at_a_path_git_quotes_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.write(PHASE_541_QUOTED_VERIFICATION, GAPS_VERIFICATION);
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    fixture.write(PHASE_541_QUOTED_VERIFICATION, PASSED_VERIFICATION);
+    fixture.git(&["add", PHASE_541_QUOTED_VERIFICATION]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
+}
+
+#[test]
+fn a_complete_row_whose_verification_path_git_quotes_passes() {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
+    fixture.write(PHASE_541_QUOTED_VERIFICATION, PASSED_VERIFICATION);
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    fixture.write(ROADMAP, &synthetic_roadmap(COMPLETE_541_ROW));
+    fixture.git(&["add", ROADMAP]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_committed(&fixture, &out, &before);
+}
