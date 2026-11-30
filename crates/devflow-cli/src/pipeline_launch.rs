@@ -8844,7 +8844,17 @@ mod tests {
         phase: PhaseId,
         stage: Stage,
     ) -> devflow_core::liveness::Hold {
-        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        save_live_run(root, phase, stage, Mode::Supervise)
+    }
+
+    /// [`save_live_supervise_run`] in `mode`.
+    fn save_live_run(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        mode: Mode,
+    ) -> devflow_core::liveness::Hold {
+        let mut state = State::new(phase, AgentKind::Codex, mode, root.to_path_buf());
         state.verification_baseline_captured = true;
         state.stage = stage;
         workflow::save_state(&state).unwrap();
@@ -9037,15 +9047,17 @@ mod tests {
         );
     }
 
-    /// A Validate gate answered "reject with a quick fix" on a live Supervise run whose
-    /// answer was already claimed (`gate_pending` false), dispatched after a pause when
-    /// `pause`. Returns whether the dispatch returned `Ok(None)`, and its launches.
+    /// A Validate gate answered "reject with a quick fix" on a live Auto run whose answer
+    /// was already claimed (`gate_pending` false), dispatched after a pause when `pause`.
+    /// Auto mode, because a pause in a supervise-mode Validate is refused (WR-01); auto
+    /// mode gates Validate at the failure-streak ceiling, so the answered gate is real.
+    /// Returns whether the dispatch returned `Ok(None)`, and its launches.
     fn gate_answer_after(
         root: &Path,
         phase: PhaseId,
         pause: bool,
     ) -> (bool, Vec<(Stage, AgentKind)>) {
-        let _runner = save_live_supervise_run(root, phase, Stage::Validate);
+        let _runner = save_live_run(root, phase, Stage::Validate, Mode::Auto);
         let mut copy = workflow::load_state(root, phase).unwrap();
         if pause {
             let line = crate::commands::pause_report(root, phase).expect("the pause is accepted");
