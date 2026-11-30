@@ -81,6 +81,13 @@ if [[ "$touches" -eq 0 ]]; then
     exit 0
 fi
 
+# A missing awk refuses the commit; it never skips the check.
+if ! command -v awk >/dev/null 2>&1; then
+    printf '%s awk is required to read %s'"'"'s Progress table and is not on PATH; the commit was refused\n' \
+        "$PREFIX" "$ROADMAP" >&2
+    exit 1
+fi
+
 # 2. The ROADMAP the commit records, and HEAD's.
 if ! git cat-file -e ":$ROADMAP" 2>/dev/null; then
     exit 0
