@@ -30,6 +30,13 @@ const REFUSAL: &str = ".planning/ROADMAP.md Progress row for phase 54 reads `In 
 const FIX_LINE: &str = "set the row's status to Complete with its date in .planning/ROADMAP.md, stage it, and commit again";
 const NOT_STARTED_541_ROW: &str = "| 54.1 | 0/0 | Not started | - |";
 const IN_PROGRESS_541_ROW: &str = "| 54.1 | 3/7 | In Progress | - |";
+const PHASE_541_VERIFICATION: &str = ".planning/phases/54.1-pause/54.1-VERIFICATION.md";
+const PHASE_541_REFUSAL: &str = ".planning/ROADMAP.md Progress row for phase 54.1 reads `In Progress` but its VERIFICATION.md is `status: passed`";
+const IN_PROGRESS_532_ROW: &str = "| 53.2. Older phase | 19/19 | In Progress | - |";
+const PHASE_532_VERIFICATION: &str = ".planning/phases/53.2-older/53.2-VERIFICATION.md";
+const PASSED_VERIFICATION: &str = "---\nphase: x\nstatus: passed\n---\n\n# Report\n";
+const GAPS_VERIFICATION: &str = "---\nphase: x\nstatus: gaps_found\n---\n";
+const AWK_REFUSAL: &str = "awk is required";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -61,6 +68,21 @@ fn synthetic_roadmap(row: &str) -> String {
         "# Roadmap\n\n| Phase | Name | Status |\n|---|---|---|\n| 54.1 | Pause | Not started |\n\n\
          ## Progress\n\n| Phase | Plans | Status | Completed |\n|---|---|---|---|\n{row}\n\n## Later\n"
     )
+}
+
+/// Symlinks, in a new scratch dir, to only the named tools, resolved from this
+/// test's own `PATH`.
+fn tools_dir(tools: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create the tools dir");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for tool in tools {
+        let found = std::env::split_paths(&path)
+            .map(|entry| entry.join(tool))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("`{tool}` is not on this test's PATH"));
+        std::os::unix::fs::symlink(found, dir.path().join(tool)).expect("link a tool");
+    }
+    dir
 }
 
 /// A scratch repository with no hook installed until `install_hook`.
@@ -248,6 +270,103 @@ fn an_in_progress_row_without_a_verification_passes() {
     fixture.install_hook();
     let before = fixture.head();
     fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.git(&["add", "-A"]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_committed(&fixture, &out, &before);
+}
+
+#[test]
+fn a_missing_awk_refuses_the_commit_naming_awk() {
+    let fixture = Fixture::at_the_parent_of_3807310();
+    let before = fixture.head();
+    fixture.write_3807310(&fixture_text("staged-roadmap.md"));
+    fixture.git(&["add", "-A"]);
+    let tools = tools_dir(&["git", "bash"]);
+
+    let out = fixture
+        .hermetic("git", &fixture.repo())
+        .env("PATH", tools.path())
+        .args(["commit", "-q", "-m", "x"])
+        .output()
+        .expect("run git commit");
+    assert_refused(&fixture, &out, &before, AWK_REFUSAL);
+}
+
+#[test]
+fn a_changed_row_of_a_passed_phase_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
+    fixture.write(PHASE_541_VERIFICATION, PASSED_VERIFICATION);
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.git(&["add", ROADMAP]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
+}
+
+#[test]
+fn a_pathspec_commit_is_judged_on_its_temporary_index() {
+    let fixture = Fixture::at_the_parent_of_3807310();
+    let before = fixture.head();
+    fixture.write_3807310(&fixture_text("staged-roadmap.md"));
+
+    let out = fixture.commit(&["-q", "-m", "x", "--", ROADMAP, PHASE_54_VERIFICATION]);
+    assert_refused(&fixture, &out, &before, REFUSAL);
+}
+
+#[test]
+fn a_pathspec_commit_of_another_file_is_not_judged_on_the_working_tree() {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &fixture_text("head-roadmap.md"));
+    fixture.write(
+        PHASE_54_VERIFICATION,
+        &fixture_text("head-54-verification.md"),
+    );
+    fixture.write("other.txt", "base\n");
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    fixture.write_3807310(&fixture_text("staged-roadmap.md"));
+    fixture.write("other.txt", "changed\n");
+
+    let out = fixture.commit(&["-q", "-m", "x", "--", "other.txt"]);
+    assert_committed(&fixture, &out, &before);
+}
+
+#[test]
+fn an_in_progress_row_with_gaps_found_passes() {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.write(PHASE_541_VERIFICATION, GAPS_VERIFICATION);
+    fixture.git(&["add", "-A"]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_committed(&fixture, &out, &before);
+}
+
+#[test]
+fn an_unchanged_older_row_is_not_judged() {
+    let fixture = Fixture::new();
+    fixture.write(
+        ROADMAP,
+        &synthetic_roadmap(&format!("{IN_PROGRESS_532_ROW}\n{NOT_STARTED_541_ROW}")),
+    );
+    fixture.write(PHASE_532_VERIFICATION, PASSED_VERIFICATION);
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    fixture.write(
+        ROADMAP,
+        &synthetic_roadmap(&format!("{IN_PROGRESS_532_ROW}\n{IN_PROGRESS_541_ROW}")),
+    );
     fixture.git(&["add", "-A"]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
