@@ -784,7 +784,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 55 | 0/? | Not started | — |
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
-| 54.1. Pause at the stage boundary | 5/5 | In Progress | - |
+| 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
 | 54.2. Per-class idle budgets | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
