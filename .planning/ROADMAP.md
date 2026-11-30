@@ -534,7 +534,7 @@ reboot are out of this phase (GitHub issues filed for each).
   1. A pause issued mid-stage lets that stage finish, then the run stops with `stop_reason` paused; `resume` launches
      the next stage, not the paused one, as the event log records. **Control:** `devflow stop` at the same point
      still ends the stage mid-run.
-  2. A pause on a run waiting at a gate is refused in one line naming the gate, `devflow gate answer` and
+  2. A pause on a run waiting at a gate is refused in one line naming the gate, `devflow gate approve`/`reject` and
      `devflow stop`. A pause while a stage waits on a mid-stage `devflow_ask` question is accepted and takes effect
      when that stage finishes, and says so in one line. A pause on a run that is not live is refused in one line.
      **Control:** the same mid-stage pause on a run with no open question stops at the same boundary.
