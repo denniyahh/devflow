@@ -724,8 +724,20 @@ pub fn update_plan_progress(
     evidence_root: &Path,
     phase: PhaseId,
 ) -> Result<bool, ReaderFailure> {
-    let _ = (home, evidence_root, phase);
-    Ok(false)
+    let phase = phase.to_string();
+    let args = [
+        OsStr::new("query"),
+        OsStr::new("roadmap.update-plan-progress"),
+        OsStr::new(&phase),
+        OsStr::new("--json-errors"),
+    ];
+    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    refuse_gsd_error(&value)?;
+    value["updated"]
+        .as_bool()
+        .ok_or_else(|| ReaderFailure::MissingField {
+            key: "updated".to_owned(),
+        })
 }
 
 /// Commit `files` with `message` through GSD's own

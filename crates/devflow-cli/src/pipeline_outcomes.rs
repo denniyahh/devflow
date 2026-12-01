@@ -468,8 +468,8 @@ pub(crate) fn record_gsd_phase_complete(project_root: &Path, state: &State) {
     events::emit(project_root, state.phase, "gsd_phase_complete", payload);
 }
 
-/// The planning-root check, `phase.complete` and the commit, in that order;
-/// the payload of the `gsd_phase_complete` event.
+/// The planning-root check, `phase.complete`, GSD's Progress-row update and
+/// the commit, in that order; the payload of the `gsd_phase_complete` event.
 fn complete_phase_in_gsd(home: &Path, root: &Path, phase: PhaseId) -> Value {
     match gsd_reader::planning_root(home, root) {
         Ok(planning) if !is_own_planning_dir(root, &planning) => {
@@ -480,8 +480,41 @@ fn complete_phase_in_gsd(home: &Path, root: &Path, phase: PhaseId) -> Value {
     }
     match gsd_reader::phase_complete(home, root, phase).and_then(|reply| gsd_written_files(&reply))
     {
-        Ok(files) => commit_completion(home, root, phase, &files),
+        Ok(mut files) => {
+            let progress_row_failure = update_progress_row(home, root, phase, &mut files);
+            let mut payload = commit_completion(home, root, phase, &files);
+            payload["progress_row_failure"] = serde_json::json!(progress_row_failure);
+            payload
+        }
         Err(failure) => completion_refused(phase, &failure, root, Some(home)),
+    }
+}
+
+/// Ask GSD to write `phase`'s `## Progress` row (#381), adding ROADMAP.md to
+/// `files` when GSD reports it updated it. A failure is printed and its label
+/// returned; the commit still runs with what `phase.complete` wrote.
+fn update_progress_row(
+    home: &Path,
+    root: &Path,
+    phase: PhaseId,
+    files: &mut Vec<&'static str>,
+) -> Option<&'static str> {
+    const ROADMAP: &str = ".planning/ROADMAP.md";
+    match gsd_reader::update_plan_progress(home, root, phase) {
+        Ok(true) => {
+            if !files.contains(&ROADMAP) {
+                files.push(ROADMAP);
+            }
+            None
+        }
+        Ok(false) => None,
+        Err(failure) => {
+            eprintln!(
+                "GSD did not update phase {phase}'s Progress row; committing what phase.complete \
+                 wrote: {failure}"
+            );
+            Some(failure.label())
+        }
     }
 }
 
