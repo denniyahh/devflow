@@ -2,14 +2,14 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.2"
-current_phase_name: Per-class idle budgets
-status: verifying
-stopped_at: Completed 54.2-05-PLAN.md
-last_updated: "2026-12-01T11:21:10.657Z"
-last_activity: 2026-11-30
-last_activity_desc: Phase 54.2 execution started
-state_head: 1406653c6e3ab0bb8a257f9a20e9a15ecc13e6b2
+current_phase: "54.3"
+current_phase_name: Agent notification at every stop point
+status: planning
+stopped_at: Phase 54.2 complete, ready to plan Phase 54.3
+last_updated: "2026-12-01T12:21:05.089Z"
+last_activity: 2026-12-01
+last_activity_desc: Phase 54.2 complete, transitioned to Phase 54.3
+state_head: a603e3b998a9f0e97126eed5a19c164bdaaffefc
 progress:
   total_phases: 11
   completed_phases: 1
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.2 (Per-class idle budgets) — EXECUTING
-Plan: 7 of 7
-Status: Phase complete — ready for verification
-Last activity: 2026-12-01 - Completed quick task 261201-8nv: Record the operator's 54.2 human_verification sign-offs in UAT and RUN-NOTES
+Phase: 54.3 — Agent notification at every stop point
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-12-01 — Phase 54.2 complete, transitioned to Phase 54.3
 
 
 ## Recently Shipped
@@ -1380,7 +1380,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 ## Session
 
 **Last session:** 2026-12-01T04:14:07.542Z
-**Stopped at:** Completed 54.2-05-PLAN.md
+**Stopped at:** Phase 54.2 complete, ready to plan Phase 54.3
 **Resume file:** None
 
 ## Operator Next Steps
