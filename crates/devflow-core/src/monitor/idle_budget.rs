@@ -335,7 +335,34 @@ struct OpenTask {
     seq: u64,
 }
 
-/// The open calls and tasks of one stream, fed the events `CloseRule` parses.
+/// When an item opened, and its open sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Opened {
+    at: Duration,
+    seq: u64,
+}
+
+/// An entry of the last readable `background_tasks_changed` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackgroundEntry {
+    /// The first `task_type` listed for the id.
+    task_type: Option<String>,
+    opened: Opened,
+}
+
+/// An extended item that covers only the silence after the line that opened
+/// it: the next known line clears it and a later one replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Transient {
+    item: OpenItem,
+    seq: u64,
+}
+
+/// One open item as selection weighs it: its class, raw limit, the item a
+/// kill names, and its open sequence.
+type Candidate = (BudgetClass, Duration, OpenItem, u64);
+
+/// The open items of one stream, fed the events `CloseRule` parses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IdleTracker {
     calls: HashMap<String, OpenCall>,
@@ -343,6 +370,31 @@ pub(crate) struct IdleTracker {
     /// from one already closed (review #6).
     seen_calls: HashSet<String>,
     tasks: HashMap<String, OpenTask>,
+    /// Calls a line names as its `parent_tool_use_id` that the tracker never
+    /// saw open: the monitor joined that work partway (D-07, review #6). Each
+    /// is extended until a `tool_result` for its id.
+    attached: HashMap<String, Opened>,
+    /// The background list, one rule shared with the Python model of
+    /// 54.2-02 (review #7). Each readable snapshot (`tasks` is an array)
+    /// replaces the membership: an id still listed keeps its open time and
+    /// sequence, a newly listed id takes the line's offset and the next
+    /// sequence, an unlisted id is dropped. A terminal `task_notification` or
+    /// `task_updated` removes its id. At selection an id that is also a
+    /// tracked task is skipped, so the task's own rule decides (the
+    /// `local_bash` link included); every other entry is extended, labelled
+    /// `task {task_type}` or `task untyped`, because a snapshot entry carries
+    /// no `tool_use_id` to link to a call.
+    background: HashMap<String, BackgroundEntry>,
+    /// Set while consecutive snapshots hold an entry without a string
+    /// `task_id`: one extended `task untyped` item with no id.
+    background_idless: Option<Opened>,
+    /// Set by a snapshot whose `tasks` is missing or not an array: one
+    /// extended `background tasks unreadable` item, cleared by the next
+    /// readable snapshot.
+    background_unreadable: Option<Opened>,
+    /// The item extending the silence after a `tool_result` for a call never
+    /// opened (`attached partway {id}`).
+    transient: Option<Transient>,
     /// The open sequence: each newly opened item takes the next value, so a
     /// tie names the item opened latest.
     next_seq: u64,
@@ -353,9 +405,11 @@ impl IdleTracker {
     ///
     /// Every field is read typed, so a value of the wrong type reads as absent.
     pub(crate) fn observe(&mut self, event: &serde_json::Value, at: Duration) {
+        self.observe_parent(event, at);
+        self.transient = None;
         match event.get("type").and_then(serde_json::Value::as_str) {
             Some("assistant" | "user") => self.observe_content(event, at),
-            Some("system") => self.observe_task(event, at),
+            Some("system") => self.observe_system(event, at),
             _ => {}
         }
     }
@@ -365,6 +419,42 @@ impl IdleTracker {
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
+    }
+
+    /// An item opening now, at offset `at`.
+    fn open(&mut self, at: Duration) -> Opened {
+        Opened {
+            at,
+            seq: self.take_seq(),
+        }
+    }
+
+    /// Replace the transient item with an extended `label` opened at `at`.
+    fn set_transient(&mut self, label: &str, id: Option<&str>, at: Duration) {
+        let item = OpenItem {
+            label: label.to_string(),
+            id: id.map(str::to_string),
+            opened_at: at,
+        };
+        let seq = self.take_seq();
+        self.transient = Some(Transient { item, seq });
+    }
+
+    /// A line under a parent call the tracker never saw opens an attached
+    /// partway item for that parent. A `tool_progress`'s own `tool_use_id`
+    /// (`…-heartbeat-N`) never opens anything (Pitfall 1).
+    fn observe_parent(&mut self, event: &serde_json::Value, at: Duration) {
+        let Some(parent) = event
+            .get("parent_tool_use_id")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        if self.seen_calls.contains(parent) || self.attached.contains_key(parent) {
+            return;
+        }
+        let opened = self.open(at);
+        self.attached.insert(parent.to_string(), opened);
     }
 
     /// Open a call for every `tool_use` block and close the call each
@@ -379,31 +469,10 @@ impl IdleTracker {
         };
         for block in blocks {
             match block.get("type").and_then(serde_json::Value::as_str) {
-                Some("tool_use") => {
-                    let Some(id) = block.get("id").and_then(serde_json::Value::as_str) else {
-                        continue;
-                    };
-                    if !self.seen_calls.insert(id.to_string()) {
-                        continue;
-                    }
-                    let input = block.get("input");
-                    let field = |name: &str| input.and_then(|input| input.get(name));
-                    let call = OpenCall {
-                        name: block
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string),
-                        timeout_ms: field("timeout").and_then(serde_json::Value::as_u64),
-                        run_in_background: field("run_in_background")
-                            .and_then(serde_json::Value::as_bool),
-                        opened_at: at,
-                        seq: self.take_seq(),
-                    };
-                    self.calls.insert(id.to_string(), call);
-                }
+                Some("tool_use") => self.open_call(block, at),
                 Some("tool_result") => {
                     if let Some(id) = block.get("tool_use_id").and_then(serde_json::Value::as_str) {
-                        self.calls.remove(id);
+                        self.close_call(id, at);
                     }
                 }
                 _ => {}
@@ -411,43 +480,194 @@ impl IdleTracker {
         }
     }
 
-    /// Open a task on `task_started` or `task_progress`, and close it on a
-    /// `task_notification` or `task_updated` whose status is terminal.
-    fn observe_task(&mut self, event: &serde_json::Value, at: Duration) {
-        let text = |value: Option<&serde_json::Value>| {
-            value
+    /// Open the call a `tool_use` block starts, unless its id was seen before.
+    fn open_call(&mut self, block: &serde_json::Value, at: Duration) {
+        let Some(id) = block.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        if !self.seen_calls.insert(id.to_string()) {
+            return;
+        }
+        let input = block.get("input");
+        let field = |name: &str| input.and_then(|input| input.get(name));
+        let call = OpenCall {
+            name: block
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            timeout_ms: field("timeout").and_then(serde_json::Value::as_u64),
+            run_in_background: field("run_in_background").and_then(serde_json::Value::as_bool),
+            opened_at: at,
+            seq: self.take_seq(),
+        };
+        self.calls.insert(id.to_string(), call);
+    }
+
+    /// Close the call or attached partway item `id` names. A result for a call
+    /// never opened changes no open item (D-04) and extends the silence after
+    /// its line (D-07).
+    fn close_call(&mut self, id: &str, at: Duration) {
+        self.calls.remove(id);
+        let was_attached = self.attached.remove(id).is_some();
+        if !was_attached && !self.seen_calls.contains(id) {
+            self.set_transient("attached partway", Some(id), at);
+        }
+    }
+
+    /// Fold a `system` line's tasks and background list.
+    fn observe_system(&mut self, event: &serde_json::Value, at: Duration) {
+        match event.get("subtype").and_then(serde_json::Value::as_str) {
+            Some("task_started" | "task_progress") => self.touch_task(event, at),
+            Some("task_notification" | "task_updated") => self.update_task(event, at),
+            Some("background_tasks_changed") => self.observe_background(event.get("tasks"), at),
+            _ => {}
+        }
+    }
+
+    /// Open the task a line names, or keep the first `task_type` and
+    /// `tool_use_id` of one already open (Pitfall 4).
+    fn touch_task(&mut self, event: &serde_json::Value, at: Duration) {
+        let text = |name: &str| {
+            event
+                .get(name)
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         };
+        let Some(task_id) = text("task_id") else {
+            return;
+        };
+        let (task_type, tool_use_id) = (text("task_type"), text("tool_use_id"));
+        if let Some(task) = self.tasks.get_mut(&task_id) {
+            task.task_type = task.task_type.take().or(task_type);
+            task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
+            return;
+        }
+        let task = OpenTask {
+            task_type,
+            tool_use_id,
+            opened_at: at,
+            seq: self.take_seq(),
+        };
+        self.tasks.insert(task_id, task);
+    }
+
+    /// A terminal status ends the task and its background entry; any other
+    /// status, or none, keeps it open, opening it untyped when unseen
+    /// (review #6). A terminal status for an unseen id changes nothing (D-04).
+    fn update_task(&mut self, event: &serde_json::Value, at: Duration) {
         let Some(task_id) = event.get("task_id").and_then(serde_json::Value::as_str) else {
             return;
         };
-        match event.get("subtype").and_then(serde_json::Value::as_str) {
-            Some("task_started" | "task_progress") => {
-                let task_type = text(event.get("task_type"));
-                let tool_use_id = text(event.get("tool_use_id"));
-                if let Some(task) = self.tasks.get_mut(task_id) {
-                    task.task_type = task.task_type.take().or(task_type);
-                    task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
-                    return;
-                }
-                let task = OpenTask {
-                    task_type,
-                    tool_use_id,
-                    opened_at: at,
-                    seq: self.take_seq(),
-                };
-                self.tasks.insert(task_id.to_string(), task);
-            }
-            Some("task_notification" | "task_updated") => {
-                let status = text(event.get("status"))
-                    .or_else(|| text(event.get("patch").and_then(|patch| patch.get("status"))));
-                if status.is_some_and(|status| super::TERMINAL_TASK_STATUSES.contains(&&*status)) {
-                    self.tasks.remove(task_id);
-                }
-            }
-            _ => {}
+        let terminal = [Some(event), event.get("patch")]
+            .into_iter()
+            .filter_map(|value| value?.get("status")?.as_str())
+            .any(|status| super::TERMINAL_TASK_STATUSES.contains(&status));
+        if terminal {
+            self.tasks.remove(task_id);
+            self.background.remove(task_id);
+            return;
         }
+        self.touch_task(event, at);
+    }
+
+    /// Apply one `background_tasks_changed` snapshot (see [`Self::background`]).
+    fn observe_background(&mut self, tasks: Option<&serde_json::Value>, at: Duration) {
+        let Some(entries) = tasks.and_then(serde_json::Value::as_array) else {
+            if self.background_unreadable.is_none() {
+                self.background_unreadable = Some(self.open(at));
+            }
+            return;
+        };
+        self.background_unreadable = None;
+        let mut listed: HashMap<String, BackgroundEntry> = HashMap::new();
+        let mut idless = false;
+        for entry in entries {
+            let Some(task_id) = entry.get("task_id").and_then(serde_json::Value::as_str) else {
+                idless = true;
+                continue;
+            };
+            let task_type = entry
+                .get("task_type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let kept = self
+                .background
+                .remove(task_id)
+                .or_else(|| listed.remove(task_id));
+            let mut kept = match kept {
+                Some(kept) => kept,
+                None => BackgroundEntry {
+                    task_type: None,
+                    opened: self.open(at),
+                },
+            };
+            kept.task_type = kept.task_type.or(task_type);
+            listed.insert(task_id.to_string(), kept);
+        }
+        self.background = listed;
+        self.background_idless = match (idless, self.background_idless) {
+            (false, _) => None,
+            (true, Some(kept)) => Some(kept),
+            (true, None) => Some(self.open(at)),
+        };
+    }
+
+    /// Every open item with its class and raw limit.
+    fn candidates(&self, budgets: &IdleBudgets) -> Vec<Candidate> {
+        let extended = |label: String, id: Option<&String>, opened: Opened| {
+            let item = OpenItem {
+                label,
+                id: id.cloned(),
+                opened_at: opened.at,
+            };
+            (BudgetClass::Extended, budgets.extended, item, opened.seq)
+        };
+        let mut found: Vec<Candidate> = Vec::new();
+        for (id, call) in &self.calls {
+            let (class, raw) = call_class(call, budgets);
+            let item = OpenItem {
+                label: call.name.as_deref().unwrap_or("unknown tool").to_string(),
+                id: Some(id.clone()),
+                opened_at: call.opened_at,
+            };
+            found.push((class, raw, item, call.seq));
+        }
+        for (id, task) in &self.tasks {
+            if !self.covered_by_bash_call(task) {
+                let opened = Opened {
+                    at: task.opened_at,
+                    seq: task.seq,
+                };
+                found.push(extended(
+                    task_label(task.task_type.as_deref()),
+                    Some(id),
+                    opened,
+                ));
+            }
+        }
+        for (id, opened) in &self.attached {
+            found.push(extended("attached partway".to_string(), Some(id), *opened));
+        }
+        for (id, entry) in &self.background {
+            if !self.tasks.contains_key(id) {
+                let label = task_label(entry.task_type.as_deref());
+                found.push(extended(label, Some(id), entry.opened));
+            }
+        }
+        let singles = [
+            ("task untyped", self.background_idless),
+            ("background tasks unreadable", self.background_unreadable),
+        ];
+        for (label, opened) in singles {
+            if let Some(opened) = opened {
+                found.push(extended(label.to_string(), None, opened));
+            }
+        }
+        if let Some(transient) = &self.transient {
+            let Transient { item, seq } = transient.clone();
+            found.push((BudgetClass::Extended, budgets.extended, item, seq));
+        }
+        found
     }
 
     /// The budget in force: the open item with the largest limit, ties going
@@ -457,28 +677,8 @@ impl IdleTracker {
     /// `budgets.extended` (review #1); every limit is then raised to
     /// `budgets.short`, so no open work gets less time than no work (D-09).
     pub(crate) fn budget_in_force(&self, budgets: &IdleBudgets) -> Budget {
-        let calls = self.calls.iter().map(|(id, call)| {
-            let (class, raw) = call_class(call, budgets);
-            let item = OpenItem {
-                label: call.name.as_deref().unwrap_or("unknown tool").to_string(),
-                id: Some(id.clone()),
-                opened_at: call.opened_at,
-            };
-            (class, raw, item, call.seq)
-        });
-        let tasks = self.tasks.iter().filter_map(|(id, task)| {
-            if self.covered_by_bash_call(task) {
-                return None;
-            }
-            let item = OpenItem {
-                label: format!("task {}", task.task_type.as_deref().unwrap_or("untyped")),
-                id: Some(id.clone()),
-                opened_at: task.opened_at,
-            };
-            Some((BudgetClass::Extended, budgets.extended, item, task.seq))
-        });
-        calls
-            .chain(tasks)
+        self.candidates(budgets)
+            .into_iter()
             .map(|(class, raw, item, seq)| {
                 let limit = raw.min(budgets.extended).max(budgets.short);
                 (limit, seq, class, item)
@@ -509,6 +709,11 @@ impl IdleTracker {
                 call.name.as_deref() == Some("Bash") && call.run_in_background != Some(true)
             })
     }
+}
+
+/// `task {task_type}`, or `task untyped` when no type is known.
+fn task_label(task_type: Option<&str>) -> String {
+    format!("task {}", task_type.unwrap_or("untyped"))
 }
 
 /// Whether a call to `name` is short: a [`SHORT_TOOLS`] name, or an MCP call
