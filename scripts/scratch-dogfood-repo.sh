@@ -29,7 +29,7 @@
 #     default mode commits that key as false, in GSD's own serialization, with
 #     the stage-gate keys whose reasons sit above its writer)
 #   - a `.gitignore` for DevFlow's runtime directories and GSD's derived files
-#     (`.planning/state.json`, `.planning/milestone.lock`), so the phase
+#     (`.planning/state.json`, `.planning/milestone.lock`, `.gsd/`), so the phase
 #     worktree stays clean for Validate (999.238)
 #   - one phase directory carrying a trivial, already-written plan with no
 #     `checkpoint:*` task, so Plan has a real target instead of inventing
@@ -284,7 +284,7 @@ st_control_head_on_main() {
 # 01-VALIDATION.md (Phase 52.1, D-15); one appended byte to config.json gives
 # c5b1f181… instead. Re-measured 2026-11-17 for the default .gitignore
 # (999.238).
-DEFAULT_TREE=0ea749dec4fd0b6008cf979dc6cf235eaea7285d
+DEFAULT_TREE=8eed02843793bf535ede5f193a1bd280f996ee47
 
 st_default_tree() {
     local name="default mode: tree hash unchanged"
@@ -403,7 +403,7 @@ st_default_hook_controls() {
 # GSD's derived files must not dirty the default scaffold. Control in the same
 # case: a copy whose .gitignore lacks the state.json line shows it untracked.
 st_default_gsd_files_ignored() {
-    local name="default: GSD's state.json and milestone.lock leave the tree clean"
+    local name="default: GSD's state.json, milestone.lock and .gsd/ leave the tree clean"
     local dflt="$ST_TMP/dflt" copy="$ST_TMP/dflt-noignore" status
     if [ ! -d "$dflt/.git" ]; then
         case_fail "$name" "precondition: no default scaffold at $dflt"
@@ -412,8 +412,10 @@ st_default_gsd_files_ignored() {
     cp -a "$dflt" "$copy"
     printf '{}\n' >"$dflt/.planning/state.json"
     printf '{}\n' >"$dflt/.planning/milestone.lock"
+    mkdir -p "$dflt/.gsd" && printf '{}\n' >"$dflt/.gsd/derived.json"
     status="$(git -C "$dflt" status --porcelain)"
     rm -f "$dflt/.planning/state.json" "$dflt/.planning/milestone.lock"
+    rm -rf "$dflt/.gsd"
     if [ -n "$status" ]; then
         case_fail "$name" "status after the GSD writes: $status"
         return
@@ -1560,6 +1562,7 @@ cat > "$DEST_ABS/.gitignore" <<'EOF'
 .worktrees/
 .planning/state.json
 .planning/milestone.lock
+.gsd/
 EOF
 
 git -C "$DEST_ABS" add -A
