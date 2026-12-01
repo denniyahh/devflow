@@ -586,7 +586,7 @@ the 30-minute budget is #377 (operator, 2026-11-30).
   7. The phase's completion commit passes through the Progress-row pre-commit hook end to end (54.1 D-13). (#373)
   8. DevFlow's completion step flips the phase's Progress row to Complete before its completion commit, and the Progress-row hook accepts a verification commit but refuses a completion commit that leaves a passed phase's row stale, asserting on the refusal text. (#381)
 **Depends on:** Phase 54.1
-**Plans:** 6/7 plans executed
+**Plans:** 7/7 plans executed
 
 Plans:
 **Wave 1**
@@ -602,7 +602,7 @@ Plans:
 - [x] 54.2-04-PLAN.md — `--include-partial-messages`: deltas are liveness, never captured, never hide an unparsed line, and classify the same; a line read before the kill decision counts
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 54.2-05-PLAN.md — fake-clock replays of every fixture and its control, Claude's default lowered to the replay value and pinned by both implementations, docs, and the D-15/D-16 close-out checks for the hook and binary that judge this run
+- [x] 54.2-05-PLAN.md — fake-clock replays of every fixture and its control, Claude's default lowered to the replay value and pinned by both implementations, docs, and the D-15/D-16 close-out checks for the hook and binary that judge this run
 
 ### Phase 54.3: Agent notification at every stop point (INSERTED)
 
@@ -818,7 +818,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
-| 54.2. Per-class idle budgets | 6/7 | In Progress | - |
+| 54.2. Per-class idle budgets | 7/7 | In Progress | - |
 | 54.3. Agent notification at every stop point | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)

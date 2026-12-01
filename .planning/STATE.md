@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.2"
 current_phase_name: Per-class idle budgets
-status: executing
-stopped_at: Completed 54.2-04-PLAN.md
-last_updated: "2026-12-01T03:48:51.964Z"
+status: verifying
+stopped_at: Completed 54.2-05-PLAN.md
+last_updated: "2026-12-01T04:14:18.765Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 54.2 execution started
-state_head: b74e382aaa549ca4029cf60eea4420be1659b015
+state_head: b23f0b987e2e89c9d026235a599e394c64c25260
 progress:
   total_phases: 11
   completed_phases: 1
   total_plans: 135
-  completed_plans: 134
+  completed_plans: 135
   percent: 9
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 
 Phase: 54.2 (Per-class idle budgets) — EXECUTING
 Plan: 7 of 7
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-11-30 — Phase 54.2 execution started
 
 
@@ -1129,6 +1129,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.2]: 54.2-03: the overflow item untracked items wins every tie at the extended budget
 - [Phase 54.2]: 54.2-03: a tool_result closing an attached-partway item opens no transient item (differs from the 54.2-02 model; no fixture carries the shape)
 - [Phase 54.2]: 54.2-04: the denial, torn line and delta process test compares the verdict with the unfiltered stream's; the verdict half (Failed, not RateLimited) is the pre-existing monitor/verdict split filed as #384
+- [Phase 54.2]: 54.2-05: DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS is 120, the floor; every Rust replay survives at it and Plan 02's corpus max min_surviving_short_ms is 65,581 ms
+- [Phase 54.2]: 54.2-05: only Claude falls back to DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS; Antigravity, Codex and pi keep the 900 s single window
 
 ## Roadmap Evolution
 
@@ -1372,11 +1374,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.2 P07 | 12min | 1 tasks | 2 files |
 | Phase 54.2 P03 | 20min | 3 tasks | 1 files |
 | Phase 54.2 P04 | 13min | 3 tasks | 3 files |
+| Phase 54.2 P05 | 16 min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-01T03:48:48.901Z
-**Stopped at:** Completed 54.2-04-PLAN.md
+**Last session:** 2026-12-01T04:14:07.542Z
+**Stopped at:** Completed 54.2-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
