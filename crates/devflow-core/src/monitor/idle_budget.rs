@@ -511,4 +511,113 @@ mod tests {
         let wait = next_wait(&slow_mcp_budget(), &IdleBudgets::new(secs(120)), false);
         assert_eq!(wait, secs(1800));
     }
+    fn assistant_tool_use(id: &str, name: &str, input: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "tool_use", "id": id, "name": name, "input": input}],
+            },
+        })
+    }
+
+    fn short_budget(limit: Duration) -> Budget {
+        Budget {
+            class: BudgetClass::Short,
+            limit,
+            item: None,
+        }
+    }
+
+    #[test]
+    fn a_silence_exactly_at_its_budget_is_killed() {
+        let wake = judge_wake(&short_budget(secs(120)), secs(120), secs(130));
+        assert!(matches!(wake, Wake::Kill(_)), "{wake:?}");
+    }
+
+    #[test]
+    fn a_silence_one_millisecond_short_of_its_budget_waits() {
+        let wake = judge_wake(
+            &short_budget(secs(120)),
+            Duration::from_millis(119_999),
+            secs(130),
+        );
+        assert_eq!(wake, Wake::Wait(Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn two_open_items_with_one_budget_name_the_latest_opened() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(
+            &assistant_tool_use("toolu_agent", "Agent", serde_json::json!({})),
+            secs(1),
+        );
+        tracker.observe(&task_started(SUBAGENT_TASK_ID, "local_agent"), secs(2));
+        let budget = tracker.budget_in_force(&IdleBudgets::new(secs(120)));
+        let Wake::Kill(kill) = judge_wake(&budget, secs(1800), secs(1802)) else {
+            panic!("a silence of the extended budget was not killed: {budget:?}");
+        };
+        assert_eq!(
+            kill.text(),
+            "extended budget 1800s, silent 1800s, open: task local_agent a5c0bae42941134b0, \
+             age 1800s"
+        );
+    }
+
+    #[test]
+    fn a_bounded_budget_below_the_short_budget_is_raised_to_it() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(
+            &assistant_tool_use("c-1", "Bash", serde_json::json!({"timeout": 10_000})),
+            secs(0),
+        );
+        let budget = tracker.budget_in_force(&IdleBudgets::new(secs(120)));
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, secs(120), "{budget:?}");
+    }
+
+    #[test]
+    fn a_huge_declared_bash_timeout_is_capped_at_the_extended_budget() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(
+            &assistant_tool_use("c-1", "Bash", serde_json::json!({"timeout": u64::MAX})),
+            secs(0),
+        );
+        let budget = tracker.budget_in_force(&IdleBudgets::new(secs(120)));
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, secs(1800), "{budget:?}");
+        let Wake::Kill(kill) = judge_wake(&budget, secs(1800), secs(1800)) else {
+            panic!("a declared timeout of u64::MAX was not capped: {budget:?}");
+        };
+        assert_eq!(
+            kill.text(),
+            "bounded budget 1800s, silent 1800s, open: Bash c-1, age 1800s"
+        );
+    }
+
+    #[test]
+    fn a_short_budget_above_the_ceiling_lifts_every_class_to_it() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(&task_started(SUBAGENT_TASK_ID, "local_agent"), secs(0));
+        let budget = tracker.budget_in_force(&IdleBudgets::new(secs(3600)));
+        assert_eq!(budget.limit, secs(3600), "{budget:?}");
+    }
+
+    #[test]
+    fn a_kill_text_bounds_an_agent_supplied_tool_name() {
+        let name = format!("{}\u{1b}{}", "x".repeat(10), "x".repeat(189));
+        let item = OpenItem {
+            label: name,
+            id: Some("toolu_1".to_string()),
+            opened_at: secs(0),
+        };
+        let text = item.describe(secs(5));
+        let label: String = text.chars().take(MAX_TEXT_FIELD_CHARS).collect();
+        assert!(label.ends_with('…'), "label: {label}");
+        assert!(!label.chars().any(char::is_control), "label: {label:?}");
+        assert_eq!(
+            text.chars().skip(MAX_TEXT_FIELD_CHARS).collect::<String>(),
+            " toolu_1, age 5s",
+            "text: {text}"
+        );
+    }
 }

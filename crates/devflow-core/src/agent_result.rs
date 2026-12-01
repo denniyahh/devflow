@@ -6333,6 +6333,64 @@ mod tests {
         );
     }
 
+    /// A record without the class keys keeps the reason it had before
+    /// per-class idle budgets, byte for byte (D-10).
+    #[test]
+    fn an_idle_timeout_record_without_class_keys_keeps_its_old_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(68);
+        write_idle_timeout_record(dir.path(), phase, &[]);
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        let commit_phrase = "No commits were found on the phase branch.";
+        let expected = format!(
+            "{lead} the agent's output stream was silent for {}s, so DevFlow \
+             terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
+             what to keep — this run is TERMINAL and is not retried automatically.",
+            30,
+            4242,
+            lead = "idle timeout:"
+        );
+        assert_eq!(reason, expected);
+    }
+
+    /// The class segment sits after the torn segment and before the last
+    /// result, so the clause cap cuts the last result, never the class (D-10).
+    #[test]
+    fn the_class_segment_follows_the_torn_segment_and_survives_a_long_last_result() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(69);
+        let long_error = "e".repeat(150);
+        write_idle_timeout_record_with(
+            dir.path(),
+            phase,
+            &[],
+            serde_json::json!({
+                "capture_torn_final_line": true,
+                "budget_class": "extended",
+                "budget_secs": 1800,
+                "silence_secs": 1800,
+                "open_item": "nothing open",
+                "errors": [long_error, long_error],
+            }),
+        );
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        let clause = reason
+            .strip_prefix("idle timeout (")
+            .and_then(|rest| rest.split_once("): the agent's"))
+            .map(|(clause, _)| clause)
+            .unwrap_or_else(|| panic!("the reason has no clause: {reason}"));
+        assert!(
+            clause.starts_with(
+                "torn final line after the last parsed event; extended budget 1800s; \
+                 last result:"
+            ),
+            "clause: {clause}"
+        );
+        assert!(clause.ends_with('…'), "clause: {clause}");
+    }
+
     /// A record written before Phase 51 has none of the cause keys. It must
     /// parse into the ordinary reason, not fall into the unreadable branch.
     #[test]
@@ -6421,6 +6479,10 @@ mod tests {
             },
         );
         full.capture_torn_final_line = true;
+        full.budget_class = Some("extended".to_string());
+        full.budget_secs = Some(1800);
+        full.silence_secs = Some(1800);
+        full.open_item = Some("nothing open".to_string());
         let expected: std::collections::BTreeSet<String> =
             record_keys.union(&cause_keys).cloned().collect();
         assert_eq!(
