@@ -132,6 +132,11 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   `crates/devflow-cli/tests/progress_row_hook.rs`. The drop-ins run from the directory `core.hooksPath` names,
   which on this machine is the primary checkout's `scripts/hooks`, so a phase worktree's own copy runs only
   after it is merged there.
+- [ ] **[PROJECT]** Workspace-only drop-in `scripts/hooks/pre-commit.d/30-nyquist-signoff.sh` (declared `only` in
+  `.workspace-divergence`) **refuses a staged `.planning/phases/*/*-VALIDATION.md` that ticks the
+  `nyquist_compliant: true` sign-off box while its frontmatter `nyquist_compliant:` is not `true`** (absent
+  included), reading the staged index only. Committed `100755`. Verify:
+  `cargo nextest run -p devflow --test nyquist_signoff_hook --no-tests=fail` (5 passed).
 - [ ] **[PROJECT]** `scripts/hooks/pre-commit` also **refuses phase source committed outside the
   phase's own worktree**. When `.planning/STATE.md`'s `current_phase` is N and a worktree exists on
   `feature/phase-N`, a commit made from any other branch is refused if it stages `crates/**`, and
