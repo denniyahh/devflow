@@ -52,17 +52,9 @@ pub(crate) enum BudgetClass {
     /// tool call.
     Extended,
     /// An open question gate holds the stage while the operator decides.
-    #[expect(
-        dead_code,
-        reason = "constructed by the question hold (#362, plan 54.2-07)"
-    )]
     QuestionHold,
     /// An agent whose stream carries no item vocabulary keeps the one idle
     /// window (D-01).
-    #[expect(
-        dead_code,
-        reason = "constructed for non-Claude agents (#362, plan 54.2-07)"
-    )]
     SingleWindow,
 }
 
@@ -233,24 +225,63 @@ pub(crate) enum Wake {
     Kill(IdleKill),
 }
 
-/// Judge a wake: a `silence` of at least `budget.limit` is a kill, a shorter
-/// one waits out the rest. `now` is the offset from the start of the stream.
+/// The item an open question gate `id` names, opened when the silence began.
+fn question_gate_item(id: &str, silence: Duration, now: Duration) -> OpenItem {
+    OpenItem {
+        label: "question gate".to_string(),
+        id: Some(id.to_string()),
+        opened_at: now.saturating_sub(silence),
+    }
+}
+
+/// Judge a wake. `hold` is the stage's open question gate and its bound, read
+/// at this wake; `now` is the offset from the start of the stream.
+///
+/// A [`BudgetClass::SingleWindow`] budget keeps the one window's arithmetic
+/// (D-01): a hold inside its bound waits one more full window, a wake past
+/// the bound kills naming the gate, and with no hold the window kills. Every
+/// other class is judged by the larger of its budget and the question bound
+/// (D-05), and waits at most its class budget so a gate that closes is
+/// noticed within one window.
 pub(crate) fn judge_wake(
     budget: &Budget,
-    _hold: Option<(&str, Duration)>,
+    hold: Option<(&str, Duration)>,
     silence: Duration,
     now: Duration,
 ) -> Wake {
-    if silence >= budget.limit {
-        return Wake::Kill(IdleKill {
-            class: budget.class,
-            budget: budget.limit,
+    let kill = |class, limit, item| {
+        Wake::Kill(IdleKill {
+            class,
+            budget: limit,
             silence,
-            item: budget.item.clone(),
+            item,
             at: now,
-        });
+        })
+    };
+    if budget.class == BudgetClass::SingleWindow {
+        return match hold {
+            Some((_, bound)) if silence < bound => Wake::Wait(budget.limit),
+            Some((id, _)) => kill(
+                BudgetClass::SingleWindow,
+                budget.limit,
+                Some(question_gate_item(id, silence, now)),
+            ),
+            None if silence >= budget.limit => kill(BudgetClass::SingleWindow, budget.limit, None),
+            None => Wake::Wait(budget.limit - silence),
+        };
     }
-    Wake::Wait(budget.limit - silence)
+    let (class, limit, item) = match hold {
+        Some((id, bound)) if bound > budget.limit => (
+            BudgetClass::QuestionHold,
+            bound,
+            Some(question_gate_item(id, silence, now)),
+        ),
+        _ => (budget.class, budget.limit, budget.item.clone()),
+    };
+    if silence >= limit {
+        return kill(class, limit, item);
+    }
+    Wake::Wait((limit - silence).min(budget.limit))
 }
 
 /// How long the loop waits after a line: the budget in force, or the short
