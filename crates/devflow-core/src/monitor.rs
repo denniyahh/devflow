@@ -838,6 +838,26 @@ pub(crate) fn is_partial_message_line(agent: AgentKind, line: &str) -> bool {
     })
 }
 
+/// Decides which reader lines reach the capture (D-11, review #10).
+pub(crate) struct CaptureFilter {
+    agent: AgentKind,
+    last_teed_parsed: bool,
+}
+
+impl CaptureFilter {
+    pub(crate) fn new(agent: AgentKind) -> Self {
+        Self {
+            agent,
+            last_teed_parsed: true,
+        }
+    }
+
+    pub(crate) fn keep(&mut self, _line: &str) -> bool {
+        let _ = (self.agent, self.last_teed_parsed);
+        true
+    }
+}
+
 /// Drive a `stream-json` child's two pipes until its stream is over.
 ///
 /// Agent-aware transport (round-3): the first turn is written via
@@ -6058,5 +6078,220 @@ exit 0
             AgentKind::Antigravity,
             STREAM_EVENT_LINE
         ));
+    }
+
+    #[test]
+    fn a_delta_after_a_parsed_line_is_not_teed() {
+        let mut filter = CaptureFilter::new(AgentKind::Claude);
+        assert!(filter.keep(INIT_LINE), "a parsed init line is teed");
+        assert!(
+            !filter.keep(STREAM_EVENT_LINE),
+            "a partial message after a parsed line stays out of the capture"
+        );
+    }
+
+    /// The stream went on past an unparsed line, so the first delta after it
+    /// is teed: dropping it would make the unparsed line the torn tail.
+    #[test]
+    fn the_first_delta_after_a_line_that_did_not_parse_is_teed() {
+        let mut filter = CaptureFilter::new(AgentKind::Claude);
+        assert!(filter.keep(INIT_LINE));
+        assert!(filter.keep(r#"{"type":"res"#), "an unparsed line is teed");
+        assert!(
+            filter.keep(STREAM_EVENT_LINE),
+            "the first delta after an unparsed line is teed"
+        );
+        assert!(
+            !filter.keep(STREAM_EVENT_LINE),
+            "the delta after a teed parsed delta is dropped"
+        );
+    }
+
+    #[test]
+    fn an_antigravity_filter_keeps_every_line() {
+        let mut filter = CaptureFilter::new(AgentKind::Antigravity);
+        assert!(filter.keep(INIT_LINE));
+        assert!(filter.keep(STREAM_EVENT_LINE));
+    }
+
+    /// The top-level `type` of each capture line that parses.
+    fn capture_line_types(root: &Path, phase: PhaseId) -> (String, Vec<String>) {
+        let capture = std::fs::read_to_string(crate::agent_result::stdout_path(root, phase))
+            .expect("the stage wrote a capture");
+        let types = capture
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|event| event.get("type")?.as_str().map(str::to_string))
+            .collect();
+        (capture, types)
+    }
+
+    /// Run `script` as a Claude stream stage under `window`.
+    fn supervise_claude_stub(root: &Path, phase: PhaseId, window: Duration, script: String) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            window,
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Claude,
+        );
+    }
+
+    /// A Claude stub that prints INIT_LINE, then `body`, then RESULT_WITH_MARKER.
+    fn claude_stub_around(body: &str) -> String {
+        format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{INIT_LINE}'
+{body}
+printf '%s\n' '{RESULT_WITH_MARKER}'
+exit 0
+"#
+        )
+    }
+
+    /// The window the two liveness tests run under: a gap needs 0.8 s of
+    /// scheduler delay to cross it, under parallel nextest or in the container.
+    const PARTIAL_MESSAGE_WINDOW: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn stream_event_lines_are_liveness_but_not_captured() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(61);
+        let deltas = format!(
+            "i=0\nwhile [ \"$i\" -lt 15 ]; do printf '%s\\n' '{STREAM_EVENT_LINE}'; sleep 0.2; i=$((i+1)); done"
+        );
+        supervise_claude_stub(
+            root,
+            phase,
+            PARTIAL_MESSAGE_WINDOW,
+            claude_stub_around(&deltas),
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "three seconds of partial messages were read as silence"
+        );
+        let (capture, types) = capture_line_types(root, phase);
+        assert!(capture.lines().any(|l| l == INIT_LINE), "{capture}");
+        assert!(
+            capture.lines().any(|l| l == RESULT_WITH_MARKER),
+            "{capture}"
+        );
+        assert!(
+            !types.iter().any(|t| t == "stream_event"),
+            "a partial message reached the capture: {capture}"
+        );
+    }
+
+    /// Negative control for the test above: the same three seconds with no
+    /// partial messages is a silence three windows long and is killed.
+    #[test]
+    fn the_same_silence_without_stream_event_lines_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(62);
+        supervise_claude_stub(
+            root,
+            phase,
+            PARTIAL_MESSAGE_WINDOW,
+            claude_stub_around("sleep 3"),
+        );
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect("three seconds of silence must be recorded as an idle timeout");
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("record must parse");
+        assert_eq!(
+            record
+                .get("budget_class")
+                .and_then(serde_json::Value::as_str),
+            Some("short"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn a_partial_messages_stream_classifies_like_one_without() {
+        const ASSISTANT_TEXT_LINE: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"x"}]},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-a"}"#;
+        let with_dir = tempfile::tempdir().unwrap();
+        let without_dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(63);
+        let window = Duration::from_secs(5);
+        let delta = format!("printf '%s\\n' '{STREAM_EVENT_LINE}'");
+        let assistant = format!("printf '%s\\n' '{ASSISTANT_TEXT_LINE}'");
+        supervise_claude_stub(
+            with_dir.path(),
+            phase,
+            window,
+            claude_stub_around(&format!("{delta}\n{delta}\n{assistant}\n{delta}")),
+        );
+        supervise_claude_stub(
+            without_dir.path(),
+            phase,
+            window,
+            claude_stub_around(&assistant),
+        );
+        let (with_capture, _) = capture_line_types(with_dir.path(), phase);
+        let (without_capture, _) = capture_line_types(without_dir.path(), phase);
+        assert_eq!(
+            with_capture, without_capture,
+            "the partial messages changed the capture"
+        );
+        let with = crate::agent_result::evaluate_layer1(with_dir.path(), phase)
+            .expect("the run with partial messages has a verdict");
+        let without = crate::agent_result::evaluate_layer1(without_dir.path(), phase)
+            .expect("the run without partial messages has a verdict");
+        assert_eq!(with.status, without.status);
+        assert_eq!(with.verdict, without.verdict);
+        assert_eq!(with.reason, without.reason);
+    }
+
+    /// Review #10: a quota denial, an unparsed line, then a partial message
+    /// and silence still classifies as rate-limited, because the first delta
+    /// after an unparsed line is teed. Its negative control is
+    /// `a_denial_followed_by_a_torn_line_at_the_idle_timeout_is_recorded_not_suppressed`,
+    /// the same stream without the delta, which records an idle timeout.
+    #[test]
+    fn a_denial_a_torn_line_and_a_delta_classify_as_a_quota_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(64);
+        let denial = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1786222800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"u-rl","session_id":"s-rl"}"#;
+        let torn = r#"{"type":"res"#;
+        let script = format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{denial}'
+printf '%s\n' '{torn}'
+printf '%s\n' '{STREAM_EVENT_LINE}'
+sleep 3
+exit 0
+"#
+        );
+        supervise_claude_stub(root, phase, PARTIAL_MESSAGE_WINDOW, script);
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "the quota denial was hidden behind a torn tail the filter invented"
+        );
+        let (capture, _) = capture_line_types(root, phase);
+        assert_eq!(
+            capture.lines().last(),
+            Some(STREAM_EVENT_LINE),
+            "the first delta after the unparsed line must be teed: {capture}"
+        );
+        let verdict =
+            crate::agent_result::evaluate_layer1(root, phase).expect("the capture is a verdict");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::RateLimited,
+            "{verdict:?}"
+        );
     }
 }
