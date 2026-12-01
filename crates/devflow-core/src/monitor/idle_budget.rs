@@ -1087,4 +1087,176 @@ mod tests {
             "extended budget 1800s, silent 1800s, open: unknown tool c-2, age 1800s"
         );
     }
+
+    fn background_tasks(tasks: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "tasks": tasks,
+        })
+    }
+
+    fn listed_agent(task_id: &str) -> serde_json::Value {
+        background_tasks(serde_json::json!([{"task_id": task_id, "task_type": "local_agent"}]))
+    }
+
+    fn assistant_text() -> serde_json::Value {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "working"}]},
+        })
+    }
+
+    fn tool_progress(parent: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_progress",
+            "tool_use_id": format!("{parent}-heartbeat-0"),
+            "parent_tool_use_id": parent,
+            "tool_name": "Bash",
+        })
+    }
+
+    #[test]
+    fn background_tasks_changed_lists_extended_work_until_a_later_list_drops_it() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(&listed_agent("b1"), secs(1));
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(
+            extended_kill_text(&budget, secs(1)),
+            "extended budget 1800s, silent 1800s, open: task local_agent b1, age 1800s"
+        );
+        tracker.observe(&background_tasks(serde_json::json!([])), secs(2));
+        assert_eq!(
+            tracker.budget_in_force(&budgets()),
+            Budget::short(&budgets())
+        );
+    }
+
+    #[test]
+    fn a_relisted_background_task_keeps_its_open_time() {
+        let budget = budget_after(&[
+            (secs(1), listed_agent("b1")),
+            (secs(50), listed_agent("b1")),
+        ]);
+        assert_eq!(
+            extended_kill_text(&budget, secs(50)),
+            "extended budget 1800s, silent 1800s, open: task local_agent b1, age 1849s"
+        );
+    }
+
+    #[test]
+    fn a_terminal_task_event_removes_a_listed_background_task() {
+        let budget = budget_after(&[
+            (secs(1), listed_agent("b1")),
+            (secs(2), task_notification("b1", "completed")),
+        ]);
+        assert_eq!(budget, Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn a_listed_task_that_is_also_tracked_follows_its_own_rule() {
+        let listed =
+            background_tasks(serde_json::json!([{"task_id": "b1", "task_type": "local_bash"}]));
+        let budget = budget_after(&[
+            (secs(1), assistant_tool_use("c-1", "Bash", bash(300_000))),
+            (secs(2), listed),
+            (secs(3), task_started_by("b1", "local_bash", "c-1")),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, secs(360), "{budget:?}");
+        assert_eq!(label_of(&budget), Some("Bash"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_background_entry_without_an_id_is_extended_untyped() {
+        let budget = budget_after(&[(secs(0), background_tasks(serde_json::json!([{}])))]);
+        assert_eq!(
+            extended_kill_text(&budget, secs(0)),
+            "extended budget 1800s, silent 1800s, open: task untyped, age 1800s"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_background_list_is_extended() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(&background_tasks(serde_json::json!("x")), secs(0));
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(
+            extended_kill_text(&budget, secs(0)),
+            "extended budget 1800s, silent 1800s, open: background tasks unreadable, age 1800s"
+        );
+        tracker.observe(&background_tasks(serde_json::json!([])), secs(1));
+        assert_eq!(
+            tracker.budget_in_force(&budgets()),
+            Budget::short(&budgets())
+        );
+    }
+
+    #[test]
+    fn a_line_under_an_unseen_parent_opens_an_attached_partway_item() {
+        let mut tracker = IdleTracker::default();
+        let mut line = assistant_text();
+        line["parent_tool_use_id"] = serde_json::json!("p-1");
+        tracker.observe(&line, secs(0));
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(
+            extended_kill_text(&budget, secs(0)),
+            "extended budget 1800s, silent 1800s, open: attached partway p-1, age 1800s"
+        );
+        tracker.observe(&tool_result("p-1"), secs(1));
+        assert_eq!(
+            tracker.budget_in_force(&budgets()),
+            Budget::short(&budgets())
+        );
+    }
+
+    #[test]
+    fn a_tool_progress_for_an_unseen_call_opens_an_attached_partway_item() {
+        let budget = budget_after(&[(secs(0), tool_progress("c-9"))]);
+        assert_eq!(
+            extended_kill_text(&budget, secs(0)),
+            "extended budget 1800s, silent 1800s, open: attached partway c-9, age 1800s"
+        );
+    }
+
+    #[test]
+    fn a_late_heartbeat_for_a_closed_call_opens_nothing() {
+        let budget = budget_after(&[
+            (secs(1), assistant_tool_use("c-1", "Bash", bash(300_000))),
+            (secs(2), tool_result("c-1")),
+            (secs(3), tool_progress("c-1")),
+        ]);
+        assert_eq!(budget, Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn a_tool_result_for_an_unseen_call_makes_the_next_silence_extended() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(&tool_result("u-1"), secs(0));
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(
+            extended_kill_text(&budget, secs(0)),
+            "extended budget 1800s, silent 1800s, open: attached partway u-1, age 1800s"
+        );
+        tracker.observe(&assistant_text(), secs(1));
+        assert_eq!(
+            tracker.budget_in_force(&budgets()),
+            Budget::short(&budgets())
+        );
+    }
+
+    #[test]
+    fn a_non_terminal_update_for_an_unseen_task_opens_it_untyped() {
+        let update = serde_json::json!({
+            "type": "system",
+            "subtype": "task_updated",
+            "task_id": "t-9",
+            "patch": {"status": "running"},
+        });
+        let budget = budget_after(&[(secs(0), update)]);
+        assert_eq!(
+            extended_kill_text(&budget, secs(0)),
+            "extended budget 1800s, silent 1800s, open: task untyped t-9, age 1800s"
+        );
+    }
 }
