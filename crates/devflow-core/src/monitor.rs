@@ -23,6 +23,8 @@ use tracing::{debug, info, warn};
 
 mod idle_budget;
 
+use idle_budget::{Budget, IdleBudgets, IdleKill, IdleTracker, Wake, judge_wake, next_wait};
+
 /// Errors produced by monitor operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -61,8 +63,10 @@ pub enum MonitorError {
 /// subagent writes nothing to the parent's stream; a 197s subagent Bash call was
 /// measured fully silent. The extension budget
 /// ([`MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN`]), then counted per stage, was spent by
-/// four such calls in the Phase 54 Code stage, and the next one was killed; it now
-/// resets on every line. Antigravity is silent for the
+/// four such calls in the Phase 54 Code stage, and the next one was killed. Per-class
+/// idle budgets replaced the counter (#362): for Claude this value is the short
+/// budget, and an open subagent task or tool call is judged by its own class budget
+/// for one continuous silence. Antigravity is silent for the
 /// whole of a tool call (201s for a 200s shell command, antigravity-cli 1.5.16) and
 /// opens no task, so it gets no extension at all. The floor itself is unchanged:
 /// a configured value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
@@ -114,16 +118,14 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 /// Because the default IS the floor, the value can only ever be raised.
 pub const IDLE_TIMEOUT_FLOOR_SECS: u64 = 120;
 
-/// How many consecutive idle windows the monitor will wait through while a
-/// background task is known to be outstanding, before treating the silence as
-/// a hang after all. The count resets on every stream line, so it bounds one
-/// continuous silence, not the stage's total (#352).
-///
-/// At the 120s floor this is a 20-minute ceiling that applies ONLY when the
-/// stream has told us work is in flight; a stage with no open task is still
-/// judged on the first window. The bound exists because an open task is not
-/// proof of progress — a wedged subagent never reports a terminal status, and
-/// an unbounded wait would turn a false kill into an immortal run.
+/// Formerly how many consecutive idle windows the monitor waited through while
+/// a background task was outstanding (#352). Nothing reads it now: per-class
+/// idle budgets replaced the counter (#362). The budget in force is chosen by
+/// what is open (a short budget with nothing open, a bounded one for a Bash
+/// call, an extended one of 1800 s for a subagent task or another tool call)
+/// and bounds one continuous silence, so a wedged subagent is still killed at a
+/// finite budget. Kept only because removing a `pub` item is a semver break.
+#[deprecated(note = "replaced by per-class idle budgets (#362); no longer read")]
 pub const MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN: u32 = 10;
 
 /// The environment variable that raises the idle timeout above its floor.
@@ -423,6 +425,9 @@ pub struct CloseRule {
     /// [`Default`] keeps the Claude predicate so every pre-existing
     /// construction site is unchanged.
     marker_predicate: fn(&serde_json::Value) -> bool,
+    /// The open calls and tasks that choose the idle budget in force (#362),
+    /// fed the same parsed event as the close rule (D-03: one parse).
+    idle: Option<IdleTracker>,
 }
 
 impl Default for CloseRule {
@@ -462,11 +467,19 @@ impl CloseRule {
             background_tasks: BackgroundTaskState::NeverAnnounced,
             open_tasks: std::collections::HashSet::new(),
             marker_predicate,
+            idle: Some(IdleTracker::default()),
         }
     }
 
     /// Fold one raw stdout line into the rule.
     pub fn observe(&mut self, line: &str) {
+        self.observe_at(line, Duration::ZERO);
+    }
+
+    /// Fold one raw stdout line, seen at offset `at` from the start of the
+    /// stream, into the rule and its idle tracker. A line that is not JSON
+    /// changes no tracked state.
+    pub(crate) fn observe_at(&mut self, line: &str, at: Duration) {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             return;
         };
@@ -491,6 +504,22 @@ impl CloseRule {
         }
 
         self.observe_task_event(&event);
+        if let Some(idle) = &mut self.idle {
+            idle.observe(&event, at);
+        }
+    }
+
+    /// The idle budget in force for what is open now, or the short budget
+    /// when the rule tracks nothing.
+    pub(crate) fn budget_in_force(&self, budgets: &IdleBudgets) -> Budget {
+        match &self.idle {
+            Some(idle) => idle.budget_in_force(budgets),
+            None => Budget {
+                class: idle_budget::BudgetClass::Short,
+                limit: budgets.short,
+                item: None,
+            },
+        }
     }
 
     /// Fold the per-task event vocabulary the CLI actually emits into
@@ -813,7 +842,7 @@ fn drive_stream_io(
     prompt: &str,
     idle_timeout: Duration,
     question_hold: Option<QuestionHold<'_>>,
-    on_idle_timeout: impl FnOnce(),
+    on_idle_timeout: impl FnOnce(&IdleKill),
 ) -> Result<StreamThreads, MonitorError> {
     let mut child_stdin = child
         .stdin
@@ -907,24 +936,37 @@ fn drive_stream_io(
     // by feeding it lines, with no child process per case.
     let mut rule = CloseRule::for_agent(agent);
     let mut close_signalled = false;
-    let mut idle_extensions: u32 = 0;
+    // `idle_timeout` is the short budget for Claude and the one window for
+    // other agents; every class budget is computed from it (#362).
+    let budgets = IdleBudgets::new(idle_timeout);
+    let stream_started = Instant::now();
     let mut silence_started = Instant::now();
+    let mut wait = next_wait(&rule.budget_in_force(&budgets), &budgets, close_signalled);
 
     loop {
-        match event_rx.recv_timeout(idle_timeout) {
+        match event_rx.recv_timeout(wait) {
             Ok(StreamEvent::Line(line)) => {
+                // A line ends the silence, so each budget bounds one continuous
+                // silence, never the stage's total (#352, D-08). The evidence
+                // of a long silence that survived is logged once, with the
+                // budget that was in force through it.
+                let silence = silence_started.elapsed();
+                if silence > budgets.short {
+                    let budget_before = rule.budget_in_force(&budgets);
+                    info!(
+                        "the stream resumed after a long silence: {}",
+                        budget_before.describe(silence, stream_started.elapsed())
+                    );
+                }
                 silence_started = Instant::now();
-                // A line ends the silence, so the extension cap bounds one
-                // continuous silence, never the stage's total (#352).
-                idle_extensions = 0;
-                if close_signalled {
-                    continue;
+                if !close_signalled {
+                    rule.observe_at(&line, stream_started.elapsed());
+                    if rule.should_close() {
+                        let _ = close_tx.send(());
+                        close_signalled = true;
+                    }
                 }
-                rule.observe(&line);
-                if rule.should_close() {
-                    let _ = close_tx.send(());
-                    close_signalled = true;
-                }
+                wait = next_wait(&rule.budget_in_force(&budgets), &budgets, close_signalled);
             }
             Ok(StreamEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(StreamEvent::AgentExited) => {
@@ -951,7 +993,7 @@ fn drive_stream_io(
                 // will not exit, via `terminate_and_verify`.
                 if close_signalled {
                     info!(
-                        "no output for {idle_timeout:?} after the close rule released stdin; \
+                        "no output for {wait:?} after the close rule released stdin; \
                          the stage already reported — proceeding to reap, NOT recording a timeout"
                     );
                     break;
@@ -1004,32 +1046,22 @@ fn drive_stream_io(
                         hold.bound.as_secs()
                     );
                 }
-                // So consult the task state before firing. While work is known
-                // to be outstanding, silence is expected and this arm extends
-                // instead of killing. The extension is BOUNDED — a subagent
-                // that wedges leaves its task open forever, so an unbounded
-                // wait would trade a false kill for an immortal run, which is
-                // the failure this project already knows by name.
-                if rule.has_open_background_tasks()
-                    && idle_extensions < MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN
-                {
-                    idle_extensions += 1;
-                    info!(
-                        "no output for {idle_timeout:?}, but background work is still \
-                         outstanding — extending ({idle_extensions}/\
-                         {MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN}) instead of recording a timeout"
-                    );
-                    continue;
+                // So the silence is judged by the budget in force for what is
+                // open: a subagent task or a tool call without its result sets
+                // its class budget, and nothing open is the short budget. Every
+                // budget is finite, because an open task is not proof of
+                // progress: a subagent that wedges leaves its task open forever,
+                // and an unbounded wait would trade a false kill for an immortal
+                // run, the failure this project already knows by name.
+                let budget = rule.budget_in_force(&budgets);
+                match judge_wake(&budget, silence_started.elapsed(), stream_started.elapsed()) {
+                    Wake::Wait(remaining) => wait = remaining,
+                    Wake::Kill(kill) => {
+                        warn!("idle timeout: {}", kill.text());
+                        on_idle_timeout(&kill);
+                        break;
+                    }
                 }
-                if rule.has_open_background_tasks() {
-                    warn!(
-                        "background work still outstanding after \
-                         {MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN} idle extensions \
-                         ({idle_timeout:?} each) — treating as a hang, not as progress"
-                    );
-                }
-                on_idle_timeout();
-                break;
             }
         }
     }
@@ -1225,10 +1257,17 @@ pub fn run_stage(
         ) => {
             let idle = *idle_timeout;
             let hold = QuestionHold::for_spec(&spec);
-            let driven =
-                drive_stream_io(&mut child, capture, spec.agent, prompt, idle, hold, || {
-                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, idle);
-                });
+            let driven = drive_stream_io(
+                &mut child,
+                capture,
+                spec.agent,
+                prompt,
+                idle,
+                hold,
+                |kill| {
+                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                },
+            );
             match driven {
                 Ok(threads) => Some(threads),
                 Err(err) => {
@@ -1420,10 +1459,11 @@ fn fire_idle_timeout(
     phase: PhaseId,
     workdir: &Path,
     child_pid: u32,
-    idle: Duration,
+    kill: &IdleKill,
 ) {
-    let idle_secs = idle.as_secs();
-    warn!("idle timeout: no output from the supervised child for {idle_secs}s");
+    let idle_secs = kill.silence.as_secs();
+    let kill_text = kill.text();
+    warn!("idle timeout: no output for {idle_secs}s ({kill_text})");
 
     // 0. Ask WHY the stream went quiet before recording a verdict about the
     //    silence. A quota denial silences the agent — it has nothing left to
@@ -1490,17 +1530,10 @@ fn fire_idle_timeout(
 
     // 2. Write, flush, fsync. This completing is the ONLY thing that stops
     //    Layer 2 from later scoring partial commits as Success.
-    let write_error = write_idle_timeout_record(
-        project_root,
-        phase,
-        idle_secs,
-        child_pid,
-        &commits,
-        cause,
-        torn,
-    )
-    .err()
-    .map(|err| err.to_string());
+    let write_error =
+        write_idle_timeout_record(project_root, phase, kill, child_pid, &commits, cause, torn)
+            .err()
+            .map(|err| err.to_string());
     if let Some(err) = &write_error {
         warn!("idle timeout: could not persist the verdict: {err}");
     }
@@ -1517,7 +1550,7 @@ fn fire_idle_timeout(
         })
         .collect();
     let mut entry = format!(
-        "[idle-timeout] no output for {idle_secs}s; terminated agent pid {child_pid} \
+        "[idle-timeout] no output for {idle_secs}s ({kill_text}); terminated agent pid {child_pid} \
          (verified dead: {terminated}). {} commit(s) on the phase branch, NONE rolled back{}{}",
         named.len(),
         if named.is_empty() {
@@ -1629,10 +1662,15 @@ fn enumerate_phase_commits(
 ///
 /// Serializes [`IdleTimeoutRecordOnDisk`], the same type the reader parses, so
 /// the cause keys (D-15) cannot drift between the two directions.
+///
+/// The published `idle_secs` keeps its pre-54.2 meaning, the window in force:
+/// it is the budget in force at the kill, never the measured silence, so it is
+/// exact and free of scheduling jitter. The silence goes in `silence_secs`,
+/// beside the class, the budget and the open item (D-10).
 fn write_idle_timeout_record(
     project_root: &Path,
     phase: PhaseId,
-    idle_secs: u64,
+    kill: &IdleKill,
     child_pid: u32,
     commits: &[IdleTimeoutCommit],
     cause: IdleTimeoutCause,
@@ -1642,7 +1680,7 @@ fn write_idle_timeout_record(
         status: crate::agent_result::AgentStatus::IdleTimeout
             .as_wire_str()
             .to_string(),
-        idle_secs,
+        idle_secs: kill.budget.as_secs(),
         agent_pid: child_pid,
         written_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1652,6 +1690,10 @@ fn write_idle_timeout_record(
     };
     let mut on_disk = IdleTimeoutRecordOnDisk::new(record, cause);
     on_disk.capture_torn_final_line = capture_torn_final_line;
+    on_disk.budget_class = Some(kill.class.key().to_string());
+    on_disk.budget_secs = Some(kill.budget.as_secs());
+    on_disk.silence_secs = Some(kill.silence.as_secs());
+    on_disk.open_item = Some(kill.open_text());
     let json = serde_json::to_string(&on_disk)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 

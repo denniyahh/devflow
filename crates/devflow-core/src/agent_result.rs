@@ -2066,6 +2066,9 @@ const MAX_CAUSE_TEXT_CHARS: usize = 160;
 /// Public so the CLI can pin this budget to its display bound in a test.
 pub const MAX_IDLE_TIMEOUT_CLAUSE_CHARS: usize = 200;
 
+/// The bound on the class label read back from an idle-timeout record.
+const MAX_CLASS_LABEL_CHARS: usize = 64;
+
 /// Make agent-authored cause text bounded and terminal-safe: every control
 /// character becomes a space, and text longer than `max_chars` characters is
 /// cut to fit, ending in `…`.
@@ -2152,6 +2155,24 @@ impl IdleTimeoutRecordOnDisk {
             silence_secs: None,
             open_item: None,
         }
+    }
+
+    /// The class label and the budget in seconds, when the record names both.
+    /// The class is read back as untrusted text, so it is bounded.
+    fn class_and_budget(&self) -> Option<(String, u64)> {
+        let class = self.budget_class.as_deref()?;
+        let budget_secs = self.budget_secs?;
+        Some((
+            bound_text(&class.replace('_', " "), MAX_CLASS_LABEL_CHARS),
+            budget_secs,
+        ))
+    }
+
+    /// The `{class} budget {n}s` segment of the reason's clause, or `None` for
+    /// a record written before per-class idle budgets (D-10).
+    fn class_segment(&self) -> Option<String> {
+        self.class_and_budget()
+            .map(|(label, budget_secs)| format!("{label} budget {budget_secs}s"))
     }
 
     /// The `last result: …` segment of the reason's clause, short fields first
@@ -2418,9 +2439,12 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
     // the clause. It changes the wording only; the verdict stays IdleTimeout.
     let torn = on_disk.capture_torn_final_line
         || capture_rate_limit_denial(project_root, phase) == CaptureDenial::TornAfterLastEvent;
+    // D-10: the class segment sits after the torn segment and before the last
+    // result, so it survives the clause cap when the last result is long.
     let segments: Vec<String> = torn
         .then(|| TORN_FINAL_LINE_SEGMENT.to_string())
         .into_iter()
+        .chain(on_disk.class_segment())
         .chain(on_disk.last_result_segment())
         .collect();
     let lead = match idle_timeout_clause(&segments) {
@@ -2428,12 +2452,28 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
         None => "idle timeout:".to_string(),
     };
 
+    // D-10: a record that names its class reads the silence from its own key
+    // and names the budget and the open item; an older record reads as before.
+    let silence = match on_disk.class_and_budget() {
+        Some((label, budget_secs)) => {
+            let open_item = on_disk
+                .open_item
+                .as_deref()
+                .map(|item| format!(" ({})", bound_text(item, MAX_IDLE_TIMEOUT_CLAUSE_CHARS)))
+                .unwrap_or_default();
+            format!(
+                "{}s under the {label} budget of {budget_secs}s{open_item}",
+                on_disk.silence_secs.unwrap_or(record.idle_secs)
+            )
+        }
+        None => format!("{}s", record.idle_secs),
+    };
     Some(idle_timeout_result(
         format!(
-            "{lead} the agent's output stream was silent for {}s, so DevFlow \
+            "{lead} the agent's output stream was silent for {silence}, so DevFlow \
              terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
              what to keep — this run is TERMINAL and is not retried automatically.",
-            record.idle_secs, record.agent_pid
+            record.agent_pid
         ),
         Some(record.commits.len() as u32),
     ))
