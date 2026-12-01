@@ -17,6 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -870,16 +871,23 @@ impl CaptureFilter {
 }
 
 /// Whether a wake must wait for a line the reader has read but the loop has
-/// not received yet (review #9).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the timeout arm calls it in the next commit")
-)]
+/// not received yet (review #9): the barrier between the reader and the loop,
+/// so a line received before the kill decision counts.
+///
+/// The reader counts a line before it tees or sends it, so a line read just
+/// before the deadline and still on its way (a slow tee, a reader descheduled
+/// before its send) holds the wake once, and `held_for` records which read
+/// count held, so a hold never repeats for the same line and the wait stays
+/// bounded (D-08).
 fn undelivered_line_holds_the_wake(
-    _lines_read: u64,
-    _lines_received: u64,
-    _held_for: &mut Option<u64>,
+    lines_read: u64,
+    lines_received: u64,
+    held_for: &mut Option<u64>,
 ) -> bool {
+    if lines_read > lines_received && *held_for != Some(lines_read) {
+        *held_for = Some(lines_read);
+        return true;
+    }
     false
 }
 
@@ -957,6 +965,10 @@ fn drive_stream_io(
     let (event_tx, event_rx) = mpsc::channel::<StreamEvent>();
     let reader_tx = event_tx.clone();
     let reader_capture = Arc::clone(&capture);
+    // Lines the reader has read, counted before the tee and the send, so a
+    // wake can tell a line still on its way from a real silence (review #9).
+    let lines_read = Arc::new(AtomicU64::new(0));
+    let reader_lines_read = Arc::clone(&lines_read);
     let reader = std::thread::spawn(move || {
         // `read_until` + `from_utf8_lossy`, NOT `BufRead::lines()` (peer review
         // 2026-08-03, CRITICAL). `lines()` yields `Err(InvalidData)` on a single
@@ -983,6 +995,7 @@ fn drive_stream_io(
                     break;
                 }
             }
+            reader_lines_read.fetch_add(1, Ordering::Release);
             while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
                 raw.pop();
             }
@@ -1034,10 +1047,14 @@ fn drive_stream_io(
     // The question gate the last wake held for, so the wake that first sees
     // it gone gives one fresh window (review #8); any line clears it.
     let mut held_gate: Option<String> = None;
+    // Lines this loop has received, and the read count that last held a wake.
+    let mut lines_received: u64 = 0;
+    let mut held_for_read: Option<u64> = None;
 
     loop {
         match event_rx.recv_timeout(wait) {
             Ok(StreamEvent::Line(line)) => {
+                lines_received += 1;
                 // A line ends the silence, so each budget bounds one continuous
                 // silence, never the stage's total (#352, D-08). The evidence
                 // of a long silence that survived is logged once, with the
@@ -1090,6 +1107,20 @@ fn drive_stream_io(
                          the stage already reported — proceeding to reap, NOT recording a timeout"
                     );
                     break;
+                }
+                // A line received before the kill decision counts (review #9):
+                // one the reader has read and not yet delivered is waited for
+                // once, never twice for the same line.
+                if undelivered_line_holds_the_wake(
+                    lines_read.load(Ordering::Acquire),
+                    lines_received,
+                    &mut held_for_read,
+                ) {
+                    info!(
+                        "a line was read before the deadline and is still on its way; \
+                         waiting for it before judging the silence"
+                    );
+                    continue;
                 }
                 // No outer wall-clock bound exists anywhere in this loop, and
                 // none may be added (D-03). `recv_timeout` measures the gap
