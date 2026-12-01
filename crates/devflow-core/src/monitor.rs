@@ -1054,7 +1054,12 @@ fn drive_stream_io(
                 // and an unbounded wait would trade a false kill for an immortal
                 // run, the failure this project already knows by name.
                 let budget = rule.budget_in_force(&budgets);
-                match judge_wake(&budget, silence_started.elapsed(), stream_started.elapsed()) {
+                match judge_wake(
+                    &budget,
+                    None,
+                    silence_started.elapsed(),
+                    stream_started.elapsed(),
+                ) {
                     Wake::Wait(remaining) => wait = remaining,
                     Wake::Kill(kill) => {
                         warn!("idle timeout: {}", kill.text());
@@ -3137,6 +3142,72 @@ exit 0
         );
     }
 
+    /// Review #8: a gate that closes after a held wake and before the next one
+    /// gives the stage one fresh window from the wake that sees it gone. Here
+    /// the 2 s wake holds, the gate closes at 3 s, the 4 s wake restarts the
+    /// silence, and the stub's 5 s line lands before the 6 s judgement.
+    #[test]
+    fn a_question_gate_closed_between_wakes_gets_one_fresh_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let phase = PhaseId::new(65);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let (gate_id, registration) = open_code_question_gate(&root, phase);
+        let closer = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(3));
+                crate::gates::Gates::close_if_current(&root, phase, Stage::Code, &gate_id)
+                    .expect("the question gate closes");
+                registration.finish();
+            }
+        });
+        let final_line = "FINAL-LINE-AFTER-THE-GRACE";
+
+        let code = supervise_with_question_wait(
+            &root,
+            phase,
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            quiet_stub(5, final_line),
+        );
+        closer.join().expect("the closer thread");
+
+        assert_eq!(
+            code, 0,
+            "the stub was killed after its question gate closed"
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(&root, phase).exists(),
+            "the wake that first saw the closed gate killed the stage with no fresh window"
+        );
+        let capture =
+            std::fs::read_to_string(crate::agent_result::stdout_path(&root, phase)).unwrap();
+        assert!(
+            capture.contains(final_line),
+            "the stub's final line is missing: {capture}"
+        );
+    }
+
+    /// A non-JSON line resets the window but changes no tracked state.
+    #[test]
+    fn a_line_that_is_not_json_changes_no_budget() {
+        let mut rule = CloseRule::for_agent(AgentKind::Claude);
+        rule.observe(
+            r#"{"type":"system","subtype":"task_started","task_id":"a5c0bae42941134b0","tool_use_id":"toolu_1","task_type":"local_agent"}"#,
+        );
+        rule.observe("not json at all");
+        let budget = rule.budget_in_force(&IdleBudgets::new(Duration::from_secs(120)));
+        assert_eq!(
+            budget.class,
+            idle_budget::BudgetClass::Extended,
+            "{budget:?}"
+        );
+        let item = budget.item.expect("the open task is still named");
+        assert_eq!(item.label, "task local_agent");
+        assert_eq!(item.id.as_deref(), Some("a5c0bae42941134b0"));
+    }
+
     /// Peer review 2026-08-03, CRITICAL: `BufRead::lines()` yields
     /// `Err(InvalidData)` on one non-UTF-8 byte, and the reader treated any read
     /// error as EOF — silently truncating the capture and dropping every later
@@ -4051,6 +4122,65 @@ sleep 120
             claude_rule.should_close(),
             "Claude rule closes on Claude input"
         );
+    }
+
+    /// D-01: an Antigravity stream carries no item vocabulary, so its rule
+    /// keeps the one idle window whatever it emits.
+    #[test]
+    fn an_antigravity_close_rule_keeps_its_single_window() {
+        let mut rule = CloseRule::for_agent(AgentKind::Antigravity);
+        rule.observe(ANTG_INIT_LINE);
+        rule.observe(ANTG_STEP_LINE);
+        let budget = rule.budget_in_force(&IdleBudgets::new(Duration::from_secs(900)));
+        assert_eq!(
+            budget.class,
+            idle_budget::BudgetClass::SingleWindow,
+            "{budget:?}"
+        );
+        assert_eq!(budget.limit, Duration::from_secs(900), "{budget:?}");
+        assert_eq!(budget.item, None, "{budget:?}");
+    }
+
+    #[test]
+    fn an_antigravity_silence_past_its_window_is_killed_as_a_single_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(66);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let script = format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{ANTG_INIT_LINE}'
+sleep 3
+printf '%s\n' '{ANTG_RESULT_MARKER_LINE}'
+exit 0
+"#
+        );
+
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            Duration::from_secs(1),
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Antigravity,
+        );
+
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect("an Antigravity silence past its window must be recorded as an idle timeout");
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("record must parse");
+        let key = |name: &str| {
+            record
+                .get(name)
+                .unwrap_or_else(|| panic!("record has no {name:?} key: {raw}"))
+                .clone()
+        };
+        assert_eq!(key("budget_class"), "single_window", "{raw}");
+        assert_eq!(key("open_item"), "nothing open", "{raw}");
     }
 
     /// B1: for Antigravity the `type:"system"` background-task/open-task drain

@@ -235,7 +235,12 @@ pub(crate) enum Wake {
 
 /// Judge a wake: a `silence` of at least `budget.limit` is a kill, a shorter
 /// one waits out the rest. `now` is the offset from the start of the stream.
-pub(crate) fn judge_wake(budget: &Budget, silence: Duration, now: Duration) -> Wake {
+pub(crate) fn judge_wake(
+    budget: &Budget,
+    _hold: Option<(&str, Duration)>,
+    silence: Duration,
+    now: Duration,
+) -> Wake {
     if silence >= budget.limit {
         return Wake::Kill(IdleKill {
             class: budget.class,
@@ -478,7 +483,7 @@ mod tests {
         let budget = tracker.budget_in_force(&IdleBudgets::new(secs(120)));
         assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
         assert_eq!(budget.limit, secs(1800), "{budget:?}");
-        let Wake::Kill(kill) = judge_wake(&budget, secs(1800), secs(1805)) else {
+        let Wake::Kill(kill) = judge_wake(&budget, None, secs(1800), secs(1805)) else {
             panic!("a silence of the extended budget with a task open was not killed");
         };
         assert_eq!(
@@ -530,7 +535,7 @@ mod tests {
 
     #[test]
     fn a_silence_exactly_at_its_budget_is_killed() {
-        let wake = judge_wake(&short_budget(secs(120)), secs(120), secs(130));
+        let wake = judge_wake(&short_budget(secs(120)), None, secs(120), secs(130));
         assert!(matches!(wake, Wake::Kill(_)), "{wake:?}");
     }
 
@@ -538,6 +543,7 @@ mod tests {
     fn a_silence_one_millisecond_short_of_its_budget_waits() {
         let wake = judge_wake(
             &short_budget(secs(120)),
+            None,
             Duration::from_millis(119_999),
             secs(130),
         );
@@ -553,7 +559,7 @@ mod tests {
         );
         tracker.observe(&task_started(SUBAGENT_TASK_ID, "local_agent"), secs(2));
         let budget = tracker.budget_in_force(&IdleBudgets::new(secs(120)));
-        let Wake::Kill(kill) = judge_wake(&budget, secs(1800), secs(1802)) else {
+        let Wake::Kill(kill) = judge_wake(&budget, None, secs(1800), secs(1802)) else {
             panic!("a silence of the extended budget was not killed: {budget:?}");
         };
         assert_eq!(
@@ -585,7 +591,7 @@ mod tests {
         let budget = tracker.budget_in_force(&IdleBudgets::new(secs(120)));
         assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
         assert_eq!(budget.limit, secs(1800), "{budget:?}");
-        let Wake::Kill(kill) = judge_wake(&budget, secs(1800), secs(1800)) else {
+        let Wake::Kill(kill) = judge_wake(&budget, None, secs(1800), secs(1800)) else {
             panic!("a declared timeout of u64::MAX was not capped: {budget:?}");
         };
         assert_eq!(
@@ -600,6 +606,95 @@ mod tests {
         tracker.observe(&task_started(SUBAGENT_TASK_ID, "local_agent"), secs(0));
         let budget = tracker.budget_in_force(&IdleBudgets::new(secs(3600)));
         assert_eq!(budget.limit, secs(3600), "{budget:?}");
+    }
+
+    const QUESTION_BOUND: Duration = Duration::from_secs(960);
+
+    #[test]
+    fn an_open_question_gate_holds_a_silence_past_the_short_budget() {
+        let wake = judge_wake(
+            &short_budget(secs(120)),
+            Some(("g-1", QUESTION_BOUND)),
+            secs(500),
+            secs(505),
+        );
+        assert_eq!(wake, Wake::Wait(secs(120)));
+    }
+
+    #[test]
+    fn a_silence_past_the_question_bound_is_killed_naming_the_gate() {
+        let wake = judge_wake(
+            &short_budget(secs(120)),
+            Some(("g-1", QUESTION_BOUND)),
+            secs(960),
+            secs(965),
+        );
+        let Wake::Kill(kill) = wake else {
+            panic!("a silence of the question bound was not killed: {wake:?}");
+        };
+        assert_eq!(
+            kill.text(),
+            "question hold budget 960s, silent 960s, open: question gate g-1, age 960s"
+        );
+    }
+
+    fn extended_task_budget() -> Budget {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(&task_started(SUBAGENT_TASK_ID, "local_agent"), secs(5));
+        tracker.budget_in_force(&IdleBudgets::new(secs(120)))
+    }
+
+    #[test]
+    fn an_extended_budget_outranks_the_question_bound() {
+        let wake = judge_wake(
+            &extended_task_budget(),
+            Some(("g-1", QUESTION_BOUND)),
+            secs(1000),
+            secs(1005),
+        );
+        assert_eq!(wake, Wake::Wait(secs(800)));
+    }
+
+    #[test]
+    fn an_extended_budget_with_a_question_gate_open_is_killed_as_extended() {
+        let wake = judge_wake(
+            &extended_task_budget(),
+            Some(("g-1", QUESTION_BOUND)),
+            secs(1800),
+            secs(1805),
+        );
+        let Wake::Kill(kill) = wake else {
+            panic!("a silence of the extended budget was not killed: {wake:?}");
+        };
+        assert_eq!(
+            kill.text(),
+            "extended budget 1800s, silent 1800s, open: task local_agent a5c0bae42941134b0, \
+             age 1800s"
+        );
+    }
+
+    /// Today's loop wakes at the window, holds one more full window while the
+    /// gate is open inside its bound, and kills at the next wake (review #5).
+    #[test]
+    fn an_antigravity_question_hold_keeps_todays_wake_arithmetic() {
+        let window = Budget {
+            class: BudgetClass::SingleWindow,
+            limit: secs(900),
+            item: None,
+        };
+        let hold = Some(("g-1", QUESTION_BOUND));
+        assert_eq!(
+            judge_wake(&window, hold, secs(900), secs(905)),
+            Wake::Wait(secs(900))
+        );
+        let wake = judge_wake(&window, hold, secs(1800), secs(1805));
+        let Wake::Kill(kill) = wake else {
+            panic!("a silence of two windows with the gate open was not killed: {wake:?}");
+        };
+        assert_eq!(
+            kill.text(),
+            "single window budget 900s, silent 1800s, open: question gate g-1, age 1800s"
+        );
     }
 
     #[test]
