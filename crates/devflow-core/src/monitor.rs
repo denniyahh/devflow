@@ -811,6 +811,11 @@ fn tee_to_capture(capture: &SharedCapture, line: &str) {
     }
 }
 
+/// Whether `line` is a Claude partial-message line (D-11, #362).
+pub(crate) fn is_partial_message_line(_agent: AgentKind, _line: &str) -> bool {
+    false
+}
+
 /// Drive a `stream-json` child's two pipes until its stream is over.
 ///
 /// Agent-aware transport (round-3): the first turn is written via
@@ -5984,5 +5989,52 @@ exit 0
         );
         assert_one_reader_bound(&fixture.root, STAGE_PHASE, STOPPED_HELD_STDOUT_TEST);
         drop(run.group);
+    }
+
+    /// A real `stream_event` line (trial t17, CLI 2.1.332, text replaced).
+    const STREAM_EVENT_LINE: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-1"}"#;
+
+    #[test]
+    fn a_parsed_claude_stream_event_line_is_a_partial_message() {
+        assert!(is_partial_message_line(
+            AgentKind::Claude,
+            STREAM_EVENT_LINE
+        ));
+    }
+
+    /// The decision is made on the parsed value, never on a substring: a type
+    /// spelled with a JSON unicode escape for its underscore is the same type.
+    #[test]
+    fn a_stream_event_type_written_with_a_unicode_escape_is_a_partial_message() {
+        let escaped = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-1"}"#;
+        assert!(
+            !escaped.contains("stream_event"),
+            "the escape must reach serde_json unchanged, or this test duplicates the plain one"
+        );
+        assert!(is_partial_message_line(AgentKind::Claude, escaped));
+    }
+
+    #[test]
+    fn a_torn_stream_event_line_is_not_a_partial_message() {
+        assert!(!is_partial_message_line(
+            AgentKind::Claude,
+            r#"{"type":"stream_event","event":{"ty"#
+        ));
+    }
+
+    #[test]
+    fn a_line_naming_stream_event_below_the_top_level_is_not_a_partial_message() {
+        assert!(!is_partial_message_line(
+            AgentKind::Claude,
+            r#"{"type":"assistant","note":{"type":"stream_event"}}"#
+        ));
+    }
+
+    #[test]
+    fn an_antigravity_stream_event_line_is_not_a_partial_message() {
+        assert!(!is_partial_message_line(
+            AgentKind::Antigravity,
+            STREAM_EVENT_LINE
+        ));
     }
 }

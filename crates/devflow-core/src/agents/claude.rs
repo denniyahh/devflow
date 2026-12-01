@@ -268,4 +268,25 @@ mod tests {
         );
         assert_eq!(server["timeout"], (120 + 60) * 1000, "timeout ms: {text}");
     }
+
+    /// D-11 (#362): main-session writing streams deltas instead of going quiet.
+    #[test]
+    fn the_stream_command_asks_for_partial_messages() {
+        let (_program, args) = ClaudeDriver.build_command(PhaseId::new(7), PROMPT, &[]);
+        assert!(
+            args.iter().any(|a| a == "--include-partial-messages"),
+            "a stream stage must ask for partial messages: {args:?}"
+        );
+    }
+
+    /// The flag only works with `--output-format stream-json`; the legacy
+    /// single-document launch must not carry it.
+    #[test]
+    fn the_single_document_command_never_asks_for_partial_messages() {
+        let (_program, args) = ClaudeDriver::exec_command_single_document(PROMPT);
+        assert!(
+            !args.iter().any(|a| a == "--include-partial-messages"),
+            "the single-document launch has no stream to carry deltas: {args:?}"
+        );
+    }
 }
