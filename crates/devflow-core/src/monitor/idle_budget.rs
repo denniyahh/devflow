@@ -746,4 +746,291 @@ mod tests {
             "text: {text}"
         );
     }
+
+    // The event helpers below build the shapes RESEARCH printed from the
+    // trial streams, with short synthetic ids (`c-1`, `b1`) in place of the
+    // CLI's `toolu_…` and hex task ids: the tracker treats every id as opaque.
+
+    fn budgets() -> IdleBudgets {
+        IdleBudgets::new(secs(120))
+    }
+
+    fn millis(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A `tool_use` line from inside the subagent whose call is `parent`.
+    fn subagent_tool_use(
+        parent: &str,
+        id: &str,
+        name: &str,
+        input: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut line = assistant_tool_use(id, name, input);
+        line["parent_tool_use_id"] = serde_json::json!(parent);
+        line
+    }
+
+    fn tool_result(id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": id}]},
+        })
+    }
+
+    fn subagent_tool_result(parent: &str, id: &str) -> serde_json::Value {
+        let mut line = tool_result(id);
+        line["parent_tool_use_id"] = serde_json::json!(parent);
+        line
+    }
+
+    fn task_started_by(task_id: &str, task_type: &str, tool_use_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": task_id,
+            "tool_use_id": tool_use_id,
+            "task_type": task_type,
+        })
+    }
+
+    fn task_progress(task_id: &str) -> serde_json::Value {
+        serde_json::json!({"type": "system", "subtype": "task_progress", "task_id": task_id})
+    }
+
+    fn task_notification(task_id: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": task_id,
+            "status": status,
+        })
+    }
+
+    /// The budget in force after `events`, each `(offset, line)`.
+    fn budget_after(events: &[(Duration, serde_json::Value)]) -> Budget {
+        let mut tracker = IdleTracker::default();
+        for (at, event) in events {
+            tracker.observe(event, *at);
+        }
+        tracker.budget_in_force(&budgets())
+    }
+
+    /// The kill text after a silence of the extended budget that began when
+    /// the stream was at `last`.
+    fn extended_kill_text(budget: &Budget, last: Duration) -> String {
+        let silence = EXTENDED_BUDGET;
+        let Wake::Kill(kill) = judge_wake(budget, None, silence, last + silence) else {
+            panic!("a silence of the extended budget was not killed: {budget:?}");
+        };
+        kill.text()
+    }
+
+    fn label_of(budget: &Budget) -> Option<&str> {
+        budget.item.as_ref().map(|item| item.label.as_str())
+    }
+
+    fn bash(timeout_ms: u64) -> serde_json::Value {
+        serde_json::json!({"command": "cargo test", "timeout": timeout_ms})
+    }
+
+    #[test]
+    fn a_foreground_bash_is_bounded_by_its_declared_timeout() {
+        let budget = budget_after(&[
+            (
+                millis(8_700),
+                assistant_tool_use("c-1", "Bash", bash(300_000)),
+            ),
+            (millis(14_700), task_started_by("b1", "local_bash", "c-1")),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, secs(360), "{budget:?}");
+        let item = budget.item.as_ref().expect("the Bash call is the item");
+        assert_eq!(
+            (item.label.as_str(), item.id.as_deref()),
+            ("Bash", Some("c-1"))
+        );
+    }
+
+    #[test]
+    fn a_foreground_bash_without_a_timeout_is_bounded_at_three_minutes() {
+        let input = serde_json::json!({"command": "ls"});
+        let budget = budget_after(&[(secs(0), assistant_tool_use("c-1", "Bash", input))]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, secs(180), "{budget:?}");
+    }
+
+    #[test]
+    fn a_bash_timeout_of_another_json_type_reads_as_no_timeout() {
+        let input = serde_json::json!({"command": "ls", "timeout": "300000"});
+        let budget = budget_after(&[(secs(0), assistant_tool_use("c-1", "Bash", input))]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, secs(180), "{budget:?}");
+    }
+
+    #[test]
+    fn a_background_bash_is_extended() {
+        let input = serde_json::json!({"command": "sleep 600", "run_in_background": true});
+        let budget = budget_after(&[(secs(0), assistant_tool_use("c-1", "Bash", input))]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("Bash"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_local_bash_task_outliving_its_call_is_extended() {
+        let budget = budget_after(&[
+            (secs(1), assistant_tool_use("c-1", "Bash", bash(300_000))),
+            (secs(2), task_started_by("b1", "local_bash", "c-1")),
+            (secs(3), tool_result("c-1")),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("task local_bash"), "{budget:?}");
+    }
+
+    #[test]
+    fn an_open_subagent_outranks_its_bounded_call() {
+        let budget = budget_after(&[
+            (
+                secs(1),
+                assistant_tool_use("a-1", "Agent", serde_json::json!({})),
+            ),
+            (secs(2), task_started_by("s1", "local_agent", "a-1")),
+            (
+                secs(3),
+                subagent_tool_use("a-1", "c-1", "Bash", bash(300_000)),
+            ),
+            (secs(4), task_started_by("b1", "local_bash", "c-1")),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("task local_agent"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_subagent_call_is_open_until_its_tool_result() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(
+            &assistant_tool_use("a-1", "Agent", serde_json::json!({})),
+            secs(1),
+        );
+        tracker.observe(
+            &subagent_tool_use("a-1", "w-1", "WebFetch", serde_json::json!({})),
+            secs(2),
+        );
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("WebFetch"), "{budget:?}");
+        tracker.observe(&subagent_tool_result("a-1", "w-1"), secs(3));
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("Agent"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_tool_progress_heartbeat_opens_no_call() {
+        let budget = budget_after(&[
+            (secs(1), assistant_tool_use("c-1", "Bash", bash(300_000))),
+            (
+                secs(2),
+                serde_json::json!({
+                    "type": "tool_progress",
+                    "tool_use_id": "c-1-heartbeat-0",
+                    "parent_tool_use_id": "c-1",
+                    "tool_name": "Bash",
+                }),
+            ),
+            (secs(3), tool_result("c-1")),
+        ]);
+        assert_eq!(budget, Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn an_end_for_an_unseen_id_changes_no_open_item() {
+        let budget = budget_after(&[
+            (
+                secs(1),
+                assistant_tool_use("r-1", "Read", serde_json::json!({})),
+            ),
+            (secs(2), tool_result("u-1")),
+            (secs(3), task_notification("t-9", "completed")),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Short, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("Read"), "{budget:?}");
+    }
+
+    #[test]
+    fn task_progress_keeps_the_type_its_task_started_with() {
+        let budget = budget_after(&[
+            (secs(1), assistant_tool_use("c-1", "Bash", bash(300_000))),
+            (secs(2), task_started_by("b1", "local_bash", "c-1")),
+            (secs(3), task_progress("b1")),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("Bash"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_task_first_seen_in_progress_is_extended() {
+        let budget = budget_after(&[(secs(1), task_progress("t-1"))]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("task untyped"), "{budget:?}");
+    }
+
+    #[test]
+    fn known_short_tools_are_short_inside_a_subagent_line() {
+        let budget = budget_after(&[
+            (
+                secs(1),
+                assistant_tool_use("a-1", "Agent", serde_json::json!({})),
+            ),
+            (
+                secs(2),
+                subagent_tool_use("a-1", "r-1", "Read", serde_json::json!({})),
+            ),
+            (secs(3), tool_result("a-1")),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Short, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("Read"), "{budget:?}");
+    }
+
+    fn class_of_tool(name: &str) -> BudgetClass {
+        let call = assistant_tool_use("c-1", name, serde_json::json!({}));
+        budget_after(&[(secs(0), call)]).class
+    }
+
+    #[test]
+    fn the_devflow_ask_call_is_short() {
+        assert_eq!(
+            class_of_tool("mcp__devflow__devflow_ask"),
+            BudgetClass::Short
+        );
+    }
+
+    #[test]
+    fn another_mcp_call_is_extended() {
+        assert_eq!(class_of_tool("mcp__slow__slow_op"), BudgetClass::Extended);
+    }
+
+    #[test]
+    fn web_search_is_extended() {
+        assert_eq!(class_of_tool("WebSearch"), BudgetClass::Extended);
+    }
+
+    #[test]
+    fn an_unknown_tool_name_is_extended() {
+        assert_eq!(class_of_tool("TodoWrite"), BudgetClass::Extended);
+    }
+
+    #[test]
+    fn a_tool_use_without_a_name_is_an_unknown_tool() {
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "c-2", "input": {}}]},
+        });
+        let budget = budget_after(&[(secs(0), line)]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(
+            extended_kill_text(&budget, secs(0)),
+            "extended budget 1800s, silent 1800s, open: unknown tool c-2, age 1800s"
+        );
+    }
 }
