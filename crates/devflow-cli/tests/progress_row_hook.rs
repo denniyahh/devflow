@@ -1,7 +1,10 @@
 //! Behavioural tests for the workspace-only pre-commit drop-in
-//! `scripts/hooks/pre-commit.d/20-progress-row.sh` (#363), which refuses a
-//! commit that leaves a phase's ROADMAP.md `## Progress` row not Complete
-//! while that phase's VERIFICATION.md says `status: passed`.
+//! `scripts/hooks/pre-commit.d/20-progress-row.sh` (#363, #381), which
+//! refuses a commit that completes a phase (STATE.md newly records `Phase N
+//! complete`, or a ROADMAP.md row for N newly reads Complete) while that
+//! phase's `## Progress` row is not Complete and its VERIFICATION.md says
+//! `status: passed`. Any other commit, GSD's verification commit included, is
+//! not judged.
 //!
 //! Each test builds a scratch repository, commits a base before any hook is
 //! installed, then installs a byte copy of the drop-in alone as the scratch
@@ -37,6 +40,14 @@ const PHASE_532_VERIFICATION: &str = ".planning/phases/53.2-older/53.2-VERIFICAT
 const PASSED_VERIFICATION: &str = "---\nphase: x\nstatus: passed\n---\n\n# Report\n";
 const GAPS_VERIFICATION: &str = "---\nphase: x\nstatus: gaps_found\n---\n";
 const AWK_REFUSAL: &str = "awk is required";
+const STATE: &str = ".planning/STATE.md";
+const STATE_EXECUTING_541: &str = "---\ngsd_state_version: \"1.0\"\ncurrent_phase: \"54.1\"\nstatus: executing\nstopped_at: Completed 54.1-05-PLAN.md\nlast_activity_desc: Phase 54.1 execution started\n---\n\n# Project State\n";
+const STATE_VERIFYING_541: &str = "---\ngsd_state_version: \"1.0\"\ncurrent_phase: \"54.1\"\nstatus: verifying\nstopped_at: Completed 54.1-05-PLAN.md\nlast_activity_desc: Phase 54.1 execution started\n---\n\n# Project State\n";
+const STATE_COMPLETED_541: &str = "---\ngsd_state_version: \"1.0\"\ncurrent_phase: \"54.2\"\nstatus: planning\nstopped_at: Phase 54.1 complete, ready to plan Phase 54.2\nlast_activity_desc: Phase 54.1 complete, transitioned to Phase 54.2\n---\n\n# Project State\n";
+/// The 54.1 row as `roadmap.update-plan-progress` writes it (GSD pads the cell).
+const UPDATED_541_ROW: &str = "| 54.1 | 7/7 | Complete    | 2026-11-30 |";
+/// The one line 07a031f changed in ROADMAP.md, which left the Progress row stale.
+const PLANS_COMPLETE_LINE: &str = "**Plans:** 7/7 plans complete";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -266,10 +277,12 @@ fn the_files_of_3807310_with_the_row_complete_pass() {
 fn an_in_progress_row_without_a_verification_passes() {
     let fixture = Fixture::new();
     fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
+    fixture.write(STATE, STATE_EXECUTING_541);
     fixture.commit_base();
     fixture.install_hook();
     let before = fixture.head();
     fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.write(STATE, STATE_COMPLETED_541);
     fixture.git(&["add", "-A"]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
@@ -294,7 +307,7 @@ fn a_missing_awk_refuses_the_commit_naming_awk() {
 }
 
 #[test]
-fn a_changed_row_of_a_passed_phase_is_refused() {
+fn a_changed_row_outside_a_completion_commit_is_not_judged() {
     let fixture = Fixture::new();
     fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
     fixture.write(PHASE_541_VERIFICATION, PASSED_VERIFICATION);
@@ -305,7 +318,7 @@ fn a_changed_row_of_a_passed_phase_is_refused() {
     fixture.git(&["add", ROADMAP]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
-    assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
+    assert_committed(&fixture, &out, &before);
 }
 
 #[test]
@@ -341,11 +354,13 @@ fn a_pathspec_commit_of_another_file_is_not_judged_on_the_working_tree() {
 fn an_in_progress_row_with_gaps_found_passes() {
     let fixture = Fixture::new();
     fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
+    fixture.write(STATE, STATE_EXECUTING_541);
     fixture.commit_base();
     fixture.install_hook();
     let before = fixture.head();
     fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
     fixture.write(PHASE_541_VERIFICATION, GAPS_VERIFICATION);
+    fixture.write(STATE, STATE_COMPLETED_541);
     fixture.git(&["add", "-A"]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
@@ -360,13 +375,15 @@ fn an_unchanged_older_row_is_not_judged() {
         &synthetic_roadmap(&format!("{IN_PROGRESS_532_ROW}\n{NOT_STARTED_541_ROW}")),
     );
     fixture.write(PHASE_532_VERIFICATION, PASSED_VERIFICATION);
+    fixture.write(STATE, STATE_EXECUTING_541);
     fixture.commit_base();
     fixture.install_hook();
     let before = fixture.head();
     fixture.write(
         ROADMAP,
-        &synthetic_roadmap(&format!("{IN_PROGRESS_532_ROW}\n{IN_PROGRESS_541_ROW}")),
+        &synthetic_roadmap(&format!("{IN_PROGRESS_532_ROW}\n{COMPLETE_541_ROW}")),
     );
+    fixture.write(STATE, STATE_COMPLETED_541);
     fixture.git(&["add", "-A"]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
@@ -381,29 +398,33 @@ fn a_stale_row_whose_verification_path_git_quotes_is_refused() {
     let fixture = Fixture::new();
     fixture.write(ROADMAP, &synthetic_roadmap(NOT_STARTED_541_ROW));
     fixture.write(PHASE_541_QUOTED_VERIFICATION, PASSED_VERIFICATION);
+    fixture.write(STATE, STATE_EXECUTING_541);
     fixture.commit_base();
     fixture.install_hook();
     let before = fixture.head();
     fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
-    fixture.git(&["add", ROADMAP]);
+    fixture.write(STATE, STATE_COMPLETED_541);
+    fixture.git(&["add", ROADMAP, STATE]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
     assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
 }
 
 #[test]
-fn a_reverified_verification_at_a_path_git_quotes_is_refused() {
+fn a_verification_commit_passes() {
     let fixture = Fixture::new();
     fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
     fixture.write(PHASE_541_QUOTED_VERIFICATION, GAPS_VERIFICATION);
+    fixture.write(STATE, STATE_EXECUTING_541);
     fixture.commit_base();
     fixture.install_hook();
     let before = fixture.head();
     fixture.write(PHASE_541_QUOTED_VERIFICATION, PASSED_VERIFICATION);
-    fixture.git(&["add", PHASE_541_QUOTED_VERIFICATION]);
+    fixture.write(STATE, STATE_VERIFYING_541);
+    fixture.git(&["add", PHASE_541_QUOTED_VERIFICATION, STATE]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
-    assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
+    assert_committed(&fixture, &out, &before);
 }
 
 #[test]
@@ -416,6 +437,76 @@ fn a_complete_row_whose_verification_path_git_quotes_passes() {
     let before = fixture.head();
     fixture.write(ROADMAP, &synthetic_roadmap(COMPLETE_541_ROW));
     fixture.git(&["add", ROADMAP]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_committed(&fixture, &out, &before);
+}
+
+/// A base holding the 54.1 row In Progress, a passed 54.1 report and a STATE.md
+/// mid-execution, with the drop-in installed after it.
+fn before_the_541_completion() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.write(PHASE_541_VERIFICATION, PASSED_VERIFICATION);
+    fixture.write(STATE, STATE_EXECUTING_541);
+    fixture.commit_base();
+    fixture.install_hook();
+    fixture
+}
+
+#[test]
+fn a_completion_commit_that_leaves_the_row_stale_is_refused() {
+    let fixture = before_the_541_completion();
+    let before = fixture.head();
+    let roadmap = synthetic_roadmap(IN_PROGRESS_541_ROW).replace(
+        "## Later\n",
+        &format!("## Later\n\n{PLANS_COMPLETE_LINE}\n"),
+    );
+    fixture.write(ROADMAP, &roadmap);
+    fixture.write(STATE, STATE_COMPLETED_541);
+    fixture.git(&["add", ROADMAP, STATE]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
+    assert_refused(&fixture, &out, &before, FIX_LINE);
+}
+
+#[test]
+fn a_completion_recorded_only_in_state_is_judged_on_the_indexed_roadmap() {
+    let fixture = before_the_541_completion();
+    let before = fixture.head();
+    fixture.write(STATE, STATE_COMPLETED_541);
+    fixture.git(&["add", STATE]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_refused(&fixture, &out, &before, PHASE_541_REFUSAL);
+}
+
+#[test]
+fn a_completion_commit_after_update_plan_progress_passes() {
+    let fixture = before_the_541_completion();
+    let before = fixture.head();
+    fixture.write(ROADMAP, &synthetic_roadmap(UPDATED_541_ROW));
+    fixture.write(STATE, STATE_COMPLETED_541);
+    fixture.git(&["add", ROADMAP, STATE]);
+
+    let out = fixture.commit(&["-q", "-m", "x"]);
+    assert_committed(&fixture, &out, &before);
+}
+
+#[test]
+fn a_completion_already_recorded_at_head_is_not_judged_again() {
+    let fixture = Fixture::new();
+    fixture.write(ROADMAP, &synthetic_roadmap(IN_PROGRESS_541_ROW));
+    fixture.write(PHASE_541_VERIFICATION, PASSED_VERIFICATION);
+    fixture.write(STATE, STATE_COMPLETED_541);
+    fixture.commit_base();
+    fixture.install_hook();
+    let before = fixture.head();
+    let restaged = STATE_COMPLETED_541.replace("status: planning", "status: executing");
+    assert_ne!(restaged, STATE_COMPLETED_541, "the STATE text did not change");
+    fixture.write(STATE, &restaged);
+    fixture.git(&["add", STATE]);
 
     let out = fixture.commit(&["-q", "-m", "x"]);
     assert_committed(&fixture, &out, &before);
