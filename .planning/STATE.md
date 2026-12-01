@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.2"
 current_phase_name: Per-class idle budgets
 status: executing
-stopped_at: Completed 54.2-02-PLAN.md
-last_updated: "2026-12-01T02:30:31.989Z"
+stopped_at: Completed 54.2-06-PLAN.md
+last_updated: "2026-12-01T02:50:21.743Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 54.2 execution started
-state_head: 33d061e209abf2d5674346edc8f6f810306988e0
+state_head: f9de24237b15c46bf81eec5f727de050d6c3cad7
 progress:
   total_phases: 11
   completed_phases: 1
   total_plans: 135
-  completed_plans: 130
+  completed_plans: 131
   percent: 9
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.2 (Per-class idle budgets) — EXECUTING
-Plan: 3 of 7
+Plan: 4 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 54.2 execution started
 
@@ -1123,6 +1123,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.1]: 54.1-05: pause re-probes the runner lock inside its state-lock closure (non-blocking try-lock) and refuses a runner that exited during the wait as crashed
 - [Phase 54.2]: 54.2-01: idle_secs keeps its meaning (the budget in force); the measured silence goes in silence_secs, which the gate reason reads
 - [Phase 54.2]: 54.2-02: all 19 idle-replay streams survive at short 120 s, so D-12's first value stands
+- [Phase 54.2]: 54.2-06: the Progress-row drop-in judges only commits that newly complete a phase (STATE.md 'Phase N complete' or a new Complete ROADMAP row); verification commits pass (D-17)
+- [Phase 54.2]: 54.2-06: the completion step runs roadmap.update-plan-progress before its commit; a failed update is recorded in progress_row_failure and never stops the commit
 
 ## Roadmap Evolution
 
@@ -1362,11 +1364,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.1 P05 | 8m | 2 tasks | 1 files |
 | Phase 54.2 P01 | 24min | 2 tasks | 4 files |
 | Phase 54.2 P02 | 4min | 2 tasks | 20 files |
+| Phase 54.2 P06 | 10min | 2 tasks | 7 files |
 
 ## Session
 
-**Last session:** 2026-12-01T02:30:28.223Z
-**Stopped at:** Completed 54.2-02-PLAN.md
+**Last session:** 2026-12-01T02:50:19.002Z
+**Stopped at:** Completed 54.2-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

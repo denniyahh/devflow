@@ -586,7 +586,7 @@ the 30-minute budget is #377 (operator, 2026-11-30).
   7. The phase's completion commit passes through the Progress-row pre-commit hook end to end (54.1 D-13). (#373)
   8. DevFlow's completion step flips the phase's Progress row to Complete before its completion commit, and the Progress-row hook accepts a verification commit but refuses a completion commit that leaves a passed phase's row stale, asserting on the refusal text. (#381)
 **Depends on:** Phase 54.1
-**Plans:** 2/7 plans executed
+**Plans:** 3/7 plans executed
 
 Plans:
 **Wave 1**
@@ -595,7 +595,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 54.2-07-PLAN.md — question hold inside the one judgement with one post-gate window, and Antigravity's exact single window (split out of 54.2-01)
-- [ ] 54.2-06-PLAN.md — #381: the Progress-row drop-in judges only the completion commit, and DevFlow's completion step runs GSD's Progress-row update first
+- [x] 54.2-06-PLAN.md — #381: the Progress-row drop-in judges only the completion commit, and DevFlow's completion step runs GSD's Progress-row update first
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 54.2-03-PLAN.md — the full class rules: tool table, local_bash link, one background-list rule, attached-partway shapes, capped api_retry, compaction, unknown events, item caps
@@ -818,7 +818,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
-| 54.2. Per-class idle budgets | 2/7 | In Progress | - |
+| 54.2. Per-class idle budgets | 3/7 | In Progress | - |
 | 54.3. Agent notification at every stop point | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
