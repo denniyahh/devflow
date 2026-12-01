@@ -607,7 +607,7 @@ Plans:
 ### Phase 54.3: Agent notification at every stop point (INSERTED)
 
 **Goal:** DevFlow tells the driving agent, with no flag and nothing for the agent to remember, whenever a run reaches a stop point (a gate opens; the run finishes, pauses, hits its `--until` cap, fails or stops): `start`, `resume` and the gate answers follow the run to its next stop point, and `devflow wait --phase N` re-attaches. Desktop notification stays optional and off by default. Operator decisions and proposed design: #376.
-**Requirements**: #376; #379 (standing answers, operator 2026-11-30); #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #384 (monitor and verdict disagreement, deferred from 54.2 by the gate override, operator 2026-12-01); #389 (sign-offs recorded at the Validate gate leave the verification report stale, operator 2026-12-01)
+**Requirements**: #376 (design input, operator 2026-12-01: `devflow wait` is the one primitive the other verbs call, returning within a fixed time with a distinct still-running exit code; measure the Codex and pi command time limits before discuss); #389 (sign-offs recorded at the Validate gate leave the verification report stale; establish the cause before choosing the fix, operator 2026-12-01). Moved out 2026-12-01 by the operator: #379 and #380 to Phase 54.4; #384 to a fix branch that lands before this phase starts
 **Depends on:** Phase 54.2
 **Plans:** 0 plans
 
@@ -616,8 +616,8 @@ Plans:
 
 ### Phase 54.4: Continual Jev calibration (INSERTED)
 
-**Goal:** Auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
-**Requirements**: #386 (continual calibration with an audit sample, operator 2026-12-01)
+**Goal:** Decision triage is renamed auto-answer (#380), operator standing rules answer matching agent questions without a gate (#379), and auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
+**Requirements**: in this order: #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #379 (standing answers, operator 2026-11-30); #386 (continual calibration with an audit sample, operator 2026-12-01). To settle in discuss (operator 2026-12-01): whether an answer given by a standing rule counts as an operator decision when Jev recalibrates
 **Depends on:** Phase 54.3
 **Plans:** 0 plans
 
