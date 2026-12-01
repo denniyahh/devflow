@@ -12,7 +12,7 @@
 //! offsets since the stream started passed in as [`Duration`]s.
 
 use crate::agent_result::bound_text;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// The margin added to a Bash call's declared `timeout`, for the CLI's own
@@ -38,6 +38,23 @@ pub(crate) const EXTENDED_BUDGET: Duration = Duration::from_secs(1800);
 /// The bound on each agent-supplied tool name or id in a kill text, counted as
 /// Unicode scalar values (D-10, #362-3).
 pub(crate) const MAX_TEXT_FIELD_CHARS: usize = 64;
+
+/// The tools whose calls finish in the time of a reply: short wherever they
+/// run (D-07).
+const SHORT_TOOLS: &[&str] = &[
+    "Read",
+    "Edit",
+    "Write",
+    "Grep",
+    "Glob",
+    "Skill",
+    "ToolSearch",
+];
+
+/// The last `__`-separated segment of DevFlow's question tool under any MCP
+/// server name: the call returns when the operator answers, and the question
+/// gate's own hold covers that wait (D-07).
+const DEVFLOW_ASK_TOOL: &str = "devflow_ask";
 
 /// The class of the budget in force, named in every idle kill (D-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,7 +314,8 @@ pub(crate) fn next_wait(budget: &Budget, budgets: &IdleBudgets, close_signalled:
 /// A tool call seen without its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenCall {
-    name: String,
+    /// The tool name; `None` when the `tool_use` carried no string name.
+    name: Option<String>,
     /// The declared `input.timeout`, in milliseconds.
     timeout_ms: Option<u64>,
     /// The declared `input.run_in_background`.
@@ -321,6 +339,9 @@ struct OpenTask {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IdleTracker {
     calls: HashMap<String, OpenCall>,
+    /// Every call id ever opened, so a later line can tell a call never seen
+    /// from one already closed (review #6).
+    seen_calls: HashSet<String>,
     tasks: HashMap<String, OpenTask>,
     /// The open sequence: each newly opened item takes the next value, so a
     /// tie names the item opened latest.
@@ -362,7 +383,7 @@ impl IdleTracker {
                     let Some(id) = block.get("id").and_then(serde_json::Value::as_str) else {
                         continue;
                     };
-                    if self.calls.contains_key(id) {
+                    if !self.seen_calls.insert(id.to_string()) {
                         continue;
                     }
                     let input = block.get("input");
@@ -371,8 +392,7 @@ impl IdleTracker {
                         name: block
                             .get("name")
                             .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown tool")
-                            .to_string(),
+                            .map(str::to_string),
                         timeout_ms: field("timeout").and_then(serde_json::Value::as_u64),
                         run_in_background: field("run_in_background")
                             .and_then(serde_json::Value::as_bool),
@@ -440,19 +460,22 @@ impl IdleTracker {
         let calls = self.calls.iter().map(|(id, call)| {
             let (class, raw) = call_class(call, budgets);
             let item = OpenItem {
-                label: call.name.clone(),
+                label: call.name.as_deref().unwrap_or("unknown tool").to_string(),
                 id: Some(id.clone()),
                 opened_at: call.opened_at,
             };
             (class, raw, item, call.seq)
         });
-        let tasks = self.tasks.iter().map(|(id, task)| {
+        let tasks = self.tasks.iter().filter_map(|(id, task)| {
+            if self.covered_by_bash_call(task) {
+                return None;
+            }
             let item = OpenItem {
                 label: format!("task {}", task.task_type.as_deref().unwrap_or("untyped")),
                 id: Some(id.clone()),
                 opened_at: task.opened_at,
             };
-            (BudgetClass::Extended, budgets.extended, item, task.seq)
+            Some((BudgetClass::Extended, budgets.extended, item, task.seq))
         });
         calls
             .chain(tasks)
@@ -470,12 +493,43 @@ impl IdleTracker {
                 },
             )
     }
+
+    /// Whether `task` is the `local_bash` task of an open foreground Bash
+    /// call, whose own bounded class covers it (Pitfall 2). Decided from the
+    /// call's state now, so the call's `tool_result` turns a task still open
+    /// extended without a further event (Pitfall 3).
+    fn covered_by_bash_call(&self, task: &OpenTask) -> bool {
+        if task.task_type.as_deref() != Some("local_bash") {
+            return false;
+        }
+        task.tool_use_id
+            .as_ref()
+            .and_then(|id| self.calls.get(id))
+            .is_some_and(|call| {
+                call.name.as_deref() == Some("Bash") && call.run_in_background != Some(true)
+            })
+    }
 }
 
-/// A call's class and raw limit: a Bash call is bounded by its declared
-/// `timeout` (or the default) plus the margin, every other call is extended.
+/// Whether a call to `name` is short: a [`SHORT_TOOLS`] name, or an MCP call
+/// whose tool is [`DEVFLOW_ASK_TOOL`].
+fn is_short_tool(name: &str) -> bool {
+    SHORT_TOOLS.contains(&name)
+        || (name.starts_with("mcp__") && name.rsplit("__").next() == Some(DEVFLOW_ASK_TOOL))
+}
+
+/// A call's class and raw limit (D-05, D-07): a short tool takes the short
+/// budget; a foreground Bash call is bounded by its declared `timeout` (or the
+/// default) plus the margin; a background Bash, an unnamed call and every
+/// other tool are extended.
 fn call_class(call: &OpenCall, budgets: &IdleBudgets) -> (BudgetClass, Duration) {
-    if call.name != "Bash" {
+    let Some(name) = call.name.as_deref() else {
+        return (BudgetClass::Extended, budgets.extended);
+    };
+    if is_short_tool(name) {
+        return (BudgetClass::Short, budgets.short);
+    }
+    if name != "Bash" || call.run_in_background == Some(true) {
         return (BudgetClass::Extended, budgets.extended);
     }
     let declared = call
