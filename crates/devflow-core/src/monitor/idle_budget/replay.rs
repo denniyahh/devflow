@@ -97,14 +97,33 @@ fn load(name: &str, text: &str) -> Fixture {
 }
 
 /// Replay `events` through `rule` on a fake clock and return the first kill.
+///
+/// Before each line the budget in force after the previous line judges the
+/// gap: a line strictly before its deadline counts and restarts the window, a
+/// line at its deadline comes too late (`judge_wake`'s `>=`, review #9). With
+/// `then_silent`, the stream then stays silent and the budget in force after
+/// its last line kills it; without it, a stream that reaches its end survives.
+///
+/// It does not model the close rule: the scrub drops the result text, and
+/// Plan 02's model judges every gap the same way. The controls stay kills
+/// production would make because each asserts its header's
+/// `marker_before_cut` is false.
 fn replay(
-    rule: CloseRule,
+    mut rule: CloseRule,
     budgets: &IdleBudgets,
     events: &[(Duration, String)],
     then_silent: bool,
 ) -> Option<IdleKill> {
-    let _ = (rule, budgets, events, then_silent, judge_wake_kill);
-    None
+    let mut last = Duration::ZERO;
+    for (at, line) in events {
+        let budget = rule.budget_in_force(budgets);
+        if at.saturating_sub(last) >= budget.limit {
+            return Some(judge_wake_kill(&budget, last));
+        }
+        rule.observe_at(line, *at);
+        last = *at;
+    }
+    then_silent.then(|| judge_wake_kill(&rule.budget_in_force(budgets), last))
 }
 
 /// The kill [`judge_wake`] decides when the silence since `last` reaches the
