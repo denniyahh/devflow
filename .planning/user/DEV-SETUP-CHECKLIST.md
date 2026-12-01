@@ -123,8 +123,10 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   `.planning/ROADMAP.md`, or a new `.planning/phases/999.*` directory**: issues live in GitHub Issues only
   (2026-11-22). The drop-in must be committed `100755` (`git update-index --chmod=+x`).
 - [ ] **[PROJECT]** Workspace-only drop-in `scripts/hooks/pre-commit.d/20-progress-row.sh` (declared `only` in
-  `.workspace-divergence`, #363) **refuses a commit that leaves a phase's `## Progress` row in
-  `.planning/ROADMAP.md` not Complete while that phase's VERIFICATION.md is `status: passed`**, reading the
+  `.workspace-divergence`, #363, #381) **refuses a commit that completes a phase (its staged
+  `.planning/STATE.md` newly records `Phase N complete`, or a `.planning/ROADMAP.md` row for N newly reads
+  Complete) while that phase's `## Progress` row is not Complete and its VERIFICATION.md is
+  `status: passed`**, and lets every other commit through, GSD's verification commit included. It reads the
   staged index (the temporary one for a pathspec or `-a` commit), never the working tree. Needs bash, awk and
   git; a missing awk refuses the commit rather than skipping. It reads the staged and indexed paths
   NUL-delimited (`-z`), so a path git quotes (non-ASCII, a quote, a backslash, a control character) is
