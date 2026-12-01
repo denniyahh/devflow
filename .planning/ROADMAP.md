@@ -586,19 +586,23 @@ the 30-minute budget is #377 (operator, 2026-11-30).
   7. The phase's completion commit passes through the Progress-row pre-commit hook end to end (54.1 D-13). (#373)
   8. DevFlow's completion step flips the phase's Progress row to Complete before its completion commit, and the Progress-row hook accepts a verification commit but refuses a completion commit that leaves a passed phase's row stale, asserting on the refusal text. (#381)
 **Depends on:** Phase 54.1
-**Plans:** 5 plans
+**Plans:** 7 plans
 
 Plans:
 **Wave 1**
-- [ ] 54.2-01-PLAN.md — tracer: the budget in force judges each silence and every idle kill names its class; question hold and Antigravity's single window
-- [ ] 54.2-02-PLAN.md — scrub tool and the 19 version-labelled replay fixtures, with control expectations from an independent model
+- [ ] 54.2-01-PLAN.md — tracer: the budget in force judges each silence and every idle kill names its class; ceiling on declared values, short wind-down after close
+- [ ] 54.2-02-PLAN.md — scrub tool and the 19 version-labelled replay fixtures, built over the whole corpus with value-shape leak checks and control expectations from an independent model
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 54.2-03-PLAN.md — the full class rules: tool table, local_bash link, background list, api_retry, compaction, unknown events, item cap
-- [ ] 54.2-04-PLAN.md — `--include-partial-messages`: deltas are liveness, never captured, and classify the same
+- [ ] 54.2-07-PLAN.md — question hold inside the one judgement with one post-gate window, and Antigravity's exact single window (split out of 54.2-01)
+- [ ] 54.2-06-PLAN.md — #381: the Progress-row drop-in judges only the completion commit, and DevFlow's completion step runs GSD's Progress-row update first
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 54.2-05-PLAN.md — fake-clock replays of every fixture and its control, Claude's default lowered to the replay value, docs, and the D-15/D-16 close-out checks
+- [ ] 54.2-03-PLAN.md — the full class rules: tool table, local_bash link, one background-list rule, attached-partway shapes, capped api_retry, compaction, unknown events, item caps
+- [ ] 54.2-04-PLAN.md — `--include-partial-messages`: deltas are liveness, never captured, never hide an unparsed line, and classify the same; a line read before the kill decision counts
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 54.2-05-PLAN.md — fake-clock replays of every fixture and its control, Claude's default lowered to the replay value and pinned by both implementations, docs, and the D-15/D-16 close-out checks for the hook and binary that judge this run
 
 ### Phase 54.3: Agent notification at every stop point (INSERTED)
 
