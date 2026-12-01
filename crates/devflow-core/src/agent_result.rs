@@ -6452,7 +6452,9 @@ mod tests {
     /// new field anywhere would change the on-disk contract silently; both
     /// fail here instead, naming the key. `capture_torn_final_line` (51-05) is
     /// written only when set, so a record with an intact capture keeps the
-    /// shape without it.
+    /// shape without it. The four class keys (`budget_class`, `budget_secs`,
+    /// `silence_secs`, `open_item`, D-10) are written by every idle kill and
+    /// skipped when unset, so a record without them is the older shape.
     #[test]
     fn the_on_disk_idle_timeout_record_key_set_is_pinned() {
         let cause_keys: std::collections::BTreeSet<String> = [
@@ -6460,6 +6462,10 @@ mod tests {
             "errors",
             "origin_kind",
             "capture_torn_final_line",
+            "budget_class",
+            "budget_secs",
+            "silence_secs",
+            "open_item",
         ]
         .into_iter()
         .map(str::to_string)
