@@ -73,6 +73,17 @@ pub enum MonitorError {
 /// a configured value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 
+/// Claude's short budget in seconds when `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` is
+/// unset or unparseable: the budget for a silence while nothing longer is
+/// running (D-09, #362).
+///
+/// Set from the recorded streams, not chosen (D-12): it is the lowest short
+/// budget at which every committed replay fixture survives, and never below
+/// [`IDLE_TIMEOUT_FLOOR_SECS`]. The replays in `monitor::idle_budget::replay`
+/// pin it on the Rust side; Plan 02's independent model pins it in each
+/// fixture header's `min_surviving_short_ms`.
+pub const DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS: u64 = 120;
+
 /// The floor an idle timeout can never be configured below (D-02/D-04, 31-02).
 ///
 /// **Raised 30s -> 120s on 2026-08-03, and the reasoning that set 30s was
