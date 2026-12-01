@@ -2066,10 +2066,13 @@ const MAX_CAUSE_TEXT_CHARS: usize = 160;
 /// Public so the CLI can pin this budget to its display bound in a test.
 pub const MAX_IDLE_TIMEOUT_CLAUSE_CHARS: usize = 200;
 
+/// The bound on the class label read back from an idle-timeout record.
+const MAX_CLASS_LABEL_CHARS: usize = 64;
+
 /// Make agent-authored cause text bounded and terminal-safe: every control
 /// character becomes a space, and text longer than `max_chars` characters is
 /// cut to fit, ending in `…`.
-fn bound_text(text: &str, max_chars: usize) -> String {
+pub(crate) fn bound_text(text: &str, max_chars: usize) -> String {
     let clean: String = text
         .chars()
         .map(|character| {
@@ -2121,6 +2124,21 @@ pub(crate) struct IdleTimeoutRecordOnDisk {
     /// could not be ruled out. Written only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) capture_torn_final_line: bool,
+    /// The class of the idle budget in force at the kill, as its key
+    /// (`short`, `bounded`, `extended`, ...) (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_class: Option<String>,
+    /// The idle budget in force at the kill, in whole seconds (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_secs: Option<u64>,
+    /// The continuous silence that reached the budget, in whole seconds; the
+    /// reason reads the silence from here (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silence_secs: Option<u64>,
+    /// The open item that set the budget, `open: ...`, or `nothing open`
+    /// (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) open_item: Option<String>,
 }
 
 impl IdleTimeoutRecordOnDisk {
@@ -2132,7 +2150,29 @@ impl IdleTimeoutRecordOnDisk {
             errors: cause.errors,
             origin_kind: cause.origin_kind,
             capture_torn_final_line: false,
+            budget_class: None,
+            budget_secs: None,
+            silence_secs: None,
+            open_item: None,
         }
+    }
+
+    /// The class label and the budget in seconds, when the record names both.
+    /// The class is read back as untrusted text, so it is bounded.
+    fn class_and_budget(&self) -> Option<(String, u64)> {
+        let class = self.budget_class.as_deref()?;
+        let budget_secs = self.budget_secs?;
+        Some((
+            bound_text(&class.replace('_', " "), MAX_CLASS_LABEL_CHARS),
+            budget_secs,
+        ))
+    }
+
+    /// The `{class} budget {n}s` segment of the reason's clause, or `None` for
+    /// a record written before per-class idle budgets (D-10).
+    fn class_segment(&self) -> Option<String> {
+        self.class_and_budget()
+            .map(|(label, budget_secs)| format!("{label} budget {budget_secs}s"))
     }
 
     /// The `last result: …` segment of the reason's clause, short fields first
@@ -2399,9 +2439,12 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
     // the clause. It changes the wording only; the verdict stays IdleTimeout.
     let torn = on_disk.capture_torn_final_line
         || capture_rate_limit_denial(project_root, phase) == CaptureDenial::TornAfterLastEvent;
+    // D-10: the class segment sits after the torn segment and before the last
+    // result, so it survives the clause cap when the last result is long.
     let segments: Vec<String> = torn
         .then(|| TORN_FINAL_LINE_SEGMENT.to_string())
         .into_iter()
+        .chain(on_disk.class_segment())
         .chain(on_disk.last_result_segment())
         .collect();
     let lead = match idle_timeout_clause(&segments) {
@@ -2409,12 +2452,28 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
         None => "idle timeout:".to_string(),
     };
 
+    // D-10: a record that names its class reads the silence from its own key
+    // and names the budget and the open item; an older record reads as before.
+    let silence = match on_disk.class_and_budget() {
+        Some((label, budget_secs)) => {
+            let open_item = on_disk
+                .open_item
+                .as_deref()
+                .map(|item| format!(" ({})", bound_text(item, MAX_IDLE_TIMEOUT_CLAUSE_CHARS)))
+                .unwrap_or_default();
+            format!(
+                "{}s under the {label} budget of {budget_secs}s{open_item}",
+                on_disk.silence_secs.unwrap_or(record.idle_secs)
+            )
+        }
+        None => format!("{}s", record.idle_secs),
+    };
     Some(idle_timeout_result(
         format!(
-            "{lead} the agent's output stream was silent for {}s, so DevFlow \
+            "{lead} the agent's output stream was silent for {silence}, so DevFlow \
              terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
              what to keep — this run is TERMINAL and is not retried automatically.",
-            record.idle_secs, record.agent_pid
+            record.agent_pid
         ),
         Some(record.commits.len() as u32),
     ))
@@ -6240,6 +6299,98 @@ mod tests {
         );
     }
 
+    /// A record that names its class reads the silence from `silence_secs`,
+    /// not from `idle_secs`, and names the class, the budget and the open item
+    /// (D-10).
+    #[test]
+    fn an_idle_timeout_record_names_its_class_and_open_item() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(67);
+        write_idle_timeout_record_with(
+            dir.path(),
+            phase,
+            &[],
+            serde_json::json!({
+                "budget_class": "extended",
+                "budget_secs": 1800,
+                "silence_secs": 1800,
+                "open_item": "open: task local_agent a42e6aab129ba09d7, age 1801s",
+            }),
+        );
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        assert!(
+            reason.contains("idle timeout (extended budget 1800s)"),
+            "reason: {reason}"
+        );
+        assert!(reason.contains("silent for 1800s"), "reason: {reason}");
+        assert!(
+            reason.contains(
+                "under the extended budget of 1800s (open: task local_agent \
+                 a42e6aab129ba09d7, age 1801s)"
+            ),
+            "reason: {reason}"
+        );
+    }
+
+    /// A record without the class keys keeps the reason it had before
+    /// per-class idle budgets, byte for byte (D-10).
+    #[test]
+    fn an_idle_timeout_record_without_class_keys_keeps_its_old_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(68);
+        write_idle_timeout_record(dir.path(), phase, &[]);
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        let commit_phrase = "No commits were found on the phase branch.";
+        let expected = format!(
+            "{lead} the agent's output stream was silent for {}s, so DevFlow \
+             terminated it (agent pid {}). {commit_phrase} Review the branch before deciding \
+             what to keep — this run is TERMINAL and is not retried automatically.",
+            30,
+            4242,
+            lead = "idle timeout:"
+        );
+        assert_eq!(reason, expected);
+    }
+
+    /// The class segment sits after the torn segment and before the last
+    /// result, so the clause cap cuts the last result, never the class (D-10).
+    #[test]
+    fn the_class_segment_follows_the_torn_segment_and_survives_a_long_last_result() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(69);
+        let long_error = "e".repeat(150);
+        write_idle_timeout_record_with(
+            dir.path(),
+            phase,
+            &[],
+            serde_json::json!({
+                "capture_torn_final_line": true,
+                "budget_class": "extended",
+                "budget_secs": 1800,
+                "silence_secs": 1800,
+                "open_item": "nothing open",
+                "errors": [long_error, long_error],
+            }),
+        );
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        let clause = reason
+            .strip_prefix("idle timeout (")
+            .and_then(|rest| rest.split_once("): the agent's"))
+            .map(|(clause, _)| clause)
+            .unwrap_or_else(|| panic!("the reason has no clause: {reason}"));
+        assert!(
+            clause.starts_with(
+                "torn final line after the last parsed event; extended budget 1800s; \
+                 last result:"
+            ),
+            "clause: {clause}"
+        );
+        assert!(clause.ends_with('…'), "clause: {clause}");
+    }
+
     /// A record written before Phase 51 has none of the cause keys. It must
     /// parse into the ordinary reason, not fall into the unreadable branch.
     #[test]
@@ -6301,7 +6452,9 @@ mod tests {
     /// new field anywhere would change the on-disk contract silently; both
     /// fail here instead, naming the key. `capture_torn_final_line` (51-05) is
     /// written only when set, so a record with an intact capture keeps the
-    /// shape without it.
+    /// shape without it. The four class keys (`budget_class`, `budget_secs`,
+    /// `silence_secs`, `open_item`, D-10) are written by every idle kill and
+    /// skipped when unset, so a record without them is the older shape.
     #[test]
     fn the_on_disk_idle_timeout_record_key_set_is_pinned() {
         let cause_keys: std::collections::BTreeSet<String> = [
@@ -6309,6 +6462,10 @@ mod tests {
             "errors",
             "origin_kind",
             "capture_torn_final_line",
+            "budget_class",
+            "budget_secs",
+            "silence_secs",
+            "open_item",
         ]
         .into_iter()
         .map(str::to_string)
@@ -6328,6 +6485,10 @@ mod tests {
             },
         );
         full.capture_torn_final_line = true;
+        full.budget_class = Some("extended".to_string());
+        full.budget_secs = Some(1800);
+        full.silence_secs = Some(1800);
+        full.open_item = Some("nothing open".to_string());
         let expected: std::collections::BTreeSet<String> =
             record_keys.union(&cause_keys).cloned().collect();
         assert_eq!(

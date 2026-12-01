@@ -627,7 +627,10 @@ and `errors` when the capture carries them, as in
 `idle timeout (last result: terminal_reason aborted_tools; origin task-notification; …)`.
 When the capture ends in a torn final line, the clause starts with
 `torn final line after the last parsed event`, and the verdict stays an idle
-timeout. For a Claude capture the torn line may have been a quota denial; the
+timeout. After the torn-line segment the clause names the idle budget class in
+force and its budget, as in `idle timeout (extended budget 1800s)`; the
+reason's body adds the silence and the open item that set the budget, or
+`nothing open`, and `devflow gate show` prints all of it. For a Claude capture the torn line may have been a quota denial; the
 classifier reads only Claude's denials, so for other agents it says nothing
 about one either way. A torn final line outranks a quota denial parsed before
 it, because the torn line may be a later event that replaced the denial: the
@@ -862,7 +865,11 @@ edits no planning file itself; it runs GSD's own tools, each bounded to 60 s:
    `gsd_run query phase.complete N` by hand in that scope.
 2. `gsd_run query phase.complete N --json-errors`, which updates ROADMAP.md,
    STATE.md and REQUIREMENTS.md and commits nothing.
-3. When GSD reports it updated files, GSD's own commit of exactly those files:
+3. `gsd_run query roadmap.update-plan-progress N --json-errors`, which sets the
+   phase's `## Progress` row in ROADMAP.md to Complete with its date (#381;
+   `phase.complete` can leave that row unedited). When GSD reports it updated
+   ROADMAP.md, that file joins the commit.
+4. When GSD reports it updated files, GSD's own commit of exactly those files:
    `gsd_run query commit "docs(phase-N): complete phase execution" --json-errors --files …`
    (STATE.md and STATE-ARCHIVE.md as well when GSD's STATE prune ran). The
    commit runs the repository's git hooks, as any commit does.
@@ -874,11 +881,15 @@ success; a refusal or failure is printed to stderr with GSD's full text. The
 
 | `gsd_phase_complete` payload | When |
 |---|---|
-| `{"ok":true,"committed":true,"commit_failure":null}` | GSD marked the phase complete and committed what it wrote |
-| `{"ok":true,"committed":false,"commit_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
-| `{"ok":true,"committed":false,"commit_failure":"<label>"}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
+| `{"ok":true,"committed":true,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete and committed what it wrote |
+| `{"ok":true,"committed":false,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
+| `{"ok":true,"committed":false,"commit_failure":"<label>","progress_row_failure":null}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
 | `{"ok":false,"failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
 | `{"ok":false,"failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
+
+A non-null `progress_row_failure` is the label of a failed Progress-row update,
+after which the commit still ran with what `phase.complete` wrote and the
+repository's hooks judged it.
 
 The `message` is only GSD's own text, cut to 450 characters, with the
 evidence root replaced by `.` and the GSD home by `~` (each as given and as
@@ -945,8 +956,8 @@ command. The coding agent never receives the variable.
 | `DEVFLOW_CAPTURE_RETENTION` | 5 | Capture generations retained per phase; overrides `devflow.toml` |
 | `DEVFLOW_EXTERNAL_VERIFY_ENABLED` | true | Enable PLAN-declared external post-condition probes; overrides `devflow.toml`. Accepts `true` or `false`; an invalid value prints a `warning:` line at `start` and `resume` and falls back to `devflow.toml` or the default |
 | `DEVFLOW_BASE_BRANCH` | `develop` | The branch phase worktrees fork **from** and phase work merges back **into** (D-01, `45-CONTEXT.md`); overrides `devflow.toml`'s `base_branch` key. Set it when your `.planning/` artifacts live on a branch other than `develop` — a worktree forked from `develop` does not carry a `.planning/config.json` that exists only on a planning branch, and the unattended preflight then refuses every launch (999.110/AUTO-01). **An explicitly supplied value that is `main`, blank, or begins with `-` is a hard error, not a silent fallback to `develop`**, and the value must name an existing local branch — a remote-tracking name, a `refs/heads/` path, `HEAD` or a commit SHA is refused. A resolved base other than `develop` is announced at `devflow start`, naming the source |
-| `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` | 900 | The per-agent idle timeout for the pipe-owning Antigravity monitor (phase 41, D-08): how long the monitor waits with NO output on the child's `stream-json` stream before recording an `idle_timeout` verdict and terminating it. Same 120s floor, clamp semantics and 900s stopgap default as `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` (#352): the CLI writes nothing while a tool runs (201s silent for a 200s shell command, antigravity-cli 1.5.16) and opens no task, so it gets no extension; at 120s, Phase 42's Validate and Ship stages were killed this way. Claude's variable is never read for Antigravity and vice versa. While the stage's question gate is open, a silence of up to 16 minutes (960 s, the codex hold cap plus its client margin) does not count toward the idle timeout; a longer silence, or silence after the question is answered, does |
-| `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` | 900 | How long the pipe-owning Claude monitor waits with NO output on the child's stream before recording an `idle_timeout` verdict and terminating it. The 900s default is a stopgap (#352): a tool call inside a subagent writes nothing to the parent's stream, and the extension allowed while a task is open was budgeted per stage, so separate long subagent calls added up to a kill at 120s; it now resets on every stream line and bounds one continuous silence. An unset or unparseable value gets the default. Clamped to a 120s floor: a lower value is raised and the clamp is printed loudly at `devflow start`. The floor is 4x the CLI's measured `tool_progress` keepalive interval (a fixed 30.00s, measured 2026-08-03 over five workload-controlled trials on CLI 2.1.220), so it survives three consecutive missed keepalives; the earlier 30s floor sat exactly ON the keepalive interval and would have killed healthy stages running any tool call longer than ~30s, including `cargo test --workspace`. Every stream line resets the window, so a healthy long-running stage is never bounded by wall clock. While the stage's question gate is open, a silence of up to 16 minutes (960 s, the codex hold cap plus its client margin) does not count toward the idle timeout; a longer silence, or silence after the question is answered, does |
+| `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` | 900 | The idle timeout for the pipe-owning Antigravity monitor (phase 41, D-08): how long the monitor waits with NO output on the child's `stream-json` stream before recording an `idle_timeout` verdict and terminating it. Antigravity has one window and no budget classes (D-01; its own class table is #353): the CLI writes nothing while a tool runs (201s silent for a 200s shell command, antigravity-cli 1.5.16) and opens no task the monitor can read, so the window must cover the longest tool call; at 120s, Phase 42's Validate and Ship stages were killed this way. Every stream line restarts the window. While the stage's question gate is open, the gate holds the window one window at a time up to 16 minutes of silence (960 s, the codex hold cap plus its client margin); a longer silence, or silence after the question is answered, is killed naming the gate. An unset or unparseable value gets the default. Same 120s floor and clamp semantics as `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`. Claude's variable is never read for Antigravity and vice versa |
+| `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` | 120 | Sets Claude's short budget only: how long the pipe-owning Claude monitor waits with NO output on the child's stream, while nothing longer is running, before recording an `idle_timeout` verdict and terminating it (#362). The other budgets are fixed: a Bash call's declared `timeout` plus 60 s (180 s with none); an API retry's delay plus 120 s; each of those at most 30 minutes; 30 minutes while a subagent, background task, compaction, MCP call other than `devflow_ask`, web fetch, unknown event or a stream joined partway is open; and the 960 s question hold (16 minutes, the codex hold cap plus its client margin) while the stage's question gate is open. When several are open the largest applies, and no budget is below the short one. Each bounds one continuous silence, because every stream line restarts the window, so a healthy long-running stage is never bounded by wall clock. `stream_event` lines from `--include-partial-messages` count as output but are not captured. The default is the lowest short budget at which every recorded replay stream survives, never below the floor (D-12). An unset or unparseable value gets the default. Clamped to a 120s floor: a lower value is raised and the clamp is printed loudly at `devflow start`. The floor is 4x the CLI's measured `tool_progress` keepalive interval (a fixed 30.00s, measured 2026-08-03 over five workload-controlled trials on CLI 2.1.220), so it survives three consecutive missed keepalives; the earlier 30s floor sat exactly ON the keepalive interval and would have killed healthy stages running any tool call longer than ~30s, including `cargo test --workspace`. An idle kill names its class, budget, silence and open item, for example `extended budget 1800s, silent 1800s, open: task local_agent <id>, age <n>s` |
 | `RUST_LOG` | `off` | Tracing verbosity (stderr). Unset or empty prints no tracing lines; set a level such as `info` or `debug` to see them |
 | `DEVFLOW_LOG_FORMAT` | plain | `json` for machine-readable log lines |
 | `DEVFLOW_E2E_CHILD_TIMEOUT_SECS` | 90 | Test-only: bounds `gate_sweep_e2e.rs`'s patience with a spawned `devflow __runner` child so CI cannot hang indefinitely; not read by any production code path |

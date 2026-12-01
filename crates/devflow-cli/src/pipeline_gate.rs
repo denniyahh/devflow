@@ -3529,6 +3529,9 @@ mod tests {
     /// STATE.md and pruned nothing.
     const PHASE_COMPLETE_REPLY: &str = r#"{"roadmap_updated":true,"state_updated":true,"requirements_updated":false,"auto_pruned":false}"#;
 
+    /// GSD's `roadmap.update-plan-progress` reply when it rewrote the Progress row.
+    const PROGRESS_UPDATE_REPLY: &str = r#"{"updated":true}"#;
+
     /// GSD's `query planning.inspect` reply for `root` resolving its planning
     /// directory to `planning_root`.
     fn planning_inspect_reply(root: &Path, planning_root: &Path) -> String {
@@ -3570,6 +3573,7 @@ mod tests {
             &[
                 &inspect,
                 PHASE_COMPLETE_REPLY,
+                PROGRESS_UPDATE_REPLY,
                 r#"{"committed":true,"hash":"abc1234"}"#,
             ],
         );
@@ -3584,6 +3588,10 @@ mod tests {
                 format!("query phase.complete {phase} --json-errors"),
             ),
             (
+                canonical.clone(),
+                format!("query roadmap.update-plan-progress {phase} --json-errors"),
+            ),
+            (
                 canonical,
                 format!(
                     "query commit docs(phase-{phase}): complete phase execution --json-errors \
@@ -3594,7 +3602,7 @@ mod tests {
         assert_eq!(
             gsd.calls(),
             expected,
-            "GSD's planning read, phase.complete and commit, in the evidence root"
+            "GSD's planning read, phase.complete, the Progress-row update and commit, in the evidence root"
         );
         let event =
             devflow_core::events::last_event_of_kind_for_phase(root, phase, "gsd_phase_complete")
@@ -3714,6 +3722,7 @@ mod tests {
             &[
                 &inspect,
                 PHASE_COMPLETE_REPLY,
+                PROGRESS_UPDATE_REPLY,
                 r#"{"committed":true,"hash":"abc1234"}"#,
             ],
         );
@@ -3926,6 +3935,7 @@ mod tests {
             &[
                 &inspect,
                 PHASE_COMPLETE_REPLY,
+                PROGRESS_UPDATE_REPLY,
                 "!exit 1\n{\"ok\":false,\"reason\":\"commit_outside_worktree\",\"message\":\"refused\"}",
             ],
         );
@@ -3959,6 +3969,7 @@ mod tests {
             &[
                 &inspect,
                 PHASE_COMPLETE_REPLY,
+                PROGRESS_UPDATE_REPLY,
                 r#"{"committed":false,"hash":null,"reason":"nothing_to_commit"}"#,
             ],
         );

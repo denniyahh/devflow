@@ -1,0 +1,45 @@
+{"fixture": "t11b_compact", "claude_code": "2.1.332", "source": "trial:t11b_compact", "timing": "recorded", "closing_line": 39, "short_secs": 120, "expect_kill_text": "extended budget 1800s, silent 1800s, open: compaction, age 1810s", "min_surviving_short_ms": 3293, "marker_before_cut": false}
+{"at_ms": 3292, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3316, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3318, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3330, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3340, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3352, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3352, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3358, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3362, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 3718, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3718, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3720, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3748, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3748, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3918, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3924, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 4098, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 5134, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 7511, "event": {"type": "system", "subtype": "status", "status": "compacting"}}
+{"at_ms": 17223, "event": {"type": "rate_limit_event"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17505, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 17559, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 17560, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 17586, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 17594, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 17650, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 17695, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 17699, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 17711, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 18000, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 18043, "event": {"type": "system", "subtype": "status", "status": null}}
+{"at_ms": 18113, "event": {"type": "system", "subtype": "init"}}
+{"at_ms": 18113, "event": {"type": "system", "subtype": "compact_boundary"}}
+{"at_ms": 18114, "event": {"type": "user", "parent_tool_use_id": null}}
+{"at_ms": 18115, "event": {"type": "user", "parent_tool_use_id": null}}
+{"at_ms": 18120, "event": {"type": "result", "subtype": "success"}}

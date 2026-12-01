@@ -34,6 +34,15 @@ impl AgentDriver for ClaudeDriver {
     /// trial that produced a usable capture carried it, and dropping it is
     /// untested territory. Do not "clean it up".
     ///
+    /// `--include-partial-messages` (D-11, #362) makes main-session writing
+    /// stream `stream_event` deltas instead of going silent while a long
+    /// message is composed: trial t17 showed no gap over 2.6 s with the flag,
+    /// against a 66 s silence without it in t15. The monitor counts the deltas
+    /// as liveness and keeps them out of the capture
+    /// (`crate::monitor::CaptureFilter`), since the final assistant message
+    /// still arrives whole. The flag only works with `-p` and
+    /// `--output-format stream-json`, which this builder always passes.
+    ///
     /// The switch is unconditional and stage-blind — which stages route here is
     /// a rollout-order choice made at the call site
     /// (`claude_stream_launch_enabled`), not a prediction this builder makes.
@@ -52,6 +61,7 @@ impl AgentDriver for ClaudeDriver {
                 "--output-format".into(),
                 "stream-json".into(),
                 "--verbose".into(),
+                "--include-partial-messages".into(),
                 "--dangerously-skip-permissions".into(),
             ],
         )
@@ -267,5 +277,26 @@ mod tests {
             "{text}"
         );
         assert_eq!(server["timeout"], (120 + 60) * 1000, "timeout ms: {text}");
+    }
+
+    /// D-11 (#362): main-session writing streams deltas instead of going quiet.
+    #[test]
+    fn the_stream_command_asks_for_partial_messages() {
+        let (_program, args) = ClaudeDriver.build_command(PhaseId::new(7), PROMPT, &[]);
+        assert!(
+            args.iter().any(|a| a == "--include-partial-messages"),
+            "a stream stage must ask for partial messages: {args:?}"
+        );
+    }
+
+    /// The flag only works with `--output-format stream-json`; the legacy
+    /// single-document launch must not carry it.
+    #[test]
+    fn the_single_document_command_never_asks_for_partial_messages() {
+        let (_program, args) = ClaudeDriver::exec_command_single_document(PROMPT);
+        assert!(
+            !args.iter().any(|a| a == "--include-partial-messages"),
+            "the single-document launch has no stream to carry deltas: {args:?}"
+        );
     }
 }
