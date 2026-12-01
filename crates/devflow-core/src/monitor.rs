@@ -455,6 +455,12 @@ impl CloseRule {
     /// to the marker predicate. This is STATED, not silently inherited: it is a
     /// documented property of the Antigravity transport, asserted by the
     /// close-rule tests (close_rule_antigravity_*).
+    ///
+    /// For the same reason the idle class tracker (#362) is built for Claude
+    /// only: the calls and tasks it reads are `type`-keyed Claude events, so
+    /// every other agent keeps the one idle window ([`CloseRule::budget_in_force`]
+    /// returns the single-window budget) and its lines are never read for
+    /// budgets (D-01).
     pub fn for_agent(agent: AgentKind) -> Self {
         let marker_predicate = match agent {
             AgentKind::Antigravity => {
@@ -462,12 +468,16 @@ impl CloseRule {
             }
             _ => crate::agent_result::event_is_top_level_result_marker,
         };
+        let idle = match agent {
+            AgentKind::Claude => Some(IdleTracker::default()),
+            _ => None,
+        };
         Self {
             marker_seen: false,
             background_tasks: BackgroundTaskState::NeverAnnounced,
             open_tasks: std::collections::HashSet::new(),
             marker_predicate,
-            idle: Some(IdleTracker::default()),
+            idle,
         }
     }
 
@@ -509,13 +519,13 @@ impl CloseRule {
         }
     }
 
-    /// The idle budget in force for what is open now, or the short budget
-    /// when the rule tracks nothing.
+    /// The idle budget in force for what is open now, or the one window when
+    /// the rule tracks nothing (D-01).
     pub(crate) fn budget_in_force(&self, budgets: &IdleBudgets) -> Budget {
         match &self.idle {
             Some(idle) => idle.budget_in_force(budgets),
             None => Budget {
-                class: idle_budget::BudgetClass::Short,
+                class: idle_budget::BudgetClass::SingleWindow,
                 limit: budgets.short,
                 item: None,
             },
@@ -942,6 +952,9 @@ fn drive_stream_io(
     let stream_started = Instant::now();
     let mut silence_started = Instant::now();
     let mut wait = next_wait(&rule.budget_in_force(&budgets), &budgets, close_signalled);
+    // The question gate the last wake held for, so the wake that first sees
+    // it gone gives one fresh window (review #8); any line clears it.
+    let mut held_gate: Option<String> = None;
 
     loop {
         match event_rx.recv_timeout(wait) {
@@ -959,6 +972,7 @@ fn drive_stream_io(
                     );
                 }
                 silence_started = Instant::now();
+                held_gate = None;
                 if !close_signalled {
                     rule.observe_at(&line, stream_started.elapsed());
                     if rule.should_close() {
@@ -1023,44 +1037,58 @@ fn drive_stream_io(
                 // is never silent for long: codex's call ends at its hold cap
                 // and its re-call writes lines, and claude streams
                 // `tool_progress` lines while a call is held. So an open
-                // question holds the window only for a bounded CONTINUOUS
-                // silence, never for the gate's age; past the bound, or once the
-                // gate is gone, the checks below apply as before.
-                if let Some(hold) = &question_hold
-                    && let Some(gate_id) = hold.open_gate_id()
-                {
-                    let silence = silence_started.elapsed();
-                    if silence < hold.bound {
-                        info!(
-                            "no output for {idle_timeout:?}, but question gate {gate_id} is open \
-                             — holding the idle window ({}s of {}s)",
-                            silence.as_secs(),
-                            hold.bound.as_secs()
-                        );
-                        continue;
-                    }
-                    warn!(
-                        "the agent has been silent {}s with question gate {gate_id} open, past \
-                         the question bound of {}s — treating as a hang",
-                        silence.as_secs(),
-                        hold.bound.as_secs()
-                    );
-                }
-                // So the silence is judged by the budget in force for what is
-                // open: a subagent task or a tool call without its result sets
-                // its class budget, and nothing open is the short budget. Every
-                // budget is finite, because an open task is not proof of
+                // question holds the silence only up to its bound, inside the
+                // one judgement below (D-05). The gate file is read here, at a
+                // wake, never per line.
+                //
+                // Every other silence is judged by the budget in force for what
+                // is open: a subagent task or a tool call without its result
+                // sets its class budget, and nothing open is the short budget.
+                // Every budget is finite, because an open task is not proof of
                 // progress: a subagent that wedges leaves its task open forever,
                 // and an unbounded wait would trade a false kill for an immortal
                 // run, the failure this project already knows by name.
+                let gate = question_hold
+                    .as_ref()
+                    .and_then(|hold| hold.open_gate_id().map(|id| (id, hold.bound)));
                 let budget = rule.budget_in_force(&budgets);
+                // A gate that closed after a held wake gives one fresh window
+                // from this wake, so an answer that lands just before a wake is
+                // not killed at once (review #8). The single window keeps its
+                // arithmetic exactly (D-01).
+                if gate.is_none()
+                    && budget.class != idle_budget::BudgetClass::SingleWindow
+                    && let Some(id) = held_gate.take()
+                {
+                    info!(
+                        "question gate {id} closed since the last wake; the silence restarts \
+                         with one fresh {}s window",
+                        budget.limit.as_secs()
+                    );
+                    silence_started = Instant::now();
+                    wait = budget.limit;
+                    continue;
+                }
+                held_gate = None;
+                let silence = silence_started.elapsed();
                 match judge_wake(
                     &budget,
-                    None,
-                    silence_started.elapsed(),
+                    gate.as_ref().map(|(id, bound)| (id.as_str(), *bound)),
+                    silence,
                     stream_started.elapsed(),
                 ) {
-                    Wake::Wait(remaining) => wait = remaining,
+                    Wake::Wait(remaining) => {
+                        if let Some((gate_id, bound)) = &gate {
+                            info!(
+                                "no output for {wait:?}, but question gate {gate_id} is open \
+                                 — holding the idle window ({}s of {}s)",
+                                silence.as_secs(),
+                                bound.as_secs()
+                            );
+                            held_gate = Some(gate_id.clone());
+                        }
+                        wait = remaining;
+                    }
                     Wake::Kill(kill) => {
                         warn!("idle timeout: {}", kill.text());
                         on_idle_timeout(&kill);
