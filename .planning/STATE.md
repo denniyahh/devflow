@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.2"
 current_phase_name: Per-class idle budgets
 status: executing
-stopped_at: Completed 54.2-03-PLAN.md
-last_updated: "2026-12-01T03:30:52.927Z"
+stopped_at: Completed 54.2-04-PLAN.md
+last_updated: "2026-12-01T03:48:51.964Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 54.2 execution started
-state_head: 9718cf3e74035b24f9277da23e001fde58472d20
+state_head: b74e382aaa549ca4029cf60eea4420be1659b015
 progress:
   total_phases: 11
   completed_phases: 1
   total_plans: 135
-  completed_plans: 133
+  completed_plans: 134
   percent: 9
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.2 (Per-class idle budgets) — EXECUTING
-Plan: 6 of 7
+Plan: 7 of 7
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 54.2 execution started
 
@@ -1128,6 +1128,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.2]: 54.2-07: the question hold is an input to judge_wake; Antigravity keeps today's single-window arithmetic and gets no class tracker
 - [Phase 54.2]: 54.2-03: the overflow item untracked items wins every tie at the extended budget
 - [Phase 54.2]: 54.2-03: a tool_result closing an attached-partway item opens no transient item (differs from the 54.2-02 model; no fixture carries the shape)
+- [Phase 54.2]: 54.2-04: the denial, torn line and delta process test compares the verdict with the unfiltered stream's; the verdict half (Failed, not RateLimited) is the pre-existing monitor/verdict split filed as #384
 
 ## Roadmap Evolution
 
@@ -1370,11 +1371,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.2 P06 | 10min | 2 tasks | 7 files |
 | Phase 54.2 P07 | 12min | 1 tasks | 2 files |
 | Phase 54.2 P03 | 20min | 3 tasks | 1 files |
+| Phase 54.2 P04 | 13min | 3 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-01T03:30:50.056Z
-**Stopped at:** Completed 54.2-03-PLAN.md
+**Last session:** 2026-12-01T03:48:48.901Z
+**Stopped at:** Completed 54.2-04-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
