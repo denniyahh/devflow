@@ -353,7 +353,7 @@ fn run_stream_canary(
     turn: String,
     mut rule: CloseRule,
     capture: &Path,
-    _agent: AgentKind,
+    agent: AgentKind,
 ) -> Result<(), String> {
     // Phase 0 — the codebase's "not attributable to a real phase" sentinel
     // (see `advance`'s `events::emit(project_root, 0, …)`). `build_command`
@@ -417,14 +417,19 @@ fn run_stream_canary(
 
     let (line_tx, line_rx) = mpsc::channel::<String>();
     let reader = std::thread::spawn(move || {
+        // The stage reader's capture rule (D-11): a Claude partial message is
+        // sent as a line but kept out of the capture.
+        let mut filter = monitor::CaptureFilter::new(agent);
         for line in BufReader::new(child_stdout).lines() {
             let Ok(line) = line else {
                 break;
             };
-            if let Err(err) = writeln!(capture_file, "{line}") {
-                warn!("could not append to the canary capture: {err}");
+            if filter.keep(&line) {
+                if let Err(err) = writeln!(capture_file, "{line}") {
+                    warn!("could not append to the canary capture: {err}");
+                }
+                let _ = capture_file.flush();
             }
-            let _ = capture_file.flush();
             if line_tx.send(line).is_err() {
                 break;
             }
