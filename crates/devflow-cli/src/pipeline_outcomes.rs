@@ -6660,6 +6660,7 @@ mod tests {
             &[
                 &inspect,
                 r#"{"roadmap_updated":true,"state_updated":true,"requirements_updated":false,"auto_pruned":false}"#,
+                r#"{"updated":false}"#,
                 refused,
             ],
         );
@@ -6675,11 +6676,11 @@ mod tests {
         let calls = gsd.calls();
         assert_eq!(
             calls.len(),
-            3,
-            "planning.inspect, phase.complete, commit: {calls:?}"
+            4,
+            "planning.inspect, phase.complete, the Progress-row update, commit: {calls:?}"
         );
         assert!(
-            calls[2].1.starts_with("query commit docs(phase-"),
+            calls[3].1.starts_with("query commit docs(phase-"),
             "the last GSD call is the completion commit: {calls:?}"
         );
         assert_eq!(
@@ -6691,6 +6692,112 @@ mod tests {
             std::fs::read(&state_file).unwrap(),
             state_before,
             "the finished state changed"
+        );
+    }
+
+    /// A finished state for `phase` in `root`, saved, and GSD's planning.inspect
+    /// reply resolving `root`'s own `.planning/`.
+    fn finished_completion_setup(root: &Path, phase: PhaseId) -> (State, String) {
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.stage = Stage::Validate;
+        state.stopped = true;
+        state.finished = true;
+        state.stop_reason = Some(crate::pipeline_gate::FINISHED_STOP_REASON.to_string());
+        workflow::save_state(&state).unwrap();
+        let inspect = serde_json::json!({
+            "generated_from": { "cwd": root, "planning_root": root.join(".planning") }
+        })
+        .to_string();
+        (state, inspect)
+    }
+
+    /// #381: the completion step runs GSD's Progress-row writer after
+    /// `phase.complete` and stages ROADMAP.md when GSD reports it updated it.
+    #[test]
+    fn the_completion_commit_stages_the_progress_row_gsd_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(54);
+        let (state, inspect) = finished_completion_setup(root, phase);
+        let gsd = GsdStub::answering(
+            root,
+            &[
+                &inspect,
+                r#"{"roadmap_updated":false,"state_updated":true,"requirements_updated":false,"auto_pruned":false}"#,
+                r#"{"updated":true}"#,
+                r#"{"committed":true,"hash":"abc1234"}"#,
+            ],
+        );
+
+        record_gsd_phase_complete(root, &state);
+
+        let calls = gsd.calls();
+        let argvs: Vec<&str> = calls.iter().map(|(_, argv)| argv.as_str()).collect();
+        assert_eq!(argvs.len(), 4, "four GSD calls: {argvs:?}");
+        assert_eq!(argvs[0], "query planning.inspect", "{argvs:?}");
+        assert_eq!(
+            argvs[1],
+            format!("query phase.complete {phase} --json-errors"),
+            "{argvs:?}"
+        );
+        assert_eq!(
+            argvs[2],
+            format!("query roadmap.update-plan-progress {phase} --json-errors"),
+            "{argvs:?}"
+        );
+        assert!(
+            argvs[3].starts_with("query commit docs(phase-")
+                && argvs[3].ends_with("--files .planning/STATE.md .planning/ROADMAP.md"),
+            "the commit stages the Progress row GSD wrote: {argvs:?}"
+        );
+        let events = events_named(root, phase, "gsd_phase_complete");
+        assert_eq!(events.len(), 1, "one gsd_phase_complete event: {events:?}");
+        assert_eq!(events[0]["committed"], true, "{}", events[0]);
+        assert_eq!(
+            events[0]["progress_row_failure"],
+            serde_json::Value::Null,
+            "{}",
+            events[0]
+        );
+    }
+
+    /// #381: a failed Progress-row update never stops the completion commit;
+    /// the commit runs with what `phase.complete` wrote and the event records
+    /// the failure's label.
+    #[test]
+    fn a_failed_progress_row_update_still_commits_what_phase_complete_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(54);
+        let (state, inspect) = finished_completion_setup(root, phase);
+        let gsd = GsdStub::answering(
+            root,
+            &[
+                &inspect,
+                r#"{"roadmap_updated":true,"state_updated":true,"requirements_updated":false,"auto_pruned":false}"#,
+                "!exit 1\n{\"ok\":false,\"reason\":\"x\",\"message\":\"y\"}",
+                r#"{"committed":true,"hash":"abc1234"}"#,
+            ],
+        );
+
+        record_gsd_phase_complete(root, &state);
+
+        let calls = gsd.calls();
+        assert_eq!(calls.len(), 4, "the commit still ran: {calls:?}");
+        assert!(
+            calls[3].1.starts_with("query commit docs(phase-")
+                && calls[3]
+                    .1
+                    .ends_with("--files .planning/ROADMAP.md .planning/STATE.md"),
+            "the commit carries phase.complete's files: {calls:?}"
+        );
+        let events = events_named(root, phase, "gsd_phase_complete");
+        assert_eq!(events.len(), 1, "one gsd_phase_complete event: {events:?}");
+        let event = &events[0];
+        assert_eq!(event["committed"], true, "{event}");
+        assert!(
+            event["progress_row_failure"].is_string(),
+            "the failed update is recorded by its label: {event}"
         );
     }
 
