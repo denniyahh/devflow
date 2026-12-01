@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.2"
 current_phase_name: Per-class idle budgets
 status: executing
-stopped_at: Phase 54.2 context gathered
-last_updated: "2026-12-01T00:44:21.633Z"
+stopped_at: Completed 54.2-01-PLAN.md
+last_updated: "2026-12-01T02:20:30.102Z"
 last_activity: 2026-11-30
-last_activity_desc: Phase 54.1 complete, transitioned to Phase 54.2
-state_head: 8acebcabd5bcdd36fbd97c56dad4085bcfb73964
+last_activity_desc: Phase 54.2 execution started
+state_head: ea8eb8757cff656692a27ec533ec8d5e5b5f2857
 progress:
   total_phases: 11
   completed_phases: 1
   total_plans: 135
-  completed_plans: 128
+  completed_plans: 129
   percent: 9
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.1 — Pause at the stage boundary
+**Current focus:** Phase 54.2 — Per-class idle budgets
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.2 (Per-class idle budgets) — READY TO EXECUTE
-Plan: Not started
+Phase: 54.2 (Per-class idle budgets) — EXECUTING
+Plan: 2 of 7
 Status: Ready to execute
-Last activity: 2026-11-30 — Phase 54.1 complete, transitioned to Phase 54.2
+Last activity: 2026-11-30 — Phase 54.2 execution started
 
 
 ## Recently Shipped
@@ -1121,6 +1121,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.1]: devflow pause keeps its own preamble rather than sharing stop_report's: stop takes no state write lock and pause does (54.1-02)
 - [Phase 54.1]: Resume of a pause halt advances to its recorded until_halt_target with no Stage::next fallback; the loop-back pause relaunches Code with its fix
 - [Phase 54.1]: 54.1-05: pause re-probes the runner lock inside its state-lock closure (non-blocking try-lock) and refuses a runner that exited during the wait as crashed
+- [Phase 54.2]: 54.2-01: idle_secs keeps its meaning (the budget in force); the measured silence goes in silence_secs, which the gate reason reads
 
 ## Roadmap Evolution
 
@@ -1358,12 +1359,13 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.1 P02 | 15min | 2 tasks | 7 files |
 | Phase 54.1 P03 | 10m | 3 tasks | 2 files |
 | Phase 54.1 P05 | 8m | 2 tasks | 1 files |
+| Phase 54.2 P01 | 24min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-11-30T20:36:17.681Z
-**Stopped at:** Phase 54.2 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.planning/phases/54.2-per-class-idle-budgets/54.2-CONTEXT.md
+**Last session:** 2026-12-01T02:20:26.149Z
+**Stopped at:** Completed 54.2-01-PLAN.md
+**Resume file:** None
 
 ## Operator Next Steps
 
