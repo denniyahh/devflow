@@ -613,6 +613,12 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   Migrated items already read `**GitHub:** [#nnn] (migrated from Linear DEN-nnn)`; follow that
   form if you migrate more.
 
+- [x] **[PROJECT, workspace-only]** `scripts/close-phase.sh pr|finish <N>` runs the mechanical phase close-out
+  (cut, push, PR, required checks, Graphify review, merge-back, sync, reinstall). Needs `gh`, `cargo`, `devflow`
+  on PATH and `core.hooksPath` set; state and logs live in `${XDG_STATE_HOME:-~/.local/state}/devflow-close-out/`.
+  It never merges the PR or deletes branches/worktrees. Listed as `only` in `.workspace-divergence` with its test
+  `crates/devflow-cli/tests/close_phase_script.rs`.
+
 ## 8. Language/build tooling — [PROJECT], Rust-specific
 
 - [ ] Cargo workspace: `devflow-core` (lib) + `devflow-cli` (bin). Zero network-dependency

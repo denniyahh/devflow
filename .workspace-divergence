@@ -25,5 +25,9 @@ only crates/devflow-cli/tests/fixtures/progress-row
 only crates/devflow-cli/tests/nyquist_signoff_hook.rs
 only crates/devflow-cli/tests/fixtures/nyquist-signoff
 
+# Workspace phase close-out script (scripts/close-phase.sh) and its tests; develop has neither
+only scripts/close-phase.sh
+only crates/devflow-cli/tests/close_phase_script.rs
+
 # Tracks .planning/ instead of ignoring it, and ignores graphify-out/ wholesale
 modified .gitignore
