@@ -100,7 +100,6 @@ pub(crate) struct IdleBudgets {
     /// See [`BASH_DEFAULT_TIMEOUT`].
     pub(crate) bash_default: Duration,
     /// See [`API_RETRY_MARGIN`].
-    #[expect(dead_code, reason = "read by the api_retry rule (#362, plan 54.2-03)")]
     pub(crate) retry_margin: Duration,
     /// See [`EXTENDED_BUDGET`].
     pub(crate) extended: Duration,
@@ -237,15 +236,26 @@ pub(crate) enum Wake {
 /// Judge a wake: a `silence` of at least `budget.limit` is a kill, a shorter
 /// one waits out the rest. `now` is the offset from the start of the stream.
 pub(crate) fn judge_wake(budget: &Budget, silence: Duration, now: Duration) -> Wake {
-    let _ = (silence, now);
-    Wake::Wait(budget.limit)
+    if silence >= budget.limit {
+        return Wake::Kill(IdleKill {
+            class: budget.class,
+            budget: budget.limit,
+            silence,
+            item: budget.item.clone(),
+            at: now,
+        });
+    }
+    Wake::Wait(budget.limit - silence)
 }
 
 /// How long the loop waits after a line: the budget in force, or the short
 /// budget once the close rule has fired, whatever is still open (review #2).
 pub(crate) fn next_wait(budget: &Budget, budgets: &IdleBudgets, close_signalled: bool) -> Duration {
-    let _ = (budgets, close_signalled);
-    budget.limit
+    if close_signalled {
+        budgets.short
+    } else {
+        budget.limit
+    }
 }
 
 /// A tool call seen without its result.
@@ -254,10 +264,7 @@ struct OpenCall {
     name: String,
     /// The declared `input.timeout`, in milliseconds.
     timeout_ms: Option<u64>,
-    #[expect(
-        dead_code,
-        reason = "read by the background Bash rule (#362, plan 54.2-03)"
-    )]
+    /// The declared `input.run_in_background`.
     run_in_background: Option<bool>,
     opened_at: Duration,
     seq: u64,
@@ -268,7 +275,7 @@ struct OpenCall {
 struct OpenTask {
     /// The first `task_type` seen (`task_progress` carries none).
     task_type: Option<String>,
-    #[expect(dead_code, reason = "read by the class rules (#362, plan 54.2-03)")]
+    /// The `tool_use_id` of the call that started the task.
     tool_use_id: Option<String>,
     opened_at: Duration,
     seq: u64,
@@ -286,15 +293,162 @@ pub(crate) struct IdleTracker {
 
 impl IdleTracker {
     /// Fold one parsed stream event, seen at offset `at`, into the open items.
+    ///
+    /// Every field is read typed, so a value of the wrong type reads as absent.
     pub(crate) fn observe(&mut self, event: &serde_json::Value, at: Duration) {
-        let _ = (event, at);
+        match event.get("type").and_then(serde_json::Value::as_str) {
+            Some("assistant" | "user") => self.observe_content(event, at),
+            Some("system") => self.observe_task(event, at),
+            _ => {}
+        }
     }
 
-    /// The budget in force: the open item with the largest limit, or the
-    /// short budget with nothing open.
-    pub(crate) fn budget_in_force(&self, budgets: &IdleBudgets) -> Budget {
-        Budget::short(budgets)
+    /// The next open sequence number.
+    fn take_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
     }
+
+    /// Open a call for every `tool_use` block and close the call each
+    /// `tool_result` block names, whatever the line's `parent_tool_use_id`.
+    fn observe_content(&mut self, event: &serde_json::Value, at: Duration) {
+        let Some(blocks) = event
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            return;
+        };
+        for block in blocks {
+            match block.get("type").and_then(serde_json::Value::as_str) {
+                Some("tool_use") => {
+                    let Some(id) = block.get("id").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if self.calls.contains_key(id) {
+                        continue;
+                    }
+                    let input = block.get("input");
+                    let field = |name: &str| input.and_then(|input| input.get(name));
+                    let call = OpenCall {
+                        name: block
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown tool")
+                            .to_string(),
+                        timeout_ms: field("timeout").and_then(serde_json::Value::as_u64),
+                        run_in_background: field("run_in_background")
+                            .and_then(serde_json::Value::as_bool),
+                        opened_at: at,
+                        seq: self.take_seq(),
+                    };
+                    self.calls.insert(id.to_string(), call);
+                }
+                Some("tool_result") => {
+                    if let Some(id) = block.get("tool_use_id").and_then(serde_json::Value::as_str) {
+                        self.calls.remove(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Open a task on `task_started` or `task_progress`, and close it on a
+    /// `task_notification` or `task_updated` whose status is terminal.
+    fn observe_task(&mut self, event: &serde_json::Value, at: Duration) {
+        let text = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let Some(task_id) = event.get("task_id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        match event.get("subtype").and_then(serde_json::Value::as_str) {
+            Some("task_started" | "task_progress") => {
+                let task_type = text(event.get("task_type"));
+                let tool_use_id = text(event.get("tool_use_id"));
+                if let Some(task) = self.tasks.get_mut(task_id) {
+                    task.task_type = task.task_type.take().or(task_type);
+                    task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
+                    return;
+                }
+                let task = OpenTask {
+                    task_type,
+                    tool_use_id,
+                    opened_at: at,
+                    seq: self.take_seq(),
+                };
+                self.tasks.insert(task_id.to_string(), task);
+            }
+            Some("task_notification" | "task_updated") => {
+                let status = text(event.get("status"))
+                    .or_else(|| text(event.get("patch").and_then(|patch| patch.get("status"))));
+                if status.is_some_and(|status| super::TERMINAL_TASK_STATUSES.contains(&&*status)) {
+                    self.tasks.remove(task_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The budget in force: the open item with the largest limit, ties going
+    /// to the item opened latest, or the short budget with nothing open.
+    ///
+    /// A raw limit taken from an agent-declared value is capped at
+    /// `budgets.extended` (review #1); every limit is then raised to
+    /// `budgets.short`, so no open work gets less time than no work (D-09).
+    pub(crate) fn budget_in_force(&self, budgets: &IdleBudgets) -> Budget {
+        let calls = self.calls.iter().map(|(id, call)| {
+            let (class, raw) = call_class(call, budgets);
+            let item = OpenItem {
+                label: call.name.clone(),
+                id: Some(id.clone()),
+                opened_at: call.opened_at,
+            };
+            (class, raw, item, call.seq)
+        });
+        let tasks = self.tasks.iter().map(|(id, task)| {
+            let item = OpenItem {
+                label: format!("task {}", task.task_type.as_deref().unwrap_or("untyped")),
+                id: Some(id.clone()),
+                opened_at: task.opened_at,
+            };
+            (BudgetClass::Extended, budgets.extended, item, task.seq)
+        });
+        calls
+            .chain(tasks)
+            .map(|(class, raw, item, seq)| {
+                let limit = raw.min(budgets.extended).max(budgets.short);
+                (limit, seq, class, item)
+            })
+            .max_by_key(|(limit, seq, ..)| (*limit, *seq))
+            .map_or_else(
+                || Budget::short(budgets),
+                |(limit, _, class, item)| Budget {
+                    class,
+                    limit,
+                    item: Some(item),
+                },
+            )
+    }
+}
+
+/// A call's class and raw limit: a Bash call is bounded by its declared
+/// `timeout` (or the default) plus the margin, every other call is extended.
+fn call_class(call: &OpenCall, budgets: &IdleBudgets) -> (BudgetClass, Duration) {
+    if call.name != "Bash" {
+        return (BudgetClass::Extended, budgets.extended);
+    }
+    let declared = call
+        .timeout_ms
+        .map_or(budgets.bash_default, Duration::from_millis);
+    (
+        BudgetClass::Bounded,
+        declared.saturating_add(budgets.bash_margin),
+    )
 }
 
 #[cfg(test)]
