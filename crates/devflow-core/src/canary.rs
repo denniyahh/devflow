@@ -301,6 +301,7 @@ impl CanaryLauncher for ClaudeCanaryLauncher {
             monitor::user_turn_line(prompt),
             CloseRule::default(),
             capture,
+            AgentKind::Claude,
         )
     }
 }
@@ -332,6 +333,7 @@ impl CanaryLauncher for AntigravityCanaryLauncher {
             monitor::user_turn_line_for(AgentKind::Antigravity, prompt),
             CloseRule::for_agent(AgentKind::Antigravity),
             capture,
+            AgentKind::Antigravity,
         )
     }
 }
@@ -351,6 +353,7 @@ fn run_stream_canary(
     turn: String,
     mut rule: CloseRule,
     capture: &Path,
+    _agent: AgentKind,
 ) -> Result<(), String> {
     // Phase 0 — the codebase's "not attributable to a real phase" sentinel
     // (see `advance`'s `events::emit(project_root, 0, …)`). `build_command`
@@ -941,6 +944,35 @@ mod tests {
             run_delivery_canary(&launcher, dir.path()),
             CanaryOutcome::Absent,
             "an antigravity-shaped token report must not be trusted under the Claude predicate"
+        );
+    }
+
+    /// Every DevFlow-written Claude capture follows one rule: the canary keeps
+    /// partial messages out of its capture like a stage does (D-11).
+    #[test]
+    fn the_claude_canary_capture_holds_no_partial_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("canary.jsonl");
+        let delta = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-1"}"#;
+        let result = top_level_result_line("DEVFLOW_RESULT: done");
+        let script = format!(
+            "IFS= read -r _turn || exit 91\nprintf '%s\\n' '{INIT_LINE}'\nprintf '%s\\n' '{delta}'\nprintf '%s\\n' '{result}'\nexit 0\n"
+        );
+        run_stream_canary(
+            "sh",
+            &["-c".to_string(), script],
+            dir.path(),
+            monitor::user_turn_line("prompt"),
+            CloseRule::default(),
+            &capture,
+            AgentKind::Claude,
+        )
+        .expect("the canary ran");
+        let text = std::fs::read_to_string(&capture).expect("the canary wrote a capture");
+        assert!(text.lines().any(|l| l == result), "{text}");
+        assert!(
+            !text.lines().any(|l| l == delta),
+            "a partial message reached the canary capture: {text}"
         );
     }
 }
