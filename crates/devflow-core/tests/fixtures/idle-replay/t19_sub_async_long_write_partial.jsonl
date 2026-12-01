@@ -1,0 +1,182 @@
+{"fixture": "t19_sub_async_long_write_partial", "claude_code": "2.1.332", "source": "trial:t19_sub_async_long_write_partial", "timing": "recorded", "closing_line": 110, "short_secs": 120, "expect_kill_text": "extended budget 1800s, silent 1800s, open: task local_agent aef8ea073dbe3dedb, age 1802s", "min_surviving_short_ms": 2754, "marker_before_cut": false}
+{"at_ms": 2477, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2485, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2485, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2486, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2486, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2486, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2486, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2486, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2486, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 2908, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 2924, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 2924, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 2932, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3454, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3467, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3467, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 3467, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 4953, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 7706, "event": {"type": "system", "subtype": "init"}}
+{"at_ms": 7706, "event": {"type": "system", "subtype": "status", "status": "requesting"}}
+{"at_ms": 8968, "event": {"type": "stream_event"}}
+{"at_ms": 8979, "event": {"type": "stream_event"}}
+{"at_ms": 9148, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 9152, "event": {"type": "stream_event"}}
+{"at_ms": 10265, "event": {"type": "stream_event"}}
+{"at_ms": 10266, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 10267, "event": {"type": "stream_event"}}
+{"at_ms": 10278, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "thinking"}]}}}
+{"at_ms": 10279, "event": {"type": "stream_event"}}
+{"at_ms": 10280, "event": {"type": "stream_event"}}
+{"at_ms": 10282, "event": {"type": "stream_event"}}
+{"at_ms": 10283, "event": {"type": "stream_event"}}
+{"at_ms": 10287, "event": {"type": "stream_event"}}
+{"at_ms": 10312, "event": {"type": "stream_event"}}
+{"at_ms": 10337, "event": {"type": "stream_event"}}
+{"at_ms": 10420, "event": {"type": "stream_event"}}
+{"at_ms": 10464, "event": {"type": "stream_event"}}
+{"at_ms": 10484, "event": {"type": "stream_event"}}
+{"at_ms": 10503, "event": {"type": "stream_event"}}
+{"at_ms": 10524, "event": {"type": "stream_event"}}
+{"at_ms": 10546, "event": {"type": "stream_event"}}
+{"at_ms": 10569, "event": {"type": "stream_event"}}
+{"at_ms": 10596, "event": {"type": "stream_event"}}
+{"at_ms": 10613, "event": {"type": "stream_event"}}
+{"at_ms": 10634, "event": {"type": "stream_event"}}
+{"at_ms": 10655, "event": {"type": "stream_event"}}
+{"at_ms": 10678, "event": {"type": "stream_event"}}
+{"at_ms": 10702, "event": {"type": "stream_event"}}
+{"at_ms": 10723, "event": {"type": "stream_event"}}
+{"at_ms": 10741, "event": {"type": "stream_event"}}
+{"at_ms": 10761, "event": {"type": "stream_event"}}
+{"at_ms": 10786, "event": {"type": "stream_event"}}
+{"at_ms": 10803, "event": {"type": "stream_event"}}
+{"at_ms": 10824, "event": {"type": "stream_event"}}
+{"at_ms": 10851, "event": {"type": "stream_event"}}
+{"at_ms": 10875, "event": {"type": "stream_event"}}
+{"at_ms": 10890, "event": {"type": "stream_event"}}
+{"at_ms": 10911, "event": {"type": "stream_event"}}
+{"at_ms": 10933, "event": {"type": "stream_event"}}
+{"at_ms": 10953, "event": {"type": "stream_event"}}
+{"at_ms": 10979, "event": {"type": "stream_event"}}
+{"at_ms": 10999, "event": {"type": "stream_event"}}
+{"at_ms": 11025, "event": {"type": "stream_event"}}
+{"at_ms": 11047, "event": {"type": "stream_event"}}
+{"at_ms": 11061, "event": {"type": "stream_event"}}
+{"at_ms": 11089, "event": {"type": "stream_event"}}
+{"at_ms": 11105, "event": {"type": "stream_event"}}
+{"at_ms": 11124, "event": {"type": "stream_event"}}
+{"at_ms": 11147, "event": {"type": "stream_event"}}
+{"at_ms": 11179, "event": {"type": "stream_event"}}
+{"at_ms": 11193, "event": {"type": "stream_event"}}
+{"at_ms": 11214, "event": {"type": "stream_event"}}
+{"at_ms": 11233, "event": {"type": "stream_event"}}
+{"at_ms": 11288, "event": {"type": "stream_event"}}
+{"at_ms": 11304, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "name": "Agent", "input": {"run_in_background": true}}]}}}
+{"at_ms": 11341, "event": {"type": "stream_event"}}
+{"at_ms": 11371, "event": {"type": "stream_event"}}
+{"at_ms": 11386, "event": {"type": "stream_event"}}
+{"at_ms": 11392, "event": {"type": "rate_limit_event"}}
+{"at_ms": 11869, "event": {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "aef8ea073dbe3dedb", "task_type": "local_agent"}]}}
+{"at_ms": 11886, "event": {"type": "system", "subtype": "task_started", "tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "task_id": "aef8ea073dbe3dedb", "task_type": "local_agent"}}
+{"at_ms": 12433, "event": {"type": "user", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf"}]}}}
+{"at_ms": 12620, "event": {"type": "system", "subtype": "status", "status": "requesting"}}
+{"at_ms": 13602, "event": {"type": "stream_event"}}
+{"at_ms": 13604, "event": {"type": "stream_event"}}
+{"at_ms": 13604, "event": {"type": "stream_event"}}
+{"at_ms": 13604, "event": {"type": "stream_event"}}
+{"at_ms": 13604, "event": {"type": "stream_event"}}
+{"at_ms": 13616, "event": {"type": "stream_event"}}
+{"at_ms": 13713, "event": {"type": "stream_event"}}
+{"at_ms": 13714, "event": {"type": "stream_event"}}
+{"at_ms": 13715, "event": {"type": "stream_event"}}
+{"at_ms": 13718, "event": {"type": "stream_event"}}
+{"at_ms": 13737, "event": {"type": "stream_event"}}
+{"at_ms": 13761, "event": {"type": "stream_event"}}
+{"at_ms": 13782, "event": {"type": "stream_event"}}
+{"at_ms": 13804, "event": {"type": "stream_event"}}
+{"at_ms": 13824, "event": {"type": "stream_event"}}
+{"at_ms": 13846, "event": {"type": "stream_event"}}
+{"at_ms": 13872, "event": {"type": "stream_event"}}
+{"at_ms": 13891, "event": {"type": "stream_event"}}
+{"at_ms": 13913, "event": {"type": "stream_event"}}
+{"at_ms": 13934, "event": {"type": "stream_event"}}
+{"at_ms": 13952, "event": {"type": "stream_event"}}
+{"at_ms": 13985, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text"}]}}}
+{"at_ms": 13987, "event": {"type": "stream_event"}}
+{"at_ms": 13996, "event": {"type": "stream_event"}}
+{"at_ms": 14002, "event": {"type": "stream_event"}}
+{"at_ms": 14125, "event": {"type": "assistant", "parent_tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "message": {"content": [{"type": "thinking"}]}}}
+{"at_ms": 86742, "event": {"type": "assistant", "parent_tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "message": {"content": [{"type": "tool_use", "id": "toolu_01J5FbdcB8fpLk9AA8Y3JVKQ", "name": "Write"}]}}}
+{"at_ms": 86743, "event": {"type": "system", "subtype": "task_progress", "tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "task_id": "aef8ea073dbe3dedb"}}
+{"at_ms": 87565, "event": {"type": "user", "parent_tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01J5FbdcB8fpLk9AA8Y3JVKQ"}]}}}
+{"at_ms": 88687, "event": {"type": "assistant", "parent_tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "message": {"content": [{"type": "text"}]}}}
+{"at_ms": 89145, "event": {"type": "system", "subtype": "task_updated", "task_id": "aef8ea073dbe3dedb", "patch": {"status": "completed"}}}
+{"at_ms": 89145, "event": {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_01VEMMX6oiqJaJUt7AcEAnZf", "task_id": "aef8ea073dbe3dedb", "status": "completed"}}
+{"at_ms": 89145, "event": {"type": "system", "subtype": "background_tasks_changed", "tasks": []}}
+{"at_ms": 89296, "event": {"type": "system", "subtype": "init"}}
+{"at_ms": 89312, "event": {"type": "system", "subtype": "status", "status": "requesting"}}
+{"at_ms": 90265, "event": {"type": "stream_event"}}
+{"at_ms": 90266, "event": {"type": "stream_event"}}
+{"at_ms": 90544, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 90545, "event": {"type": "stream_event"}}
+{"at_ms": 90830, "event": {"type": "stream_event"}}
+{"at_ms": 90830, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 90831, "event": {"type": "stream_event"}}
+{"at_ms": 90833, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "thinking"}]}}}
+{"at_ms": 90839, "event": {"type": "stream_event"}}
+{"at_ms": 90842, "event": {"type": "stream_event"}}
+{"at_ms": 90842, "event": {"type": "stream_event"}}
+{"at_ms": 90851, "event": {"type": "stream_event"}}
+{"at_ms": 90876, "event": {"type": "stream_event"}}
+{"at_ms": 90894, "event": {"type": "stream_event"}}
+{"at_ms": 90917, "event": {"type": "stream_event"}}
+{"at_ms": 90939, "event": {"type": "stream_event"}}
+{"at_ms": 90966, "event": {"type": "stream_event"}}
+{"at_ms": 90983, "event": {"type": "stream_event"}}
+{"at_ms": 91001, "event": {"type": "stream_event"}}
+{"at_ms": 91027, "event": {"type": "stream_event"}}
+{"at_ms": 91051, "event": {"type": "stream_event"}}
+{"at_ms": 91070, "event": {"type": "stream_event"}}
+{"at_ms": 91091, "event": {"type": "stream_event"}}
+{"at_ms": 91108, "event": {"type": "stream_event"}}
+{"at_ms": 91129, "event": {"type": "stream_event"}}
+{"at_ms": 91152, "event": {"type": "stream_event"}}
+{"at_ms": 91180, "event": {"type": "stream_event"}}
+{"at_ms": 91193, "event": {"type": "stream_event"}}
+{"at_ms": 91217, "event": {"type": "stream_event"}}
+{"at_ms": 91234, "event": {"type": "stream_event"}}
+{"at_ms": 91263, "event": {"type": "stream_event"}}
+{"at_ms": 91288, "event": {"type": "stream_event"}}
+{"at_ms": 91305, "event": {"type": "stream_event"}}
+{"at_ms": 91369, "event": {"type": "stream_event"}}
+{"at_ms": 91391, "event": {"type": "stream_event"}}
+{"at_ms": 91436, "event": {"type": "stream_event"}}
+{"at_ms": 91461, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_01764KqVMHx9tfEoWmZLyWNQ", "name": "Bash"}]}}}
+{"at_ms": 91475, "event": {"type": "stream_event"}}
+{"at_ms": 91507, "event": {"type": "stream_event"}}
+{"at_ms": 91516, "event": {"type": "stream_event"}}
+{"at_ms": 94726, "event": {"type": "user", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01764KqVMHx9tfEoWmZLyWNQ"}]}}}
+{"at_ms": 94858, "event": {"type": "system", "subtype": "status", "status": "requesting"}}
+{"at_ms": 95725, "event": {"type": "stream_event"}}
+{"at_ms": 95725, "event": {"type": "stream_event"}}
+{"at_ms": 95730, "event": {"type": "stream_event"}}
+{"at_ms": 95737, "event": {"type": "stream_event"}}
+{"at_ms": 95750, "event": {"type": "stream_event"}}
+{"at_ms": 95776, "event": {"type": "stream_event"}}
+{"at_ms": 95855, "event": {"type": "stream_event"}}
+{"at_ms": 95855, "event": {"type": "stream_event"}}
+{"at_ms": 95855, "event": {"type": "stream_event"}}
+{"at_ms": 95867, "event": {"type": "stream_event"}}
+{"at_ms": 95891, "event": {"type": "stream_event"}}
+{"at_ms": 95910, "event": {"type": "stream_event"}}
+{"at_ms": 95933, "event": {"type": "stream_event"}}
+{"at_ms": 95946, "event": {"type": "stream_event"}}
+{"at_ms": 95973, "event": {"type": "stream_event"}}
+{"at_ms": 95973, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text"}]}}}
+{"at_ms": 95980, "event": {"type": "stream_event"}}
+{"at_ms": 95987, "event": {"type": "stream_event"}}
+{"at_ms": 95992, "event": {"type": "stream_event"}}
+{"at_ms": 96469, "event": {"type": "result", "subtype": "success"}}
+{"at_ms": 96485, "event": {"type": "result", "subtype": "success"}}

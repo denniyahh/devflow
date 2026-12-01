@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.2"
-current_phase_name: Per-class idle budgets
+current_phase: "54.3"
+current_phase_name: Agent notification at every stop point
 status: planning
-stopped_at: Phase 54.2 context gathered
-last_updated: "2026-12-01T11:22:36.191Z"
-last_activity: 2026-11-30
-last_activity_desc: Phase 54.1 complete, transitioned to Phase 54.2
-state_head: 785f248d5e591e66c13a861142409bb541181b2c
+stopped_at: Phase 54.2 complete, ready to plan Phase 54.3
+last_updated: "2026-12-01T12:56:49.116Z"
+last_activity: 2026-12-01
+last_activity_desc: Phase 54.2 complete, transitioned to Phase 54.3
+state_head: 21ed11b32183638a5ee370c037d7f3c8179ee031
 progress:
   total_phases: 12
   completed_phases: 1
-  total_plans: 128
-  completed_plans: 128
+  total_plans: 135
+  completed_plans: 135
   percent: 8
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.1 — Pause at the stage boundary
+**Current focus:** Phase 54.2 — Per-class idle budgets
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.2 — Per-class idle budgets
+Phase: 54.3 — Agent notification at every stop point
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-11-30 — Phase 54.1 complete, transitioned to Phase 54.2
+Last activity: 2026-12-01 — Phase 54.2 complete, transitioned to Phase 54.3
 
 
 ## Recently Shipped
@@ -702,6 +702,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261123-fp8 | Fix the Phase 53.2 external code review findings (VERDICTS.md, operator 2026-11-23) | 2026-11-23 | 56f2eac | [261123-fp8-fix-the-phase-53-2-external-code-review-](./quick/261123-fp8-fix-the-phase-53-2-external-code-review-/) |
 | 261127-8qu | Fix 54-REVIEW warnings WR-03, WR-04, WR-05 | 2026-11-27 | b9bcdd6 | [261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05](./quick/261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05/) |
 | 261130-azp | Phase 54.1 Validate fix pass: WR-01..WR-04 (operator decisions 2026-11-30) | 2026-11-30 | 5d1e55c | [261130-azp-phase-54-1-validate-fix-pass-wr-01-wr-04](./quick/261130-azp-phase-54-1-validate-fix-pass-wr-01-wr-04/) |
+| 261201-8nv | Record the operator's 54.2 human_verification sign-offs in UAT and RUN-NOTES | 2026-12-01 | 1406653 | [261201-8nv-record-54-2-human-verification-sign-offs](./quick/261201-8nv-record-54-2-human-verification-sign-offs/) |
 
 ## Decisions
 
@@ -1121,6 +1122,16 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.1]: devflow pause keeps its own preamble rather than sharing stop_report's: stop takes no state write lock and pause does (54.1-02)
 - [Phase 54.1]: Resume of a pause halt advances to its recorded until_halt_target with no Stage::next fallback; the loop-back pause relaunches Code with its fix
 - [Phase 54.1]: 54.1-05: pause re-probes the runner lock inside its state-lock closure (non-blocking try-lock) and refuses a runner that exited during the wait as crashed
+- [Phase 54.2]: 54.2-01: idle_secs keeps its meaning (the budget in force); the measured silence goes in silence_secs, which the gate reason reads
+- [Phase 54.2]: 54.2-02: all 19 idle-replay streams survive at short 120 s, so D-12's first value stands
+- [Phase 54.2]: 54.2-06: the Progress-row drop-in judges only commits that newly complete a phase (STATE.md 'Phase N complete' or a new Complete ROADMAP row); verification commits pass (D-17)
+- [Phase 54.2]: 54.2-06: the completion step runs roadmap.update-plan-progress before its commit; a failed update is recorded in progress_row_failure and never stops the commit
+- [Phase 54.2]: 54.2-07: the question hold is an input to judge_wake; Antigravity keeps today's single-window arithmetic and gets no class tracker
+- [Phase 54.2]: 54.2-03: the overflow item untracked items wins every tie at the extended budget
+- [Phase 54.2]: 54.2-03: a tool_result closing an attached-partway item opens no transient item (differs from the 54.2-02 model; no fixture carries the shape)
+- [Phase 54.2]: 54.2-04: the denial, torn line and delta process test compares the verdict with the unfiltered stream's; the verdict half (Failed, not RateLimited) is the pre-existing monitor/verdict split filed as #384
+- [Phase 54.2]: 54.2-05: DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS is 120, the floor; every Rust replay survives at it and Plan 02's corpus max min_surviving_short_ms is 65,581 ms
+- [Phase 54.2]: 54.2-05: only Claude falls back to DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS; Antigravity, Codex and pi keep the 900 s single window
 
 ## Roadmap Evolution
 
@@ -1358,12 +1369,19 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.1 P02 | 15min | 2 tasks | 7 files |
 | Phase 54.1 P03 | 10m | 3 tasks | 2 files |
 | Phase 54.1 P05 | 8m | 2 tasks | 1 files |
+| Phase 54.2 P01 | 24min | 2 tasks | 4 files |
+| Phase 54.2 P02 | 4min | 2 tasks | 20 files |
+| Phase 54.2 P06 | 10min | 2 tasks | 7 files |
+| Phase 54.2 P07 | 12min | 1 tasks | 2 files |
+| Phase 54.2 P03 | 20min | 3 tasks | 1 files |
+| Phase 54.2 P04 | 13min | 3 tasks | 3 files |
+| Phase 54.2 P05 | 16 min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-11-30T20:36:17.681Z
-**Stopped at:** Phase 54.2 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.planning/phases/54.2-per-class-idle-budgets/54.2-CONTEXT.md
+**Last session:** 2026-12-01T04:14:07.542Z
+**Stopped at:** Phase 54.2 complete, ready to plan Phase 54.3
+**Resume file:** None
 
 ## Operator Next Steps
 

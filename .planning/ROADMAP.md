@@ -567,7 +567,7 @@ default, a Bash call's declared timeout plus a margin, a long budget while a sub
 MCP call is open), so a long tool call is not killed and a real hang is still killed at its class budget; then the 900 s
 stopgap default from #352 is lowered. Claude only: Antigravity's table is #353/#331, Codex and pi are #378, and tuning
 the 30-minute budget is #377 (operator, 2026-11-30).
-**Requirements**: GitHub issue #362 (operator 2026-11-29: its own phase after 54.1, before 55); #373
+**Requirements**: GitHub issue #362 (operator 2026-11-29: its own phase after 54.1, before 55); #373; #381 (operator 2026-11-30)
 **Success Criteria** (what must be TRUE):
 
   1. Running calls are tracked by `tool_use` id until their `tool_result`, subagent lines included; the budget in force
@@ -584,11 +584,25 @@ the 30-minute budget is #377 (operator, 2026-11-30).
      killed at it. `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` sets the short budget only. (#362)
   6. One live run on the built binary: a subagent Bash call silent past 120 s survives. (#362)
   7. The phase's completion commit passes through the Progress-row pre-commit hook end to end (54.1 D-13). (#373)
+  8. DevFlow's completion step flips the phase's Progress row to Complete before its completion commit, and the Progress-row hook accepts a verification commit but refuses a completion commit that leaves a passed phase's row stale, asserting on the refusal text. (#381)
 **Depends on:** Phase 54.1
-**Plans:** 0 plans
+**Plans:** 7/7 plans complete
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.2 to break down)
+**Wave 1**
+- [x] 54.2-01-PLAN.md — tracer: the budget in force judges each silence and every idle kill names its class; ceiling on declared values, short wind-down after close
+- [x] 54.2-02-PLAN.md — scrub tool and the 19 version-labelled replay fixtures, built over the whole corpus with value-shape leak checks and control expectations from an independent model
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 54.2-07-PLAN.md — question hold inside the one judgement with one post-gate window, and Antigravity's exact single window (split out of 54.2-01)
+- [x] 54.2-06-PLAN.md — #381: the Progress-row drop-in judges only the completion commit, and DevFlow's completion step runs GSD's Progress-row update first
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 54.2-03-PLAN.md — the full class rules: tool table, local_bash link, one background-list rule, attached-partway shapes, capped api_retry, compaction, unknown events, item caps
+- [x] 54.2-04-PLAN.md — `--include-partial-messages`: deltas are liveness, never captured, never hide an unparsed line, and classify the same; a line read before the kill decision counts
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 54.2-05-PLAN.md — fake-clock replays of every fixture and its control, Claude's default lowered to the replay value and pinned by both implementations, docs, and the D-15/D-16 close-out checks for the hook and binary that judge this run
 
 ### Phase 54.3: Agent notification at every stop point (INSERTED)
 
@@ -814,7 +828,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 53.1. Phase 53 remediation | 8/8 | Complete | 2026-11-21 |
 | 53.2. wsx/UDE first-use and dogfood remediation | 19/19 | Complete | 2026-11-23 |
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
-| 54.2. Per-class idle budgets | 0/0 | Not started | - |
+| 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 0/0 | Not started | - |
 | 54.4. Continual Jev calibration | 0/0 | Not started | - |
 

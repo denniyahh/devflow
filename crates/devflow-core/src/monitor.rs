@@ -17,9 +17,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+mod idle_budget;
+
+use idle_budget::{Budget, IdleBudgets, IdleKill, IdleTracker, Wake, judge_wake, next_wait};
 
 /// Errors produced by monitor operations.
 #[derive(Debug, thiserror::Error)]
@@ -52,19 +57,28 @@ pub enum MonitorError {
     NotReady(String),
 }
 
-/// The idle-timeout default in seconds for Claude and Antigravity, used when the
-/// agent's variable is unset or unparseable ([`idle_timeout_setting_for`]).
+/// The single-window idle-timeout default in seconds for an agent without
+/// budget classes, used when its variable is unset or unparseable
+/// ([`idle_timeout_setting_for`]). Claude has classes and its own default,
+/// [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
 ///
-/// Raised from the 120s floor to 900s as a stopgap for #352. A tool call inside a
-/// subagent writes nothing to the parent's stream; a 197s subagent Bash call was
-/// measured fully silent. The extension budget
-/// ([`MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN`]), then counted per stage, was spent by
-/// four such calls in the Phase 54 Code stage, and the next one was killed; it now
-/// resets on every line. Antigravity is silent for the
-/// whole of a tool call (201s for a 200s shell command, antigravity-cli 1.5.16) and
-/// opens no task, so it gets no extension at all. The floor itself is unchanged:
-/// a configured value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
+/// Antigravity is silent for the whole of a tool call (201s for a 200s shell
+/// command, antigravity-cli 1.5.16) and opens no task the monitor can read, so
+/// its one window must cover the longest tool call it makes (D-01). Codex and
+/// pi keep the value they had (#378). The floor is unchanged: a configured
+/// value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
+
+/// Claude's short budget in seconds when `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` is
+/// unset or unparseable: the budget for a silence while nothing longer is
+/// running (D-09, #362).
+///
+/// Set from the recorded streams, not chosen (D-12): it is the lowest short
+/// budget at which every committed replay fixture survives, and never below
+/// [`IDLE_TIMEOUT_FLOOR_SECS`]. The replays in `monitor::idle_budget::replay`
+/// pin it on the Rust side; Plan 02's independent model pins it in each
+/// fixture header's `min_surviving_short_ms`.
+pub const DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS: u64 = 120;
 
 /// The floor an idle timeout can never be configured below (D-02/D-04, 31-02).
 ///
@@ -112,16 +126,14 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 /// Because the default IS the floor, the value can only ever be raised.
 pub const IDLE_TIMEOUT_FLOOR_SECS: u64 = 120;
 
-/// How many consecutive idle windows the monitor will wait through while a
-/// background task is known to be outstanding, before treating the silence as
-/// a hang after all. The count resets on every stream line, so it bounds one
-/// continuous silence, not the stage's total (#352).
-///
-/// At the 120s floor this is a 20-minute ceiling that applies ONLY when the
-/// stream has told us work is in flight; a stage with no open task is still
-/// judged on the first window. The bound exists because an open task is not
-/// proof of progress — a wedged subagent never reports a terminal status, and
-/// an unbounded wait would turn a false kill into an immortal run.
+/// Formerly how many consecutive idle windows the monitor waited through while
+/// a background task was outstanding (#352). Nothing reads it now: per-class
+/// idle budgets replaced the counter (#362). The budget in force is chosen by
+/// what is open (a short budget with nothing open, a bounded one for a Bash
+/// call, an extended one of 1800 s for a subagent task or another tool call)
+/// and bounds one continuous silence, so a wedged subagent is still killed at a
+/// finite budget. Kept only because removing a `pub` item is a semver break.
+#[deprecated(note = "replaced by per-class idle budgets (#362); no longer read")]
 pub const MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN: u32 = 10;
 
 /// The environment variable that raises the idle timeout above its floor.
@@ -258,8 +270,11 @@ pub fn parse_idle_timeout_secs(raw: Option<String>) -> IdleTimeoutSetting {
 ///
 /// - Claude reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`, Antigravity
 ///   `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS`; neither reads the other's.
-/// - Unset or unparseable, either gets [`DEFAULT_IDLE_TIMEOUT_SECS`] rather
-///   than the floor (#352).
+/// - Claude's variable sets the short budget only: the budget for a silence
+///   while nothing longer is running. The other classes are fixed (#362, D-09).
+///   Unset or unparseable, it gets [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
+/// - Antigravity's variable sets its one window (D-01). Unset or unparseable,
+///   it gets [`DEFAULT_IDLE_TIMEOUT_SECS`], as does every other agent.
 ///
 /// Both literals are spelled out here so `doc_check` keeps every variable
 /// visible to the operator-doc parity gate (same rule as the single-variable
@@ -275,7 +290,11 @@ pub fn idle_timeout_setting_for(agent: AgentKind) -> IdleTimeoutSetting {
         IdleTimeoutResolution::Default | IdleTimeoutResolution::Unparseable { .. }
     );
     if unchosen {
-        setting.timeout = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
+        let default = match agent {
+            AgentKind::Claude => DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS,
+            _ => DEFAULT_IDLE_TIMEOUT_SECS,
+        };
+        setting.timeout = Duration::from_secs(default);
     }
     setting
 }
@@ -421,6 +440,9 @@ pub struct CloseRule {
     /// [`Default`] keeps the Claude predicate so every pre-existing
     /// construction site is unchanged.
     marker_predicate: fn(&serde_json::Value) -> bool,
+    /// The open calls and tasks that choose the idle budget in force (#362),
+    /// fed the same parsed event as the close rule (D-03: one parse).
+    idle: Option<IdleTracker>,
 }
 
 impl Default for CloseRule {
@@ -448,6 +470,12 @@ impl CloseRule {
     /// to the marker predicate. This is STATED, not silently inherited: it is a
     /// documented property of the Antigravity transport, asserted by the
     /// close-rule tests (close_rule_antigravity_*).
+    ///
+    /// For the same reason the idle class tracker (#362) is built for Claude
+    /// only: the calls and tasks it reads are `type`-keyed Claude events, so
+    /// every other agent keeps the one idle window ([`CloseRule::budget_in_force`]
+    /// returns the single-window budget) and its lines are never read for
+    /// budgets (D-01).
     pub fn for_agent(agent: AgentKind) -> Self {
         let marker_predicate = match agent {
             AgentKind::Antigravity => {
@@ -455,16 +483,28 @@ impl CloseRule {
             }
             _ => crate::agent_result::event_is_top_level_result_marker,
         };
+        let idle = match agent {
+            AgentKind::Claude => Some(IdleTracker::default()),
+            _ => None,
+        };
         Self {
             marker_seen: false,
             background_tasks: BackgroundTaskState::NeverAnnounced,
             open_tasks: std::collections::HashSet::new(),
             marker_predicate,
+            idle,
         }
     }
 
     /// Fold one raw stdout line into the rule.
     pub fn observe(&mut self, line: &str) {
+        self.observe_at(line, Duration::ZERO);
+    }
+
+    /// Fold one raw stdout line, seen at offset `at` from the start of the
+    /// stream, into the rule and its idle tracker. A line that is not JSON
+    /// changes no tracked state.
+    pub(crate) fn observe_at(&mut self, line: &str, at: Duration) {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
             return;
         };
@@ -489,6 +529,22 @@ impl CloseRule {
         }
 
         self.observe_task_event(&event);
+        if let Some(idle) = &mut self.idle {
+            idle.observe(&event, at);
+        }
+    }
+
+    /// The idle budget in force for what is open now, or the one window when
+    /// the rule tracks nothing (D-01).
+    pub(crate) fn budget_in_force(&self, budgets: &IdleBudgets) -> Budget {
+        match &self.idle {
+            Some(idle) => idle.budget_in_force(budgets),
+            None => Budget {
+                class: idle_budget::BudgetClass::SingleWindow,
+                limit: budgets.short,
+                item: None,
+            },
+        }
     }
 
     /// Fold the per-task event vocabulary the CLI actually emits into
@@ -770,6 +826,85 @@ fn tee_to_capture(capture: &SharedCapture, line: &str) {
     }
 }
 
+/// Whether `line` is a Claude partial-message line (D-11, #362): it parses as
+/// a JSON object whose top-level `type` is the string `stream_event`.
+///
+/// This is the one exception to the reader's tee-verbatim rule: such a line is
+/// liveness but is kept out of the capture, because the final assistant
+/// message carries the same text whole. The decision is made on the parsed
+/// value, never on a substring of the raw line, so an escaped spelling of the
+/// type is still recognised. Everything else stays teed: a torn line that does
+/// not parse, a line naming `stream_event` below the top level, and every line
+/// of any other agent (decided before any parse). [`CaptureFilter`] also tees
+/// the first partial message after a line that did not parse.
+pub(crate) fn is_partial_message_line(agent: AgentKind, line: &str) -> bool {
+    if agent != AgentKind::Claude {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
+        event.get("type").and_then(serde_json::Value::as_str) == Some("stream_event")
+    })
+}
+
+/// Decides which reader lines reach the capture (D-11, review #10). Shared by
+/// the stage reader and the delivery canary's reader, so every DevFlow-written
+/// Claude capture follows one rule.
+///
+/// It drops only a Claude partial message ([`is_partial_message_line`]) that
+/// follows a teed line which parsed, and never rewrites a line. The first
+/// partial message after a line that did not parse is teed:
+/// `agent_result::classify_capture_denial` lets an unparsed line after the last
+/// parsed event outrank a quota denial, and the stream did go on past that
+/// line, so dropping the delta would invent a torn tail the unfiltered stream
+/// did not have.
+pub(crate) struct CaptureFilter {
+    agent: AgentKind,
+    last_teed_parsed: bool,
+}
+
+impl CaptureFilter {
+    pub(crate) fn new(agent: AgentKind) -> Self {
+        Self {
+            agent,
+            last_teed_parsed: true,
+        }
+    }
+
+    /// Whether `line` goes to the capture. Any agent but Claude keeps every
+    /// line without a parse.
+    pub(crate) fn keep(&mut self, line: &str) -> bool {
+        if self.agent != AgentKind::Claude {
+            return true;
+        }
+        if self.last_teed_parsed && is_partial_message_line(self.agent, line) {
+            return false;
+        }
+        self.last_teed_parsed = serde_json::from_str::<serde_json::Value>(line).is_ok();
+        true
+    }
+}
+
+/// Whether a wake must wait for a line the reader has read but the loop has
+/// not received yet (review #9): the barrier between the reader and the loop,
+/// so a line received before the kill decision counts.
+///
+/// The reader counts a line before it tees or sends it, so a line read just
+/// before the deadline and still on its way (a slow tee, a reader descheduled
+/// before its send) holds the wake once, and `held_for` records which read
+/// count held, so a hold never repeats for the same line and the wait stays
+/// bounded (D-08).
+fn undelivered_line_holds_the_wake(
+    lines_read: u64,
+    lines_received: u64,
+    held_for: &mut Option<u64>,
+) -> bool {
+    if lines_read > lines_received && *held_for != Some(lines_read) {
+        *held_for = Some(lines_read);
+        return true;
+    }
+    false
+}
+
 /// Drive a `stream-json` child's two pipes until its stream is over.
 ///
 /// Agent-aware transport (round-3): the first turn is written via
@@ -811,7 +946,7 @@ fn drive_stream_io(
     prompt: &str,
     idle_timeout: Duration,
     question_hold: Option<QuestionHold<'_>>,
-    on_idle_timeout: impl FnOnce(),
+    on_idle_timeout: impl FnOnce(&IdleKill),
 ) -> Result<StreamThreads, MonitorError> {
     let mut child_stdin = child
         .stdin
@@ -844,6 +979,10 @@ fn drive_stream_io(
     let (event_tx, event_rx) = mpsc::channel::<StreamEvent>();
     let reader_tx = event_tx.clone();
     let reader_capture = Arc::clone(&capture);
+    // Lines the reader has read, counted before the tee and the send, so a
+    // wake can tell a line still on its way from a real silence (review #9).
+    let lines_read = Arc::new(AtomicU64::new(0));
+    let reader_lines_read = Arc::clone(&lines_read);
     let reader = std::thread::spawn(move || {
         // `read_until` + `from_utf8_lossy`, NOT `BufRead::lines()` (peer review
         // 2026-08-03, CRITICAL). `lines()` yields `Err(InvalidData)` on a single
@@ -859,6 +998,7 @@ fn drive_stream_io(
         let mut reader_buf = BufReader::new(child_stdout);
         let mut raw = Vec::new();
         let mut forwarding = true;
+        let mut filter = CaptureFilter::new(agent);
         loop {
             raw.clear();
             match reader_buf.read_until(b'\n', &mut raw) {
@@ -869,6 +1009,7 @@ fn drive_stream_io(
                     break;
                 }
             }
+            reader_lines_read.fetch_add(1, Ordering::Release);
             while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
                 raw.pop();
             }
@@ -876,7 +1017,13 @@ fn drive_stream_io(
             // Tee VERBATIM before any interpretation: the whole Layer 1
             // cascade reads this file, and a line the close rule ignores
             // (unparseable noise, interleaved prose) must still reach it.
-            tee_to_capture(&reader_capture, &line);
+            // The one exception is a Claude partial message (D-11): it is
+            // redundant with the final assistant message, which still arrives
+            // whole, so `CaptureFilter` keeps it out. It is still sent below,
+            // because it is liveness.
+            if filter.keep(&line) {
+                tee_to_capture(&reader_capture, &line);
+            }
             // A failed send means the loop below has ended. Keep reading:
             // the agent's last buffered lines still reach the capture, and
             // the pipe's read end stays open and drained, so a leftover
@@ -905,24 +1052,45 @@ fn drive_stream_io(
     // by feeding it lines, with no child process per case.
     let mut rule = CloseRule::for_agent(agent);
     let mut close_signalled = false;
-    let mut idle_extensions: u32 = 0;
+    // `idle_timeout` is the short budget for Claude and the one window for
+    // other agents; every class budget is computed from it (#362).
+    let budgets = IdleBudgets::new(idle_timeout);
+    let stream_started = Instant::now();
     let mut silence_started = Instant::now();
+    let mut wait = next_wait(&rule.budget_in_force(&budgets), &budgets, close_signalled);
+    // The question gate the last wake held for, so the wake that first sees
+    // it gone gives one fresh window (review #8); any line clears it.
+    let mut held_gate: Option<String> = None;
+    // Lines this loop has received, and the read count that last held a wake.
+    let mut lines_received: u64 = 0;
+    let mut held_for_read: Option<u64> = None;
 
     loop {
-        match event_rx.recv_timeout(idle_timeout) {
+        match event_rx.recv_timeout(wait) {
             Ok(StreamEvent::Line(line)) => {
+                lines_received += 1;
+                // A line ends the silence, so each budget bounds one continuous
+                // silence, never the stage's total (#352, D-08). The evidence
+                // of a long silence that survived is logged once, with the
+                // budget that was in force through it.
+                let silence = silence_started.elapsed();
+                if silence > budgets.short {
+                    let budget_before = rule.budget_in_force(&budgets);
+                    info!(
+                        "the stream resumed after a long silence: {}",
+                        budget_before.describe(silence, stream_started.elapsed())
+                    );
+                }
                 silence_started = Instant::now();
-                // A line ends the silence, so the extension cap bounds one
-                // continuous silence, never the stage's total (#352).
-                idle_extensions = 0;
-                if close_signalled {
-                    continue;
+                held_gate = None;
+                if !close_signalled {
+                    rule.observe_at(&line, stream_started.elapsed());
+                    if rule.should_close() {
+                        let _ = close_tx.send(());
+                        close_signalled = true;
+                    }
                 }
-                rule.observe(&line);
-                if rule.should_close() {
-                    let _ = close_tx.send(());
-                    close_signalled = true;
-                }
+                wait = next_wait(&rule.budget_in_force(&budgets), &budgets, close_signalled);
             }
             Ok(StreamEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(StreamEvent::AgentExited) => {
@@ -949,10 +1117,24 @@ fn drive_stream_io(
                 // will not exit, via `terminate_and_verify`.
                 if close_signalled {
                     info!(
-                        "no output for {idle_timeout:?} after the close rule released stdin; \
+                        "no output for {wait:?} after the close rule released stdin; \
                          the stage already reported — proceeding to reap, NOT recording a timeout"
                     );
                     break;
+                }
+                // A line received before the kill decision counts (review #9):
+                // one the reader has read and not yet delivered is waited for
+                // once, never twice for the same line.
+                if undelivered_line_holds_the_wake(
+                    lines_read.load(Ordering::Acquire),
+                    lines_received,
+                    &mut held_for_read,
+                ) {
+                    info!(
+                        "a line was read before the deadline and is still on its way; \
+                         waiting for it before judging the silence"
+                    );
+                    continue;
                 }
                 // No outer wall-clock bound exists anywhere in this loop, and
                 // none may be added (D-03). `recv_timeout` measures the gap
@@ -979,55 +1161,64 @@ fn drive_stream_io(
                 // is never silent for long: codex's call ends at its hold cap
                 // and its re-call writes lines, and claude streams
                 // `tool_progress` lines while a call is held. So an open
-                // question holds the window only for a bounded CONTINUOUS
-                // silence, never for the gate's age; past the bound, or once the
-                // gate is gone, the checks below apply as before.
-                if let Some(hold) = &question_hold
-                    && let Some(gate_id) = hold.open_gate_id()
+                // question holds the silence only up to its bound, inside the
+                // one judgement below (D-05). The gate file is read here, at a
+                // wake, never per line.
+                //
+                // Every other silence is judged by the budget in force for what
+                // is open: a subagent task or a tool call without its result
+                // sets its class budget, and nothing open is the short budget.
+                // Every budget is finite, because an open task is not proof of
+                // progress: a subagent that wedges leaves its task open forever,
+                // and an unbounded wait would trade a false kill for an immortal
+                // run, the failure this project already knows by name.
+                let gate = question_hold
+                    .as_ref()
+                    .and_then(|hold| hold.open_gate_id().map(|id| (id, hold.bound)));
+                let budget = rule.budget_in_force(&budgets);
+                // A gate that closed after a held wake gives one fresh window
+                // from this wake, so an answer that lands just before a wake is
+                // not killed at once (review #8). The single window keeps its
+                // arithmetic exactly (D-01).
+                if gate.is_none()
+                    && budget.class != idle_budget::BudgetClass::SingleWindow
+                    && let Some(id) = held_gate.take()
                 {
-                    let silence = silence_started.elapsed();
-                    if silence < hold.bound {
-                        info!(
-                            "no output for {idle_timeout:?}, but question gate {gate_id} is open \
-                             — holding the idle window ({}s of {}s)",
-                            silence.as_secs(),
-                            hold.bound.as_secs()
-                        );
-                        continue;
-                    }
-                    warn!(
-                        "the agent has been silent {}s with question gate {gate_id} open, past \
-                         the question bound of {}s — treating as a hang",
-                        silence.as_secs(),
-                        hold.bound.as_secs()
-                    );
-                }
-                // So consult the task state before firing. While work is known
-                // to be outstanding, silence is expected and this arm extends
-                // instead of killing. The extension is BOUNDED — a subagent
-                // that wedges leaves its task open forever, so an unbounded
-                // wait would trade a false kill for an immortal run, which is
-                // the failure this project already knows by name.
-                if rule.has_open_background_tasks()
-                    && idle_extensions < MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN
-                {
-                    idle_extensions += 1;
                     info!(
-                        "no output for {idle_timeout:?}, but background work is still \
-                         outstanding — extending ({idle_extensions}/\
-                         {MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN}) instead of recording a timeout"
+                        "question gate {id} closed since the last wake; the silence restarts \
+                         with one fresh {}s window",
+                        budget.limit.as_secs()
                     );
+                    silence_started = Instant::now();
+                    wait = budget.limit;
                     continue;
                 }
-                if rule.has_open_background_tasks() {
-                    warn!(
-                        "background work still outstanding after \
-                         {MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN} idle extensions \
-                         ({idle_timeout:?} each) — treating as a hang, not as progress"
-                    );
+                held_gate = None;
+                let silence = silence_started.elapsed();
+                match judge_wake(
+                    &budget,
+                    gate.as_ref().map(|(id, bound)| (id.as_str(), *bound)),
+                    silence,
+                    stream_started.elapsed(),
+                ) {
+                    Wake::Wait(remaining) => {
+                        if let Some((gate_id, bound)) = &gate {
+                            info!(
+                                "no output for {wait:?}, but question gate {gate_id} is open \
+                                 — holding the idle window ({}s of {}s)",
+                                silence.as_secs(),
+                                bound.as_secs()
+                            );
+                            held_gate = Some(gate_id.clone());
+                        }
+                        wait = remaining;
+                    }
+                    Wake::Kill(kill) => {
+                        warn!("idle timeout: {}", kill.text());
+                        on_idle_timeout(&kill);
+                        break;
+                    }
                 }
-                on_idle_timeout();
-                break;
             }
         }
     }
@@ -1223,10 +1414,17 @@ pub fn run_stage(
         ) => {
             let idle = *idle_timeout;
             let hold = QuestionHold::for_spec(&spec);
-            let driven =
-                drive_stream_io(&mut child, capture, spec.agent, prompt, idle, hold, || {
-                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, idle);
-                });
+            let driven = drive_stream_io(
+                &mut child,
+                capture,
+                spec.agent,
+                prompt,
+                idle,
+                hold,
+                |kill| {
+                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                },
+            );
             match driven {
                 Ok(threads) => Some(threads),
                 Err(err) => {
@@ -1406,8 +1604,10 @@ fn abandon_agent(child: &mut std::process::Child) {
 /// Claude's stream cadence (a fixed 30.00s `tool_progress` keepalive). The
 /// per-agent resolution is explicit, not inherited (round-3 D-08):
 /// [`idle_timeout_setting_for`] reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` for
-/// Claude and `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` for Antigravity, each
-/// with [`DEFAULT_IDLE_TIMEOUT_SECS`] when unset (#352).
+/// Claude and `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` for Antigravity. For
+/// Claude it is the short budget, and `kill` names the class in force (short,
+/// bounded, extended or question hold), its budget, the silence and the open
+/// item (#362); Antigravity keeps one window (D-01).
 ///
 /// Every step is best-effort and none can abort the sequence. A failure to
 /// enumerate, write, or log must still leave the child terminated and the
@@ -1418,10 +1618,11 @@ fn fire_idle_timeout(
     phase: PhaseId,
     workdir: &Path,
     child_pid: u32,
-    idle: Duration,
+    kill: &IdleKill,
 ) {
-    let idle_secs = idle.as_secs();
-    warn!("idle timeout: no output from the supervised child for {idle_secs}s");
+    let idle_secs = kill.silence.as_secs();
+    let kill_text = kill.text();
+    warn!("idle timeout: no output for {idle_secs}s ({kill_text})");
 
     // 0. Ask WHY the stream went quiet before recording a verdict about the
     //    silence. A quota denial silences the agent — it has nothing left to
@@ -1488,17 +1689,10 @@ fn fire_idle_timeout(
 
     // 2. Write, flush, fsync. This completing is the ONLY thing that stops
     //    Layer 2 from later scoring partial commits as Success.
-    let write_error = write_idle_timeout_record(
-        project_root,
-        phase,
-        idle_secs,
-        child_pid,
-        &commits,
-        cause,
-        torn,
-    )
-    .err()
-    .map(|err| err.to_string());
+    let write_error =
+        write_idle_timeout_record(project_root, phase, kill, child_pid, &commits, cause, torn)
+            .err()
+            .map(|err| err.to_string());
     if let Some(err) = &write_error {
         warn!("idle timeout: could not persist the verdict: {err}");
     }
@@ -1515,7 +1709,7 @@ fn fire_idle_timeout(
         })
         .collect();
     let mut entry = format!(
-        "[idle-timeout] no output for {idle_secs}s; terminated agent pid {child_pid} \
+        "[idle-timeout] no output for {idle_secs}s ({kill_text}); terminated agent pid {child_pid} \
          (verified dead: {terminated}). {} commit(s) on the phase branch, NONE rolled back{}{}",
         named.len(),
         if named.is_empty() {
@@ -1627,10 +1821,15 @@ fn enumerate_phase_commits(
 ///
 /// Serializes [`IdleTimeoutRecordOnDisk`], the same type the reader parses, so
 /// the cause keys (D-15) cannot drift between the two directions.
+///
+/// The published `idle_secs` keeps its pre-54.2 meaning, the window in force:
+/// it is the budget in force at the kill, never the measured silence, so it is
+/// exact and free of scheduling jitter. The silence goes in `silence_secs`,
+/// beside the class, the budget and the open item (D-10).
 fn write_idle_timeout_record(
     project_root: &Path,
     phase: PhaseId,
-    idle_secs: u64,
+    kill: &IdleKill,
     child_pid: u32,
     commits: &[IdleTimeoutCommit],
     cause: IdleTimeoutCause,
@@ -1640,7 +1839,7 @@ fn write_idle_timeout_record(
         status: crate::agent_result::AgentStatus::IdleTimeout
             .as_wire_str()
             .to_string(),
-        idle_secs,
+        idle_secs: kill.budget.as_secs(),
         agent_pid: child_pid,
         written_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1650,6 +1849,10 @@ fn write_idle_timeout_record(
     };
     let mut on_disk = IdleTimeoutRecordOnDisk::new(record, cause);
     on_disk.capture_torn_final_line = capture_torn_final_line;
+    on_disk.budget_class = Some(kill.class.key().to_string());
+    on_disk.budget_secs = Some(kill.budget.as_secs());
+    on_disk.silence_secs = Some(kill.silence.as_secs());
+    on_disk.open_item = Some(kill.open_text());
     let json = serde_json::to_string(&on_disk)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
@@ -1972,11 +2175,12 @@ mod tests {
     // for backgrounded shells — with `task_type: "local_bash"`, not `local_agent` —
     // while sub-agent dispatch emits the per-task vocabulary (`task_started` with
     // `task_type: "local_agent"`, then `task_updated`/`task_notification`) and zero
-    // `background_tasks_changed`. `bg_tasks_line` below therefore reproduces a
-    // combination the current CLI never produces: `local_agent` inside
-    // `background_tasks_changed` was a Phase 30 behavior. It is kept as the legacy
-    // drain shape; the current per-task vocabulary is covered by the `REAL_TASK_*`
-    // constants and `observe_task_event`.
+    // `background_tasks_changed`. `bg_tasks_line` below reproduced a combination
+    // 2.1.228 never produced: `local_agent` inside `background_tasks_changed` was a
+    // Phase 30 behavior. Claude 2.1.332 lists `local_agent` there again (54.2 trial
+    // t3, a backgrounded subagent), so the shape is current as well as legacy; the
+    // per-task vocabulary is covered by the `REAL_TASK_*` constants and
+    // `observe_task_event`.
 
     const INIT_LINE: &str = r#"{"type":"system","subtype":"init","cwd":"/tmp/work","session_id":"s-1","tools":["Task","Bash"],"uuid":"u-init"}"#;
 
@@ -2795,6 +2999,60 @@ exit 0
         );
     }
 
+    /// A Claude stage silent with nothing open is killed at its short budget,
+    /// and the kill names the class, the budget, the silence and `nothing open`
+    /// in the record and in the gate reason (D-10).
+    #[test]
+    fn a_short_class_kill_records_nothing_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(55);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            Duration::from_secs(1),
+            "sh",
+            &["-c".to_string(), silent_stub(false)],
+            &[],
+            AgentKind::Claude,
+        );
+
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect("a silence with nothing open must be recorded as an idle timeout");
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("record must parse");
+        let key = |name: &str| {
+            record
+                .get(name)
+                .unwrap_or_else(|| panic!("record has no {name:?} key: {raw}"))
+                .clone()
+        };
+        assert_eq!(key("budget_class"), "short", "{raw}");
+        assert_eq!(key("budget_secs").as_u64(), Some(1), "{raw}");
+        assert_eq!(key("idle_secs").as_u64(), Some(1), "{raw}");
+        let silence_secs = key("silence_secs")
+            .as_u64()
+            .unwrap_or_else(|| panic!("silence_secs is not a number: {raw}"));
+        assert!(silence_secs >= 1, "{raw}");
+        assert_eq!(key("open_item"), "nothing open", "{raw}");
+
+        let reason = crate::agent_result::evaluate_layer1(root, phase)
+            .expect("Layer 1 must decide a timed-out run")
+            .reason
+            .expect("an idle timeout carries a reason");
+        assert!(
+            reason.starts_with("idle timeout (short budget 1s)"),
+            "reason: {reason}"
+        );
+        assert!(
+            reason.contains("under the short budget of 1s (nothing open)"),
+            "reason: {reason}"
+        );
+    }
+
     /// The idle window used by the extension-budget tests: short, so a test
     /// can spend more extensions than the cap allows in a few seconds.
     const SHORT_IDLE_WINDOW: Duration = Duration::from_millis(200);
@@ -2850,21 +3108,6 @@ exit 0
             !crate::agent_result::idle_timeout_path(root, phase).exists(),
             "separate silences, each under the extension cap, were added up into an \
              idle-timeout kill: the extension count was not reset when a line arrived"
-        );
-    }
-
-    /// Control for the reset: one continuous silence past the cap, with the
-    /// task still open, must still be recorded as a hang.
-    #[test]
-    fn one_continuous_silence_past_the_extension_cap_is_still_a_hang() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let phase = PhaseId::new(54);
-        supervise_with_short_window(root, phase, separated_silences_stub(1, "3"));
-        assert!(
-            crate::agent_result::idle_timeout_path(root, phase).exists(),
-            "a single silence of 15 idle windows with a task open was not recorded as \
-             a hang: the extension cap no longer bounds a continuous silence"
         );
     }
 
@@ -3052,6 +3295,72 @@ exit 0
             crate::agent_result::idle_timeout_path(&root, phase).exists(),
             "the silence after the question's gate closed was not counted as idle"
         );
+    }
+
+    /// Review #8: a gate that closes after a held wake and before the next one
+    /// gives the stage one fresh window from the wake that sees it gone. Here
+    /// the 2 s wake holds, the gate closes at 3 s, the 4 s wake restarts the
+    /// silence, and the stub's 5 s line lands before the 6 s judgement.
+    #[test]
+    fn a_question_gate_closed_between_wakes_gets_one_fresh_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let phase = PhaseId::new(65);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let (gate_id, registration) = open_code_question_gate(&root, phase);
+        let closer = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(3));
+                crate::gates::Gates::close_if_current(&root, phase, Stage::Code, &gate_id)
+                    .expect("the question gate closes");
+                registration.finish();
+            }
+        });
+        let final_line = "FINAL-LINE-AFTER-THE-GRACE";
+
+        let code = supervise_with_question_wait(
+            &root,
+            phase,
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            quiet_stub(5, final_line),
+        );
+        closer.join().expect("the closer thread");
+
+        assert_eq!(
+            code, 0,
+            "the stub was killed after its question gate closed"
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(&root, phase).exists(),
+            "the wake that first saw the closed gate killed the stage with no fresh window"
+        );
+        let capture =
+            std::fs::read_to_string(crate::agent_result::stdout_path(&root, phase)).unwrap();
+        assert!(
+            capture.contains(final_line),
+            "the stub's final line is missing: {capture}"
+        );
+    }
+
+    /// A non-JSON line resets the window but changes no tracked state.
+    #[test]
+    fn a_line_that_is_not_json_changes_no_budget() {
+        let mut rule = CloseRule::for_agent(AgentKind::Claude);
+        rule.observe(
+            r#"{"type":"system","subtype":"task_started","task_id":"a5c0bae42941134b0","tool_use_id":"toolu_1","task_type":"local_agent"}"#,
+        );
+        rule.observe("not json at all");
+        let budget = rule.budget_in_force(&IdleBudgets::new(Duration::from_secs(120)));
+        assert_eq!(
+            budget.class,
+            idle_budget::BudgetClass::Extended,
+            "{budget:?}"
+        );
+        let item = budget.item.expect("the open task is still named");
+        assert_eq!(item.label, "task local_agent");
+        assert_eq!(item.id.as_deref(), Some("a5c0bae42941134b0"));
     }
 
     /// Peer review 2026-08-03, CRITICAL: `BufRead::lines()` yields
@@ -3556,6 +3865,20 @@ kill -9 $$
         assert!(!exact.clamped());
     }
 
+    /// A configured value of exactly the floor is in force as configured: no
+    /// clamp, and so no notice (edge #362-5 adjacency; 119 is clamped above).
+    #[test]
+    fn a_value_at_the_floor_is_accepted_unclamped() {
+        let setting = parse_idle_timeout_secs(Some("120".to_string()));
+        assert_eq!(
+            setting.timeout,
+            Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS)
+        );
+        assert_eq!(setting.resolution, IdleTimeoutResolution::Configured);
+        assert!(!setting.clamped());
+        assert_eq!(setting.notice(), None);
+    }
+
     /// Absent, empty, and unparseable all resolve to the floor. The three are
     /// NOT equivalent in loudness: nothing configured is silent, a typo is not.
     #[test]
@@ -3970,6 +4293,65 @@ sleep 120
         );
     }
 
+    /// D-01: an Antigravity stream carries no item vocabulary, so its rule
+    /// keeps the one idle window whatever it emits.
+    #[test]
+    fn an_antigravity_close_rule_keeps_its_single_window() {
+        let mut rule = CloseRule::for_agent(AgentKind::Antigravity);
+        rule.observe(ANTG_INIT_LINE);
+        rule.observe(ANTG_STEP_LINE);
+        let budget = rule.budget_in_force(&IdleBudgets::new(Duration::from_secs(900)));
+        assert_eq!(
+            budget.class,
+            idle_budget::BudgetClass::SingleWindow,
+            "{budget:?}"
+        );
+        assert_eq!(budget.limit, Duration::from_secs(900), "{budget:?}");
+        assert_eq!(budget.item, None, "{budget:?}");
+    }
+
+    #[test]
+    fn an_antigravity_silence_past_its_window_is_killed_as_a_single_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(66);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let script = format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{ANTG_INIT_LINE}'
+sleep 3
+printf '%s\n' '{ANTG_RESULT_MARKER_LINE}'
+exit 0
+"#
+        );
+
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            Duration::from_secs(1),
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Antigravity,
+        );
+
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect("an Antigravity silence past its window must be recorded as an idle timeout");
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("record must parse");
+        let key = |name: &str| {
+            record
+                .get(name)
+                .unwrap_or_else(|| panic!("record has no {name:?} key: {raw}"))
+                .clone()
+        };
+        assert_eq!(key("budget_class"), "single_window", "{raw}");
+        assert_eq!(key("open_item"), "nothing open", "{raw}");
+    }
+
     /// B1: for Antigravity the `type:"system"` background-task/open-task drain
     /// arms are VACUOUSLY satisfied — the CLI never emits a `type` key at all
     /// — stated here, not silently inherited. The rule reduces to the marker
@@ -4005,7 +4387,8 @@ sleep 120
         static ENV_MUTEX: Mutex<()> = Mutex::new(());
         let _lock = ENV_MUTEX.lock().unwrap();
 
-        // Baseline: nothing set -> both agents get the 900s default.
+        // Baseline: nothing set -> Claude gets its replay-derived short
+        // budget, Antigravity its 900s single window (D-01, D-12).
         unsafe {
             std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
             std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
@@ -4014,7 +4397,7 @@ sleep 120
         let antg_default = idle_timeout_setting_for(AgentKind::Antigravity);
         assert_eq!(
             claude_default.timeout,
-            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+            Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
             antg_default.timeout,
@@ -4047,7 +4430,7 @@ sleep 120
         );
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Claude).timeout,
-            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+            Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS),
             "Antigravity's variable must not move Claude"
         );
 
@@ -4058,13 +4441,13 @@ sleep 120
         }
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Claude).timeout,
-            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+            Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Antigravity).timeout,
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
-        // A configured value below the default but at the floor still holds.
+        // A configured value at the floor holds.
         unsafe {
             std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "120");
         }
@@ -5743,5 +6126,304 @@ exit 0
         );
         assert_one_reader_bound(&fixture.root, STAGE_PHASE, STOPPED_HELD_STDOUT_TEST);
         drop(run.group);
+    }
+
+    /// A real `stream_event` line (trial t17, CLI 2.1.332, text replaced).
+    const STREAM_EVENT_LINE: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-1"}"#;
+
+    #[test]
+    fn a_parsed_claude_stream_event_line_is_a_partial_message() {
+        assert!(is_partial_message_line(
+            AgentKind::Claude,
+            STREAM_EVENT_LINE
+        ));
+    }
+
+    /// The decision is made on the parsed value, never on a substring: a type
+    /// spelled with a JSON unicode escape for its underscore is the same type.
+    #[test]
+    fn a_stream_event_type_written_with_a_unicode_escape_is_a_partial_message() {
+        let escaped = r#"{"type":"stream\u005fevent","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-1"}"#;
+        assert!(
+            !escaped.contains("stream_event"),
+            "the escape must reach serde_json unchanged, or this test duplicates the plain one"
+        );
+        assert!(is_partial_message_line(AgentKind::Claude, escaped));
+    }
+
+    #[test]
+    fn a_torn_stream_event_line_is_not_a_partial_message() {
+        assert!(!is_partial_message_line(
+            AgentKind::Claude,
+            r#"{"type":"stream_event","event":{"ty"#
+        ));
+    }
+
+    #[test]
+    fn a_line_naming_stream_event_below_the_top_level_is_not_a_partial_message() {
+        assert!(!is_partial_message_line(
+            AgentKind::Claude,
+            r#"{"type":"assistant","note":{"type":"stream_event"}}"#
+        ));
+    }
+
+    #[test]
+    fn an_antigravity_stream_event_line_is_not_a_partial_message() {
+        assert!(!is_partial_message_line(
+            AgentKind::Antigravity,
+            STREAM_EVENT_LINE
+        ));
+    }
+
+    #[test]
+    fn a_delta_after_a_parsed_line_is_not_teed() {
+        let mut filter = CaptureFilter::new(AgentKind::Claude);
+        assert!(filter.keep(INIT_LINE), "a parsed init line is teed");
+        assert!(
+            !filter.keep(STREAM_EVENT_LINE),
+            "a partial message after a parsed line stays out of the capture"
+        );
+    }
+
+    /// The stream went on past an unparsed line, so the first delta after it
+    /// is teed: dropping it would make the unparsed line the torn tail.
+    #[test]
+    fn the_first_delta_after_a_line_that_did_not_parse_is_teed() {
+        let mut filter = CaptureFilter::new(AgentKind::Claude);
+        assert!(filter.keep(INIT_LINE));
+        assert!(filter.keep(r#"{"type":"res"#), "an unparsed line is teed");
+        assert!(
+            filter.keep(STREAM_EVENT_LINE),
+            "the first delta after an unparsed line is teed"
+        );
+        assert!(
+            !filter.keep(STREAM_EVENT_LINE),
+            "the delta after a teed parsed delta is dropped"
+        );
+    }
+
+    #[test]
+    fn an_antigravity_filter_keeps_every_line() {
+        let mut filter = CaptureFilter::new(AgentKind::Antigravity);
+        assert!(filter.keep(INIT_LINE));
+        assert!(filter.keep(STREAM_EVENT_LINE));
+    }
+
+    /// The top-level `type` of each capture line that parses.
+    fn capture_line_types(root: &Path, phase: PhaseId) -> (String, Vec<String>) {
+        let capture = std::fs::read_to_string(crate::agent_result::stdout_path(root, phase))
+            .expect("the stage wrote a capture");
+        let types = capture
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|event| event.get("type")?.as_str().map(str::to_string))
+            .collect();
+        (capture, types)
+    }
+
+    /// Run `script` as a Claude stream stage under `window`.
+    fn supervise_claude_stub(root: &Path, phase: PhaseId, window: Duration, script: String) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            window,
+            "sh",
+            &["-c".to_string(), script],
+            &[],
+            AgentKind::Claude,
+        );
+    }
+
+    /// A Claude stub that prints INIT_LINE, then `body`, then RESULT_WITH_MARKER.
+    fn claude_stub_around(body: &str) -> String {
+        format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{INIT_LINE}'
+{body}
+printf '%s\n' '{RESULT_WITH_MARKER}'
+exit 0
+"#
+        )
+    }
+
+    /// The window the two liveness tests run under: a gap needs 0.8 s of
+    /// scheduler delay to cross it, under parallel nextest or in the container.
+    const PARTIAL_MESSAGE_WINDOW: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn stream_event_lines_are_liveness_but_not_captured() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(61);
+        let deltas = format!(
+            "i=0\nwhile [ \"$i\" -lt 15 ]; do printf '%s\\n' '{STREAM_EVENT_LINE}'; sleep 0.2; i=$((i+1)); done"
+        );
+        supervise_claude_stub(
+            root,
+            phase,
+            PARTIAL_MESSAGE_WINDOW,
+            claude_stub_around(&deltas),
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "three seconds of partial messages were read as silence"
+        );
+        let (capture, types) = capture_line_types(root, phase);
+        assert!(capture.lines().any(|l| l == INIT_LINE), "{capture}");
+        assert!(
+            capture.lines().any(|l| l == RESULT_WITH_MARKER),
+            "{capture}"
+        );
+        assert!(
+            !types.iter().any(|t| t == "stream_event"),
+            "a partial message reached the capture: {capture}"
+        );
+    }
+
+    /// Negative control for the test above: the same three seconds with no
+    /// partial messages is a silence three windows long and is killed.
+    #[test]
+    fn the_same_silence_without_stream_event_lines_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(62);
+        supervise_claude_stub(
+            root,
+            phase,
+            PARTIAL_MESSAGE_WINDOW,
+            claude_stub_around("sleep 3"),
+        );
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect("three seconds of silence must be recorded as an idle timeout");
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("record must parse");
+        assert_eq!(
+            record
+                .get("budget_class")
+                .and_then(serde_json::Value::as_str),
+            Some("short"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn a_partial_messages_stream_classifies_like_one_without() {
+        const ASSISTANT_TEXT_LINE: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"x"}]},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-a"}"#;
+        let with_dir = tempfile::tempdir().unwrap();
+        let without_dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(63);
+        let window = Duration::from_secs(5);
+        let delta = format!("printf '%s\\n' '{STREAM_EVENT_LINE}'");
+        let assistant = format!("printf '%s\\n' '{ASSISTANT_TEXT_LINE}'");
+        supervise_claude_stub(
+            with_dir.path(),
+            phase,
+            window,
+            claude_stub_around(&format!("{delta}\n{delta}\n{assistant}\n{delta}")),
+        );
+        supervise_claude_stub(
+            without_dir.path(),
+            phase,
+            window,
+            claude_stub_around(&assistant),
+        );
+        let (with_capture, _) = capture_line_types(with_dir.path(), phase);
+        let (without_capture, _) = capture_line_types(without_dir.path(), phase);
+        assert_eq!(
+            with_capture, without_capture,
+            "the partial messages changed the capture"
+        );
+        let with = crate::agent_result::evaluate_layer1(with_dir.path(), phase)
+            .expect("the run with partial messages has a verdict");
+        let without = crate::agent_result::evaluate_layer1(without_dir.path(), phase)
+            .expect("the run without partial messages has a verdict");
+        assert_eq!(with.status, without.status);
+        assert_eq!(with.verdict, without.verdict);
+        assert_eq!(with.reason, without.reason);
+    }
+
+    /// Review #10: a quota denial, an unparsed line, then a partial message
+    /// and silence is still classified as a quota denial by the monitor (no
+    /// idle-timeout record), because the first delta after an unparsed line is
+    /// teed and the filter invents no torn tail. Its negative control is
+    /// `a_denial_followed_by_a_torn_line_at_the_idle_timeout_is_recorded_not_suppressed`,
+    /// the same stream without the delta, which records an idle timeout. The
+    /// verdict is the one the same stream gives unfiltered; today that is an
+    /// indeterminate `Failed`, not `RateLimited`, because the verdict's torn
+    /// check runs before its denial check (#384).
+    #[test]
+    fn a_denial_a_torn_line_and_a_delta_classify_as_a_quota_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(64);
+        let denial = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1786222800,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false},"uuid":"u-rl","session_id":"s-rl"}"#;
+        let torn = r#"{"type":"res"#;
+        let script = format!(
+            r#"
+set -u
+IFS= read -r _turn || exit 91
+printf '%s\n' '{INIT_LINE}'
+printf '%s\n' '{denial}'
+printf '%s\n' '{torn}'
+printf '%s\n' '{STREAM_EVENT_LINE}'
+sleep 3
+exit 0
+"#
+        );
+        supervise_claude_stub(root, phase, PARTIAL_MESSAGE_WINDOW, script);
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "the quota denial was hidden behind a torn tail the filter invented"
+        );
+        let (capture, _) = capture_line_types(root, phase);
+        assert_eq!(
+            capture.lines().last(),
+            Some(STREAM_EVENT_LINE),
+            "the first delta after the unparsed line must be teed: {capture}"
+        );
+        let unfiltered_dir = tempfile::tempdir().unwrap();
+        let unfiltered_capture = crate::agent_result::stdout_path(unfiltered_dir.path(), phase);
+        std::fs::create_dir_all(unfiltered_capture.parent().unwrap()).unwrap();
+        std::fs::write(
+            &unfiltered_capture,
+            format!("{INIT_LINE}\n{denial}\n{torn}\n{STREAM_EVENT_LINE}\n"),
+        )
+        .unwrap();
+        let verdict =
+            crate::agent_result::evaluate_layer1(root, phase).expect("the capture is a verdict");
+        let unfiltered = crate::agent_result::evaluate_layer1(unfiltered_dir.path(), phase)
+            .expect("the unfiltered stream is a verdict");
+        assert_eq!(verdict.status, unfiltered.status, "{verdict:?}");
+        assert_eq!(verdict.reason, unfiltered.reason, "{verdict:?}");
+    }
+
+    #[test]
+    fn a_line_read_before_the_deadline_holds_one_wake() {
+        let mut held_for = None;
+        assert!(
+            undelivered_line_holds_the_wake(5, 4, &mut held_for),
+            "a line read but not delivered must hold the wake"
+        );
+        assert_eq!(held_for, Some(5));
+        assert!(
+            !undelivered_line_holds_the_wake(5, 4, &mut held_for),
+            "the same line may hold a wake only once"
+        );
+    }
+
+    #[test]
+    fn a_wake_with_every_read_line_delivered_is_judged() {
+        assert!(!undelivered_line_holds_the_wake(4, 4, &mut None));
+    }
+
+    #[test]
+    fn a_newer_undelivered_line_holds_again() {
+        let mut held_for = Some(5);
+        assert!(undelivered_line_holds_the_wake(6, 4, &mut held_for));
+        assert_eq!(held_for, Some(6));
     }
 }
