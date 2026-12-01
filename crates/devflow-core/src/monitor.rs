@@ -822,13 +822,6 @@ fn tee_to_capture(capture: &SharedCapture, line: &str) {
 /// not parse, a line naming `stream_event` below the top level, and every line
 /// of any other agent (decided before any parse). [`CaptureFilter`] also tees
 /// the first partial message after a line that did not parse.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the reader-thread tee guard wires it in the next commit"
-    )
-)]
 pub(crate) fn is_partial_message_line(agent: AgentKind, line: &str) -> bool {
     if agent != AgentKind::Claude {
         return false;
@@ -838,7 +831,17 @@ pub(crate) fn is_partial_message_line(agent: AgentKind, line: &str) -> bool {
     })
 }
 
-/// Decides which reader lines reach the capture (D-11, review #10).
+/// Decides which reader lines reach the capture (D-11, review #10). Shared by
+/// the stage reader and the delivery canary's reader, so every DevFlow-written
+/// Claude capture follows one rule.
+///
+/// It drops only a Claude partial message ([`is_partial_message_line`]) that
+/// follows a teed line which parsed, and never rewrites a line. The first
+/// partial message after a line that did not parse is teed:
+/// `agent_result::classify_capture_denial` lets an unparsed line after the last
+/// parsed event outrank a quota denial, and the stream did go on past that
+/// line, so dropping the delta would invent a torn tail the unfiltered stream
+/// did not have.
 pub(crate) struct CaptureFilter {
     agent: AgentKind,
     last_teed_parsed: bool,
@@ -852,8 +855,16 @@ impl CaptureFilter {
         }
     }
 
-    pub(crate) fn keep(&mut self, _line: &str) -> bool {
-        let _ = (self.agent, self.last_teed_parsed);
+    /// Whether `line` goes to the capture. Any agent but Claude keeps every
+    /// line without a parse.
+    pub(crate) fn keep(&mut self, line: &str) -> bool {
+        if self.agent != AgentKind::Claude {
+            return true;
+        }
+        if self.last_teed_parsed && is_partial_message_line(self.agent, line) {
+            return false;
+        }
+        self.last_teed_parsed = serde_json::from_str::<serde_json::Value>(line).is_ok();
         true
     }
 }
@@ -947,6 +958,7 @@ fn drive_stream_io(
         let mut reader_buf = BufReader::new(child_stdout);
         let mut raw = Vec::new();
         let mut forwarding = true;
+        let mut filter = CaptureFilter::new(agent);
         loop {
             raw.clear();
             match reader_buf.read_until(b'\n', &mut raw) {
@@ -964,7 +976,13 @@ fn drive_stream_io(
             // Tee VERBATIM before any interpretation: the whole Layer 1
             // cascade reads this file, and a line the close rule ignores
             // (unparseable noise, interleaved prose) must still reach it.
-            tee_to_capture(&reader_capture, &line);
+            // The one exception is a Claude partial message (D-11): it is
+            // redundant with the final assistant message, which still arrives
+            // whole, so `CaptureFilter` keeps it out. It is still sent below,
+            // because it is liveness.
+            if filter.keep(&line) {
+                tee_to_capture(&reader_capture, &line);
+            }
             // A failed send means the loop below has ended. Keep reading:
             // the agent's last buffered lines still reach the capture, and
             // the pipe's read end stays open and drained, so a leftover
@@ -6252,10 +6270,14 @@ exit 0
     }
 
     /// Review #10: a quota denial, an unparsed line, then a partial message
-    /// and silence still classifies as rate-limited, because the first delta
-    /// after an unparsed line is teed. Its negative control is
+    /// and silence is still classified as a quota denial by the monitor (no
+    /// idle-timeout record), because the first delta after an unparsed line is
+    /// teed and the filter invents no torn tail. Its negative control is
     /// `a_denial_followed_by_a_torn_line_at_the_idle_timeout_is_recorded_not_suppressed`,
-    /// the same stream without the delta, which records an idle timeout.
+    /// the same stream without the delta, which records an idle timeout. The
+    /// verdict is the one the same stream gives unfiltered; today that is an
+    /// indeterminate `Failed`, not `RateLimited`, because the verdict's torn
+    /// check runs before its denial check (#384).
     #[test]
     fn a_denial_a_torn_line_and_a_delta_classify_as_a_quota_denial() {
         let dir = tempfile::tempdir().unwrap();
@@ -6286,12 +6308,19 @@ exit 0
             Some(STREAM_EVENT_LINE),
             "the first delta after the unparsed line must be teed: {capture}"
         );
+        let unfiltered_dir = tempfile::tempdir().unwrap();
+        let unfiltered_capture = crate::agent_result::stdout_path(unfiltered_dir.path(), phase);
+        std::fs::create_dir_all(unfiltered_capture.parent().unwrap()).unwrap();
+        std::fs::write(
+            &unfiltered_capture,
+            format!("{INIT_LINE}\n{denial}\n{torn}\n{STREAM_EVENT_LINE}\n"),
+        )
+        .unwrap();
         let verdict =
             crate::agent_result::evaluate_layer1(root, phase).expect("the capture is a verdict");
-        assert_eq!(
-            verdict.status,
-            crate::agent_result::AgentStatus::RateLimited,
-            "{verdict:?}"
-        );
+        let unfiltered = crate::agent_result::evaluate_layer1(unfiltered_dir.path(), phase)
+            .expect("the unfiltered stream is a verdict");
+        assert_eq!(verdict.status, unfiltered.status, "{verdict:?}");
+        assert_eq!(verdict.reason, unfiltered.reason, "{verdict:?}");
     }
 }
