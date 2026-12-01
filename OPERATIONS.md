@@ -627,7 +627,10 @@ and `errors` when the capture carries them, as in
 `idle timeout (last result: terminal_reason aborted_tools; origin task-notification; …)`.
 When the capture ends in a torn final line, the clause starts with
 `torn final line after the last parsed event`, and the verdict stays an idle
-timeout. For a Claude capture the torn line may have been a quota denial; the
+timeout. After the torn-line segment the clause names the idle budget class in
+force and its budget, as in `idle timeout (extended budget 1800s)`; the
+reason's body adds the silence and the open item that set the budget, or
+`nothing open`, and `devflow gate show` prints all of it. For a Claude capture the torn line may have been a quota denial; the
 classifier reads only Claude's denials, so for other agents it says nothing
 about one either way. A torn final line outranks a quota denial parsed before
 it, because the torn line may be a later event that replaced the denial: the
