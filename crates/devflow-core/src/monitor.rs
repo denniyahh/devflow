@@ -57,20 +57,16 @@ pub enum MonitorError {
     NotReady(String),
 }
 
-/// The idle-timeout default in seconds for Claude and Antigravity, used when the
-/// agent's variable is unset or unparseable ([`idle_timeout_setting_for`]).
+/// The single-window idle-timeout default in seconds for an agent without
+/// budget classes, used when its variable is unset or unparseable
+/// ([`idle_timeout_setting_for`]). Claude has classes and its own default,
+/// [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
 ///
-/// Raised from the 120s floor to 900s as a stopgap for #352. A tool call inside a
-/// subagent writes nothing to the parent's stream; a 197s subagent Bash call was
-/// measured fully silent. The extension budget
-/// ([`MAX_IDLE_EXTENSIONS_WITH_TASKS_OPEN`]), then counted per stage, was spent by
-/// four such calls in the Phase 54 Code stage, and the next one was killed. Per-class
-/// idle budgets replaced the counter (#362): for Claude this value is the short
-/// budget, and an open subagent task or tool call is judged by its own class budget
-/// for one continuous silence. Antigravity is silent for the
-/// whole of a tool call (201s for a 200s shell command, antigravity-cli 1.5.16) and
-/// opens no task, so it gets no extension at all. The floor itself is unchanged:
-/// a configured value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
+/// Antigravity is silent for the whole of a tool call (201s for a 200s shell
+/// command, antigravity-cli 1.5.16) and opens no task the monitor can read, so
+/// its one window must cover the longest tool call it makes (D-01). Codex and
+/// pi keep the value they had (#378). The floor is unchanged: a configured
+/// value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 
 /// Claude's short budget in seconds when `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` is
@@ -274,8 +270,11 @@ pub fn parse_idle_timeout_secs(raw: Option<String>) -> IdleTimeoutSetting {
 ///
 /// - Claude reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`, Antigravity
 ///   `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS`; neither reads the other's.
-/// - Unset or unparseable, either gets [`DEFAULT_IDLE_TIMEOUT_SECS`] rather
-///   than the floor (#352).
+/// - Claude's variable sets the short budget only: the budget for a silence
+///   while nothing longer is running. The other classes are fixed (#362, D-09).
+///   Unset or unparseable, it gets [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
+/// - Antigravity's variable sets its one window (D-01). Unset or unparseable,
+///   it gets [`DEFAULT_IDLE_TIMEOUT_SECS`], as does every other agent.
 ///
 /// Both literals are spelled out here so `doc_check` keeps every variable
 /// visible to the operator-doc parity gate (same rule as the single-variable
@@ -291,7 +290,11 @@ pub fn idle_timeout_setting_for(agent: AgentKind) -> IdleTimeoutSetting {
         IdleTimeoutResolution::Default | IdleTimeoutResolution::Unparseable { .. }
     );
     if unchosen {
-        setting.timeout = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
+        let default = match agent {
+            AgentKind::Claude => DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS,
+            _ => DEFAULT_IDLE_TIMEOUT_SECS,
+        };
+        setting.timeout = Duration::from_secs(default);
     }
     setting
 }
@@ -1601,8 +1604,10 @@ fn abandon_agent(child: &mut std::process::Child) {
 /// Claude's stream cadence (a fixed 30.00s `tool_progress` keepalive). The
 /// per-agent resolution is explicit, not inherited (round-3 D-08):
 /// [`idle_timeout_setting_for`] reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` for
-/// Claude and `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` for Antigravity, each
-/// with [`DEFAULT_IDLE_TIMEOUT_SECS`] when unset (#352).
+/// Claude and `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` for Antigravity. For
+/// Claude it is the short budget, and `kill` names the class in force (short,
+/// bounded, extended or question hold), its budget, the silence and the open
+/// item (#362); Antigravity keeps one window (D-01).
 ///
 /// Every step is best-effort and none can abort the sequence. A failure to
 /// enumerate, write, or log must still leave the child terminated and the
@@ -2170,11 +2175,12 @@ mod tests {
     // for backgrounded shells — with `task_type: "local_bash"`, not `local_agent` —
     // while sub-agent dispatch emits the per-task vocabulary (`task_started` with
     // `task_type: "local_agent"`, then `task_updated`/`task_notification`) and zero
-    // `background_tasks_changed`. `bg_tasks_line` below therefore reproduces a
-    // combination the current CLI never produces: `local_agent` inside
-    // `background_tasks_changed` was a Phase 30 behavior. It is kept as the legacy
-    // drain shape; the current per-task vocabulary is covered by the `REAL_TASK_*`
-    // constants and `observe_task_event`.
+    // `background_tasks_changed`. `bg_tasks_line` below reproduced a combination
+    // 2.1.228 never produced: `local_agent` inside `background_tasks_changed` was a
+    // Phase 30 behavior. Claude 2.1.332 lists `local_agent` there again (54.2 trial
+    // t3, a backgrounded subagent), so the shape is current as well as legacy; the
+    // per-task vocabulary is covered by the `REAL_TASK_*` constants and
+    // `observe_task_event`.
 
     const INIT_LINE: &str = r#"{"type":"system","subtype":"init","cwd":"/tmp/work","session_id":"s-1","tools":["Task","Bash"],"uuid":"u-init"}"#;
 
