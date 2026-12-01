@@ -811,9 +811,31 @@ fn tee_to_capture(capture: &SharedCapture, line: &str) {
     }
 }
 
-/// Whether `line` is a Claude partial-message line (D-11, #362).
-pub(crate) fn is_partial_message_line(_agent: AgentKind, _line: &str) -> bool {
-    false
+/// Whether `line` is a Claude partial-message line (D-11, #362): it parses as
+/// a JSON object whose top-level `type` is the string `stream_event`.
+///
+/// This is the one exception to the reader's tee-verbatim rule: such a line is
+/// liveness but is kept out of the capture, because the final assistant
+/// message carries the same text whole. The decision is made on the parsed
+/// value, never on a substring of the raw line, so an escaped spelling of the
+/// type is still recognised. Everything else stays teed: a torn line that does
+/// not parse, a line naming `stream_event` below the top level, and every line
+/// of any other agent (decided before any parse). [`CaptureFilter`] also tees
+/// the first partial message after a line that did not parse.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the reader-thread tee guard wires it in the next commit"
+    )
+)]
+pub(crate) fn is_partial_message_line(agent: AgentKind, line: &str) -> bool {
+    if agent != AgentKind::Claude {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {
+        event.get("type").and_then(serde_json::Value::as_str) == Some("stream_event")
+    })
 }
 
 /// Drive a `stream-json` child's two pipes until its stream is over.
@@ -6006,7 +6028,7 @@ exit 0
     /// spelled with a JSON unicode escape for its underscore is the same type.
     #[test]
     fn a_stream_event_type_written_with_a_unicode_escape_is_a_partial_message() {
-        let escaped = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-1"}"#;
+        let escaped = r#"{"type":"stream\u005fevent","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}},"session_id":"s-1","parent_tool_use_id":null,"uuid":"u-1"}"#;
         assert!(
             !escaped.contains("stream_event"),
             "the escape must reach serde_json unchanged, or this test duplicates the plain one"
