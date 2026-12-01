@@ -24,8 +24,8 @@
 # build dirty. Not under .devflow/: DevFlow reads its state files there.
 set -uo pipefail
 
-# Workspace-only checks. core.hooksPath is an absolute path into the main
-# checkout, so this also runs for commits in develop-based worktrees, which
+# Workspace-only checks. This hook also runs for commits in develop-based
+# checkouts (an absolute core.hooksPath shares it with every worktree), which
 # have no .planning/ to check. Only a checkout carrying .workspace-divergence
 # is a workspace branch; every checkout still chains to the hooks below.
 if [ -f "$(git rev-parse --show-toplevel 2>/dev/null)/.workspace-divergence" ]; then

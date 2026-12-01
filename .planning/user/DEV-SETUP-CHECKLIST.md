@@ -265,11 +265,10 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   PR branch pushed from a workspace checkout was refused.
   - The hook runs the script **beside itself** (`$(dirname "$0")/../check-workspace-divergence.sh`),
     not the pushing checkout's copy, so hook and script are one version.
-  - **`core.hooksPath` is absolute on this machine** (`git config --get core.hooksPath` prints the
-    main checkout's `scripts/hooks`), so a push from any worktree runs the main checkout's hook.
-    The per-commit check therefore applies to every worktree only once the branch checked out in
-    the main checkout carries this change. Until then a push still runs the old hook, which judges
-    the pushing checkout, not the pushed commit, with that checkout's copy of the script.
+  - **`core.hooksPath` is relative on this machine** (`scripts/hooks`, since 2026-11-30; it was the
+    main checkout's absolute path before). Git resolves it against the committing or pushing
+    checkout's root, so each worktree runs its own branch's hooks. A checkout whose branch has no
+    `scripts/hooks/` runs none of them, and git says nothing (scratch probe on git 2.56.1).
   - `git ls-tree` refuses glob pathspec magic, and a `done < <(git ...)` loop does not see git
     fail: it reads nothing and passes. The mode check lists all of `scripts/` and filters in bash,
     and every listing is captured before it is read.
@@ -283,8 +282,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   It records a stale-state marker at `$(git rev-parse --git-path devflow-stale-state.json)`,
   inside the per-worktree git dir, so it is never tracked and never dirties the tree. The old
   path `.planning/user/errors/state-stale.json` stays ignored by `.planning/user/errors/.gitignore`
-  while any checkout still runs the old hook (every worktree runs the main checkout's hook
-  through `core.hooksPath`).
+  while any checkout's branch still carries the old hook.
   - Verify: `cargo nextest run -p devflow --test post_commit_marker --no-tests=fail`.
 - [ ] **[PROJECT]** `scripts/hooks/post-commit` also warns when a dev-setup file changes without
   this checklist moving too. Its path lives in one variable, `checklist_path`, at the top of that
