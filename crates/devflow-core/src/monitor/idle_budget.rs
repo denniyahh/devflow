@@ -959,6 +959,9 @@ fn call_class(call: &OpenCall, budgets: &IdleBudgets) -> (BudgetClass, Duration)
 }
 
 #[cfg(test)]
+mod replay;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
