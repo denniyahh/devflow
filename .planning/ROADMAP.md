@@ -600,6 +600,16 @@ Plans:
 Plans:
 - [ ] TBD (run /gsd-plan-phase 54.3 to break down)
 
+### Phase 54.4: Continual Jev calibration (INSERTED)
+
+**Goal:** Auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
+**Requirements**: #386 (continual calibration with an audit sample, operator 2026-12-01)
+**Depends on:** Phase 54.3
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 54.4 to break down)
+
 ### Phase 55: Failover Generalized
 
 **Goal**: A quota denial at any stage — or rate-limit telemetry crossing a configured threshold before a denial —
@@ -806,6 +816,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
 | 54.2. Per-class idle budgets | 0/0 | Not started | - |
 | 54.3. Agent notification at every stop point | 0/0 | Not started | - |
+| 54.4. Continual Jev calibration | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 

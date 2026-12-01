@@ -6,16 +6,16 @@ current_phase: "54.2"
 current_phase_name: Per-class idle budgets
 status: planning
 stopped_at: Phase 54.2 context gathered
-last_updated: "2026-12-01T01:33:30.723Z"
+last_updated: "2026-12-01T11:22:36.191Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 54.1 complete, transitioned to Phase 54.2
-state_head: f322fc3f29665f9cfb42bc1ed1da317e7aeaf856
+state_head: 785f248d5e591e66c13a861142409bb541181b2c
 progress:
-  total_phases: 11
+  total_phases: 12
   completed_phases: 1
   total_plans: 128
   completed_plans: 128
-  percent: 9
+  percent: 8
 ---
 
 # DevFlow — Project State
@@ -1397,3 +1397,4 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.1 edited: edited fields: goal, success_criteria (handoff flag and reboot auto-resume cut, gate cases pinned; operator 2026-11-29)
 - Phase 54.1 edited: success criterion 4 retargeted: #363 as a repo pre-commit hook that sees the runner commit (operator 2026-11-29)
 - Phase 54.1 edited: success criterion 2: a pause at a gate is refused (no gate sits between stages), operator 2026-11-29
+- Phase 54.4 inserted after Phase 54.3: Continual Jev calibration (#386)
