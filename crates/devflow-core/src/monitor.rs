@@ -3859,6 +3859,20 @@ kill -9 $$
         assert!(!exact.clamped());
     }
 
+    /// A configured value of exactly the floor is in force as configured: no
+    /// clamp, and so no notice (edge #362-5 adjacency; 119 is clamped above).
+    #[test]
+    fn a_value_at_the_floor_is_accepted_unclamped() {
+        let setting = parse_idle_timeout_secs(Some("120".to_string()));
+        assert_eq!(
+            setting.timeout,
+            Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS)
+        );
+        assert_eq!(setting.resolution, IdleTimeoutResolution::Configured);
+        assert!(!setting.clamped());
+        assert_eq!(setting.notice(), None);
+    }
+
     /// Absent, empty, and unparseable all resolve to the floor. The three are
     /// NOT equivalent in loudness: nothing configured is silent, a typo is not.
     #[test]
@@ -4367,7 +4381,8 @@ exit 0
         static ENV_MUTEX: Mutex<()> = Mutex::new(());
         let _lock = ENV_MUTEX.lock().unwrap();
 
-        // Baseline: nothing set -> both agents get the 900s default.
+        // Baseline: nothing set -> Claude gets its replay-derived short
+        // budget, Antigravity its 900s single window (D-01, D-12).
         unsafe {
             std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
             std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
@@ -4376,7 +4391,7 @@ exit 0
         let antg_default = idle_timeout_setting_for(AgentKind::Antigravity);
         assert_eq!(
             claude_default.timeout,
-            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+            Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
             antg_default.timeout,
@@ -4409,7 +4424,7 @@ exit 0
         );
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Claude).timeout,
-            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+            Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS),
             "Antigravity's variable must not move Claude"
         );
 
@@ -4420,13 +4435,13 @@ exit 0
         }
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Claude).timeout,
-            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+            Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
             idle_timeout_setting_for(AgentKind::Antigravity).timeout,
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
-        // A configured value below the default but at the floor still holds.
+        // A configured value at the floor holds.
         unsafe {
             std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "120");
         }
