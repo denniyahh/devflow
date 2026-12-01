@@ -865,7 +865,11 @@ edits no planning file itself; it runs GSD's own tools, each bounded to 60 s:
    `gsd_run query phase.complete N` by hand in that scope.
 2. `gsd_run query phase.complete N --json-errors`, which updates ROADMAP.md,
    STATE.md and REQUIREMENTS.md and commits nothing.
-3. When GSD reports it updated files, GSD's own commit of exactly those files:
+3. `gsd_run query roadmap.update-plan-progress N --json-errors`, which sets the
+   phase's `## Progress` row in ROADMAP.md to Complete with its date (#381;
+   `phase.complete` can leave that row unedited). When GSD reports it updated
+   ROADMAP.md, that file joins the commit.
+4. When GSD reports it updated files, GSD's own commit of exactly those files:
    `gsd_run query commit "docs(phase-N): complete phase execution" --json-errors --files …`
    (STATE.md and STATE-ARCHIVE.md as well when GSD's STATE prune ran). The
    commit runs the repository's git hooks, as any commit does.
@@ -877,11 +881,15 @@ success; a refusal or failure is printed to stderr with GSD's full text. The
 
 | `gsd_phase_complete` payload | When |
 |---|---|
-| `{"ok":true,"committed":true,"commit_failure":null}` | GSD marked the phase complete and committed what it wrote |
-| `{"ok":true,"committed":false,"commit_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
-| `{"ok":true,"committed":false,"commit_failure":"<label>"}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
+| `{"ok":true,"committed":true,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete and committed what it wrote |
+| `{"ok":true,"committed":false,"commit_failure":null,"progress_row_failure":null}` | GSD marked the phase complete but updated no file, or its commit committed nothing |
+| `{"ok":true,"committed":false,"commit_failure":"<label>","progress_row_failure":null}` | GSD marked the phase complete and its commit failed (a hook, signing or a timeout): commit its files by hand |
 | `{"ok":false,"failure":"scoped_planning_dir","reason":null,"message":"<dir>"}` | GSD resolves a scoped planning directory; nothing ran after the read |
 | `{"ok":false,"failure":"<label>","reason":"<GSD's reason or null>","message":"<GSD's text or null>"}` | `phase.complete` refused (for example `phase_verification_incomplete` when the verification went stale), or GSD could not be read; no commit runs |
+
+A non-null `progress_row_failure` is the label of a failed Progress-row update,
+after which the commit still ran with what `phase.complete` wrote and the
+repository's hooks judged it.
 
 The `message` is only GSD's own text, cut to 450 characters, with the
 evidence root replaced by `.` and the GSD home by `~` (each as given and as
