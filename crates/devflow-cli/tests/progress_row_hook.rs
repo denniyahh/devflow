@@ -504,7 +504,10 @@ fn a_completion_already_recorded_at_head_is_not_judged_again() {
     fixture.install_hook();
     let before = fixture.head();
     let restaged = STATE_COMPLETED_541.replace("status: planning", "status: executing");
-    assert_ne!(restaged, STATE_COMPLETED_541, "the STATE text did not change");
+    assert_ne!(
+        restaged, STATE_COMPLETED_541,
+        "the STATE text did not change"
+    );
     fixture.write(STATE, &restaged);
     fixture.git(&["add", STATE]);
 
