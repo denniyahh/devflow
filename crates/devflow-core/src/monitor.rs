@@ -869,6 +869,20 @@ impl CaptureFilter {
     }
 }
 
+/// Whether a wake must wait for a line the reader has read but the loop has
+/// not received yet (review #9).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the timeout arm calls it in the next commit")
+)]
+fn undelivered_line_holds_the_wake(
+    _lines_read: u64,
+    _lines_received: u64,
+    _held_for: &mut Option<u64>,
+) -> bool {
+    false
+}
+
 /// Drive a `stream-json` child's two pipes until its stream is over.
 ///
 /// Agent-aware transport (round-3): the first turn is written via
@@ -6322,5 +6336,31 @@ exit 0
             .expect("the unfiltered stream is a verdict");
         assert_eq!(verdict.status, unfiltered.status, "{verdict:?}");
         assert_eq!(verdict.reason, unfiltered.reason, "{verdict:?}");
+    }
+
+    #[test]
+    fn a_line_read_before_the_deadline_holds_one_wake() {
+        let mut held_for = None;
+        assert!(
+            undelivered_line_holds_the_wake(5, 4, &mut held_for),
+            "a line read but not delivered must hold the wake"
+        );
+        assert_eq!(held_for, Some(5));
+        assert!(
+            !undelivered_line_holds_the_wake(5, 4, &mut held_for),
+            "the same line may hold a wake only once"
+        );
+    }
+
+    #[test]
+    fn a_wake_with_every_read_line_delivered_is_judged() {
+        assert!(!undelivered_line_holds_the_wake(4, 4, &mut None));
+    }
+
+    #[test]
+    fn a_newer_undelivered_line_holds_again() {
+        let mut held_for = Some(5);
+        assert!(undelivered_line_holds_the_wake(6, 4, &mut held_for));
+        assert_eq!(held_for, Some(6));
     }
 }
