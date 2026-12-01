@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+mod idle_budget;
+
 /// Errors produced by monitor operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -2795,6 +2797,60 @@ exit 0
         );
     }
 
+    /// A Claude stage silent with nothing open is killed at its short budget,
+    /// and the kill names the class, the budget, the silence and `nothing open`
+    /// in the record and in the gate reason (D-10).
+    #[test]
+    fn a_short_class_kill_records_nothing_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(55);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+
+        let _ = supervise_stream_child(
+            root,
+            phase,
+            root,
+            "prompt",
+            Duration::from_secs(1),
+            "sh",
+            &["-c".to_string(), silent_stub(false)],
+            &[],
+            AgentKind::Claude,
+        );
+
+        let raw = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect("a silence with nothing open must be recorded as an idle timeout");
+        let record: serde_json::Value = serde_json::from_str(&raw).expect("record must parse");
+        let key = |name: &str| {
+            record
+                .get(name)
+                .unwrap_or_else(|| panic!("record has no {name:?} key: {raw}"))
+                .clone()
+        };
+        assert_eq!(key("budget_class"), "short", "{raw}");
+        assert_eq!(key("budget_secs").as_u64(), Some(1), "{raw}");
+        assert_eq!(key("idle_secs").as_u64(), Some(1), "{raw}");
+        let silence_secs = key("silence_secs")
+            .as_u64()
+            .unwrap_or_else(|| panic!("silence_secs is not a number: {raw}"));
+        assert!(silence_secs >= 1, "{raw}");
+        assert_eq!(key("open_item"), "nothing open", "{raw}");
+
+        let reason = crate::agent_result::evaluate_layer1(root, phase)
+            .expect("Layer 1 must decide a timed-out run")
+            .reason
+            .expect("an idle timeout carries a reason");
+        assert!(
+            reason.starts_with("idle timeout (short budget 1s)"),
+            "reason: {reason}"
+        );
+        assert!(
+            reason.contains("under the short budget of 1s (nothing open)"),
+            "reason: {reason}"
+        );
+    }
+
     /// The idle window used by the extension-budget tests: short, so a test
     /// can spend more extensions than the cap allows in a few seconds.
     const SHORT_IDLE_WINDOW: Duration = Duration::from_millis(200);
@@ -2850,21 +2906,6 @@ exit 0
             !crate::agent_result::idle_timeout_path(root, phase).exists(),
             "separate silences, each under the extension cap, were added up into an \
              idle-timeout kill: the extension count was not reset when a line arrived"
-        );
-    }
-
-    /// Control for the reset: one continuous silence past the cap, with the
-    /// task still open, must still be recorded as a hang.
-    #[test]
-    fn one_continuous_silence_past_the_extension_cap_is_still_a_hang() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let phase = PhaseId::new(54);
-        supervise_with_short_window(root, phase, separated_silences_stub(1, "3"));
-        assert!(
-            crate::agent_result::idle_timeout_path(root, phase).exists(),
-            "a single silence of 15 idle windows with a task open was not recorded as \
-             a hang: the extension cap no longer bounds a continuous silence"
         );
     }
 

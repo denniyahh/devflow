@@ -2069,7 +2069,7 @@ pub const MAX_IDLE_TIMEOUT_CLAUSE_CHARS: usize = 200;
 /// Make agent-authored cause text bounded and terminal-safe: every control
 /// character becomes a space, and text longer than `max_chars` characters is
 /// cut to fit, ending in `…`.
-fn bound_text(text: &str, max_chars: usize) -> String {
+pub(crate) fn bound_text(text: &str, max_chars: usize) -> String {
     let clean: String = text
         .chars()
         .map(|character| {
@@ -2121,6 +2121,21 @@ pub(crate) struct IdleTimeoutRecordOnDisk {
     /// could not be ruled out. Written only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) capture_torn_final_line: bool,
+    /// The class of the idle budget in force at the kill, as its key
+    /// (`short`, `bounded`, `extended`, ...) (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_class: Option<String>,
+    /// The idle budget in force at the kill, in whole seconds (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_secs: Option<u64>,
+    /// The continuous silence that reached the budget, in whole seconds; the
+    /// reason reads the silence from here (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silence_secs: Option<u64>,
+    /// The open item that set the budget, `open: ...`, or `nothing open`
+    /// (D-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) open_item: Option<String>,
 }
 
 impl IdleTimeoutRecordOnDisk {
@@ -2132,6 +2147,10 @@ impl IdleTimeoutRecordOnDisk {
             errors: cause.errors,
             origin_kind: cause.origin_kind,
             capture_torn_final_line: false,
+            budget_class: None,
+            budget_secs: None,
+            silence_secs: None,
+            open_item: None,
         }
     }
 
@@ -6237,6 +6256,40 @@ mod tests {
              and NONE of them were rolled back: 1111111 feat: first. Review the branch \
              before deciding what to keep — this run is TERMINAL and is not retried \
              automatically."
+        );
+    }
+
+    /// A record that names its class reads the silence from `silence_secs`,
+    /// not from `idle_secs`, and names the class, the budget and the open item
+    /// (D-10).
+    #[test]
+    fn an_idle_timeout_record_names_its_class_and_open_item() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let phase = PhaseId::new(67);
+        write_idle_timeout_record_with(
+            dir.path(),
+            phase,
+            &[],
+            serde_json::json!({
+                "budget_class": "extended",
+                "budget_secs": 1800,
+                "silence_secs": 1800,
+                "open_item": "open: task local_agent a42e6aab129ba09d7, age 1801s",
+            }),
+        );
+        let reason = evaluate_layer1(dir.path(), phase).unwrap().reason.unwrap();
+        assert!(
+            reason.contains("idle timeout (extended budget 1800s)"),
+            "reason: {reason}"
+        );
+        assert!(reason.contains("silent for 1800s"), "reason: {reason}");
+        assert!(
+            reason.contains(
+                "under the extended budget of 1800s (open: task local_agent \
+                 a42e6aab129ba09d7, age 1801s)"
+            ),
+            "reason: {reason}"
         );
     }
 

@@ -1,0 +1,360 @@
+//! The idle budget in force for a stream stage, chosen by what is running (#362).
+//!
+//! One idle window plus a per-stage extension counter used to judge every
+//! silence. A silent subagent and a hung stream looked the same to it, and the
+//! counter ran out on healthy stages (#352). Here each open item (a tool call
+//! without its result, a subagent task without a terminal status) has a class
+//! and a raw limit, the largest limit wins (D-06), and the winner bounds one
+//! continuous silence, never the stage (D-08).
+//!
+//! Everything here is pure: no clock, no environment, no I/O. The live loop in
+//! `drive_stream_io` and the replays drive the same functions (D-14), with the
+//! offsets since the stream started passed in as [`Duration`]s.
+
+use crate::agent_result::bound_text;
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// The margin added to a Bash call's declared `timeout`, for the CLI's own
+/// overhead around the command (D-05, #352).
+pub(crate) const BASH_TIMEOUT_MARGIN: Duration = Duration::from_secs(60);
+
+/// The timeout Claude's Bash tool applies when the call declares none
+/// (D-05, #352).
+pub(crate) const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The margin added to an `api_retry` event's `retry_delay_ms` (D-05, #352).
+pub(crate) const API_RETRY_MARGIN: Duration = Duration::from_secs(120);
+
+/// The budget of an item whose length nothing declares: a subagent task, a tool
+/// call other than Bash (D-05, #352).
+///
+/// Also the ceiling for every raw limit taken from an agent-declared value
+/// (a Bash `timeout`, an `api_retry` delay): the agent writes those numbers, so
+/// none may set a budget above this one (review #1). The largest declared Bash
+/// timeout measured is 1550000 ms, 1610 s with its margin, under the ceiling.
+pub(crate) const EXTENDED_BUDGET: Duration = Duration::from_secs(1800);
+
+/// The bound on each agent-supplied tool name or id in a kill text, counted as
+/// Unicode scalar values (D-10, #362-3).
+pub(crate) const MAX_TEXT_FIELD_CHARS: usize = 64;
+
+/// The class of the budget in force, named in every idle kill (D-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BudgetClass {
+    /// Nothing is open: the short budget, the operator's
+    /// `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS`.
+    Short,
+    /// A call that declares how long it may run: a Bash call's `timeout` plus
+    /// its margin.
+    Bounded,
+    /// Work whose length nothing declares: a subagent task, an MCP or other
+    /// tool call.
+    Extended,
+    /// An open question gate holds the stage while the operator decides.
+    #[expect(
+        dead_code,
+        reason = "constructed by the question hold (#362, plan 54.2-07)"
+    )]
+    QuestionHold,
+    /// An agent whose stream carries no item vocabulary keeps the one idle
+    /// window (D-01).
+    #[expect(
+        dead_code,
+        reason = "constructed for non-Claude agents (#362, plan 54.2-07)"
+    )]
+    SingleWindow,
+}
+
+impl BudgetClass {
+    /// The key the on-disk idle-timeout record stores.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Bounded => "bounded",
+            Self::Extended => "extended",
+            Self::QuestionHold => "question_hold",
+            Self::SingleWindow => "single_window",
+        }
+    }
+
+    /// The words kill texts and gate reasons print.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Bounded => "bounded",
+            Self::Extended => "extended",
+            Self::QuestionHold => "question hold",
+            Self::SingleWindow => "single window",
+        }
+    }
+}
+
+/// The budgets every class is computed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleBudgets {
+    /// The budget with nothing open, and the floor under every class.
+    pub(crate) short: Duration,
+    /// See [`BASH_TIMEOUT_MARGIN`].
+    pub(crate) bash_margin: Duration,
+    /// See [`BASH_DEFAULT_TIMEOUT`].
+    pub(crate) bash_default: Duration,
+    /// See [`API_RETRY_MARGIN`].
+    #[expect(dead_code, reason = "read by the api_retry rule (#362, plan 54.2-03)")]
+    pub(crate) retry_margin: Duration,
+    /// See [`EXTENDED_BUDGET`].
+    pub(crate) extended: Duration,
+}
+
+impl IdleBudgets {
+    /// The budgets for a stage whose short budget is `short`.
+    pub(crate) fn new(short: Duration) -> Self {
+        Self {
+            short,
+            bash_margin: BASH_TIMEOUT_MARGIN,
+            bash_default: BASH_DEFAULT_TIMEOUT,
+            retry_margin: API_RETRY_MARGIN,
+            extended: EXTENDED_BUDGET,
+        }
+    }
+}
+
+/// The open item that set a budget, as a kill text names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenItem {
+    /// A call's tool name, or `task {task_type}` for a task.
+    pub(crate) label: String,
+    /// The call's `id` or the task's `task_id`.
+    pub(crate) id: Option<String>,
+    /// When the item opened, as an offset from the start of the stream.
+    pub(crate) opened_at: Duration,
+}
+
+impl OpenItem {
+    /// `{label} {id}, age {secs}s` at offset `at`, each agent-supplied field
+    /// bounded to [`MAX_TEXT_FIELD_CHARS`] with control characters replaced.
+    pub(crate) fn describe(&self, at: Duration) -> String {
+        let mut text = bound_text(&self.label, MAX_TEXT_FIELD_CHARS);
+        if let Some(id) = &self.id {
+            text.push(' ');
+            text.push_str(&bound_text(id, MAX_TEXT_FIELD_CHARS));
+        }
+        let age = at.saturating_sub(self.opened_at).as_secs();
+        format!("{text}, age {age}s")
+    }
+}
+
+/// `open: {item}` or `nothing open`.
+fn open_text(item: Option<&OpenItem>, at: Duration) -> String {
+    item.map_or_else(
+        || "nothing open".to_string(),
+        |item| format!("open: {}", item.describe(at)),
+    )
+}
+
+/// `{label} budget {n}s, silent {n}s, {open text}`, every value the floor of
+/// its Duration.
+fn kill_text(
+    class: BudgetClass,
+    budget: Duration,
+    silence: Duration,
+    item: Option<&OpenItem>,
+    at: Duration,
+) -> String {
+    format!(
+        "{} budget {}s, silent {}s, {}",
+        class.label(),
+        budget.as_secs(),
+        silence.as_secs(),
+        open_text(item, at)
+    )
+}
+
+/// The budget in force: its class, its limit on one continuous silence, and
+/// the item that set it (none when nothing is open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Budget {
+    pub(crate) class: BudgetClass,
+    pub(crate) limit: Duration,
+    pub(crate) item: Option<OpenItem>,
+}
+
+impl Budget {
+    /// The budget with nothing open.
+    fn short(budgets: &IdleBudgets) -> Self {
+        Self {
+            class: BudgetClass::Short,
+            limit: budgets.short,
+            item: None,
+        }
+    }
+
+    /// The text a kill under this budget would print after `silence`, at
+    /// offset `at`.
+    pub(crate) fn describe(&self, silence: Duration, at: Duration) -> String {
+        kill_text(self.class, self.limit, silence, self.item.as_ref(), at)
+    }
+}
+
+/// An idle kill: what was in force and how long the silence lasted (D-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdleKill {
+    pub(crate) class: BudgetClass,
+    pub(crate) budget: Duration,
+    pub(crate) silence: Duration,
+    pub(crate) item: Option<OpenItem>,
+    /// The offset from the start of the stream when the kill was decided.
+    pub(crate) at: Duration,
+}
+
+impl IdleKill {
+    /// `{label} budget {n}s, silent {n}s, {open text}`.
+    pub(crate) fn text(&self) -> String {
+        kill_text(
+            self.class,
+            self.budget,
+            self.silence,
+            self.item.as_ref(),
+            self.at,
+        )
+    }
+
+    /// `open: {item}` or `nothing open`, as the record's `open_item` stores it.
+    pub(crate) fn open_text(&self) -> String {
+        open_text(self.item.as_ref(), self.at)
+    }
+}
+
+/// What a wake of the idle loop decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Wake {
+    /// Wait this long more before judging again.
+    Wait(Duration),
+    /// The silence reached the budget in force.
+    Kill(IdleKill),
+}
+
+/// Judge a wake: a `silence` of at least `budget.limit` is a kill, a shorter
+/// one waits out the rest. `now` is the offset from the start of the stream.
+pub(crate) fn judge_wake(budget: &Budget, silence: Duration, now: Duration) -> Wake {
+    let _ = (silence, now);
+    Wake::Wait(budget.limit)
+}
+
+/// How long the loop waits after a line: the budget in force, or the short
+/// budget once the close rule has fired, whatever is still open (review #2).
+pub(crate) fn next_wait(budget: &Budget, budgets: &IdleBudgets, close_signalled: bool) -> Duration {
+    let _ = (budgets, close_signalled);
+    budget.limit
+}
+
+/// A tool call seen without its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenCall {
+    name: String,
+    /// The declared `input.timeout`, in milliseconds.
+    timeout_ms: Option<u64>,
+    #[expect(
+        dead_code,
+        reason = "read by the background Bash rule (#362, plan 54.2-03)"
+    )]
+    run_in_background: Option<bool>,
+    opened_at: Duration,
+    seq: u64,
+}
+
+/// A subagent or background task without a terminal status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenTask {
+    /// The first `task_type` seen (`task_progress` carries none).
+    task_type: Option<String>,
+    #[expect(dead_code, reason = "read by the class rules (#362, plan 54.2-03)")]
+    tool_use_id: Option<String>,
+    opened_at: Duration,
+    seq: u64,
+}
+
+/// The open calls and tasks of one stream, fed the events `CloseRule` parses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct IdleTracker {
+    calls: HashMap<String, OpenCall>,
+    tasks: HashMap<String, OpenTask>,
+    /// The open sequence: each newly opened item takes the next value, so a
+    /// tie names the item opened latest.
+    next_seq: u64,
+}
+
+impl IdleTracker {
+    /// Fold one parsed stream event, seen at offset `at`, into the open items.
+    pub(crate) fn observe(&mut self, event: &serde_json::Value, at: Duration) {
+        let _ = (event, at);
+    }
+
+    /// The budget in force: the open item with the largest limit, or the
+    /// short budget with nothing open.
+    pub(crate) fn budget_in_force(&self, budgets: &IdleBudgets) -> Budget {
+        Budget::short(budgets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SUBAGENT_TASK_ID: &str = "a5c0bae42941134b0";
+
+    fn task_started(task_id: &str, task_type: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": task_id,
+            "tool_use_id": "toolu_017H7RUmWejPcfm5Dc1whhdi",
+            "task_type": task_type,
+        })
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn an_open_subagent_task_is_killed_at_the_extended_budget() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(&task_started(SUBAGENT_TASK_ID, "local_agent"), secs(5));
+        let budget = tracker.budget_in_force(&IdleBudgets::new(secs(120)));
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(budget.limit, secs(1800), "{budget:?}");
+        let Wake::Kill(kill) = judge_wake(&budget, secs(1800), secs(1805)) else {
+            panic!("a silence of the extended budget with a task open was not killed");
+        };
+        assert_eq!(
+            kill.text(),
+            "extended budget 1800s, silent 1800s, open: task local_agent a5c0bae42941134b0, \
+             age 1800s"
+        );
+    }
+
+    fn slow_mcp_budget() -> Budget {
+        Budget {
+            class: BudgetClass::Extended,
+            limit: secs(1800),
+            item: Some(OpenItem {
+                label: "mcp__slow__slow_op".to_string(),
+                id: Some("toolu_slow".to_string()),
+                opened_at: secs(10),
+            }),
+        }
+    }
+
+    #[test]
+    fn after_the_close_rule_the_wait_is_the_short_budget_even_with_an_open_call() {
+        let wait = next_wait(&slow_mcp_budget(), &IdleBudgets::new(secs(120)), true);
+        assert_eq!(wait, secs(120));
+    }
+
+    #[test]
+    fn before_the_close_rule_the_wait_is_the_budget_in_force() {
+        let wait = next_wait(&slow_mcp_budget(), &IdleBudgets::new(secs(120)), false);
+        assert_eq!(wait, secs(1800));
+    }
+}
