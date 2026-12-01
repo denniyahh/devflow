@@ -14,6 +14,7 @@
 use crate::agent_result::bound_text;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use tracing::info;
 
 /// The margin added to a Bash call's declared `timeout`, for the CLI's own
 /// overhead around the command (D-05, #352).
@@ -52,6 +53,44 @@ pub(crate) const MAX_SEEN_IDS: usize = 65536;
 
 /// The most distinct unknown-event labels one tracker logs.
 const MAX_LOGGED_UNKNOWN_LABELS: usize = 32;
+
+/// The characters of an agent-written id, name or label a tracker stores.
+const MAX_STORED_CHARS: usize = 256;
+
+/// The top-level event types the tracker knows (D-11). `tool_progress` is
+/// liveness only; `stream_event` (partial messages) and `command_lifecycle`
+/// carry no running work. Any other type extends the silence after it.
+const KNOWN_EVENT_TYPES: &[&str] = &[
+    "assistant",
+    "user",
+    "result",
+    "system",
+    "rate_limit_event",
+    "tool_progress",
+    "stream_event",
+    "command_lifecycle",
+];
+
+/// The `system` subtypes the tracker knows. `vcs_state_changed`,
+/// `permission_denied` and `commands_changed` are rare and carry no running
+/// work (RESEARCH A3). Any other subtype extends the silence after it.
+const KNOWN_SYSTEM_SUBTYPES: &[&str] = &[
+    "init",
+    "hook_started",
+    "hook_response",
+    "thinking_tokens",
+    "task_started",
+    "task_progress",
+    "task_updated",
+    "task_notification",
+    "background_tasks_changed",
+    "status",
+    "compact_boundary",
+    "api_retry",
+    "vcs_state_changed",
+    "permission_denied",
+    "commands_changed",
+];
 
 /// The tools whose calls finish in the time of a reply: short wherever they
 /// run (D-07).
@@ -372,6 +411,13 @@ struct Transient {
     seq: u64,
 }
 
+/// A pending `api_retry`: the declared `retry_delay_ms`, if readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRetry {
+    delay_ms: Option<u64>,
+    opened: Opened,
+}
+
 /// One open item as selection weighs it: its class, raw limit, the item a
 /// kill names, and its open sequence.
 type Candidate = (BudgetClass, Duration, OpenItem, u64);
@@ -406,9 +452,18 @@ pub(crate) struct IdleTracker {
     /// extended `background tasks unreadable` item, cleared by the next
     /// readable snapshot.
     background_unreadable: Option<Opened>,
-    /// The item extending the silence after a `tool_result` for a call never
-    /// opened (`attached partway {id}`).
+    /// The item extending the silence after an unknown event, a `tool_use`
+    /// without an id, or a `tool_result` for a call never opened.
     transient: Option<Transient>,
+    /// The last `api_retry`, until the next `assistant`, `user` or `result`
+    /// line.
+    retry: Option<PendingRetry>,
+    /// Set from `status` `compacting` until `compact_boundary` or another
+    /// status.
+    compaction: Option<Opened>,
+    /// Set, for good, when an insert would pass [`MAX_TRACKED_ITEMS`] or
+    /// [`MAX_SEEN_IDS`]: an extended `untracked items` item.
+    overflow: Option<Opened>,
     /// The open sequence: each newly opened item takes the next value, so a
     /// tie names the item opened latest.
     next_seq: u64,
@@ -421,11 +476,21 @@ impl IdleTracker {
     /// Fold one parsed stream event, seen at offset `at`, into the open items.
     ///
     /// Every field is read typed, so a value of the wrong type reads as absent.
+    /// An unknown event extends the silence after it and changes nothing else;
+    /// a known one ends that extension before its own content is read.
     pub(crate) fn observe(&mut self, event: &serde_json::Value, at: Duration) {
         self.observe_parent(event, at);
+        if let Some(label) = unknown_event_label(event) {
+            self.unknown_event(&label, at);
+            return;
+        }
         self.transient = None;
         match event.get("type").and_then(serde_json::Value::as_str) {
-            Some("assistant" | "user") => self.observe_content(event, at),
+            Some("assistant" | "user") => {
+                self.retry = None;
+                self.observe_content(event, at);
+            }
+            Some("result") => self.retry = None,
             Some("system") => self.observe_system(event, at),
             _ => {}
         }
@@ -446,15 +511,50 @@ impl IdleTracker {
         }
     }
 
+    /// The open items held in maps, counted against [`MAX_TRACKED_ITEMS`].
+    fn tracked_items(&self) -> usize {
+        self.calls.len() + self.tasks.len() + self.attached.len() + self.background.len()
+    }
+
+    /// Whether one more item fits under [`MAX_TRACKED_ITEMS`]; when it does
+    /// not, the tracker overflows.
+    fn has_room(&mut self, at: Duration) -> bool {
+        if self.tracked_items() < MAX_TRACKED_ITEMS {
+            return true;
+        }
+        self.overflowed(at);
+        false
+    }
+
+    /// Mark the tracker overflowed, once.
+    fn overflowed(&mut self, at: Duration) {
+        if self.overflow.is_none() {
+            self.overflow = Some(self.open(at));
+        }
+    }
+
     /// Replace the transient item with an extended `label` opened at `at`.
     fn set_transient(&mut self, label: &str, id: Option<&str>, at: Duration) {
         let item = OpenItem {
-            label: label.to_string(),
-            id: id.map(str::to_string),
+            label: cut(label).to_string(),
+            id: id.map(|id| cut(id).to_string()),
             opened_at: at,
         };
         let seq = self.take_seq();
         self.transient = Some(Transient { item, seq });
+    }
+
+    /// Extend the silence after an unknown event, logging each new label
+    /// once while fewer than [`MAX_LOGGED_UNKNOWN_LABELS`] are logged.
+    fn unknown_event(&mut self, label: &str, at: Duration) {
+        let label = cut(label);
+        if self.logged_unknown.len() < MAX_LOGGED_UNKNOWN_LABELS
+            && self.logged_unknown.insert(label.to_string())
+        {
+            let shown = bound_text(label, MAX_TEXT_FIELD_CHARS);
+            info!("unknown stream event {shown}: the silence after it gets the extended budget");
+        }
+        self.set_transient(label, None, at);
     }
 
     /// A line under a parent call the tracker never saw opens an attached
@@ -464,14 +564,17 @@ impl IdleTracker {
         let Some(parent) = event
             .get("parent_tool_use_id")
             .and_then(serde_json::Value::as_str)
+            .map(cut)
         else {
             return;
         };
         if self.seen_calls.contains(parent) || self.attached.contains_key(parent) {
             return;
         }
-        let opened = self.open(at);
-        self.attached.insert(parent.to_string(), opened);
+        if self.has_room(at) {
+            let opened = self.open(at);
+            self.attached.insert(parent.to_string(), opened);
+        }
     }
 
     /// Open a call for every `tool_use` block and close the call each
@@ -489,7 +592,7 @@ impl IdleTracker {
                 Some("tool_use") => self.open_call(block, at),
                 Some("tool_result") => {
                     if let Some(id) = block.get("tool_use_id").and_then(serde_json::Value::as_str) {
-                        self.close_call(id, at);
+                        self.close_call(cut(id), at);
                     }
                 }
                 _ => {}
@@ -498,20 +601,31 @@ impl IdleTracker {
     }
 
     /// Open the call a `tool_use` block starts, unless its id was seen before.
+    /// A block without a string id is work that cannot be tracked: an unknown
+    /// event.
     fn open_call(&mut self, block: &serde_json::Value, at: Duration) {
-        let Some(id) = block.get("id").and_then(serde_json::Value::as_str) else {
+        let Some(id) = block.get("id").and_then(serde_json::Value::as_str).map(cut) else {
+            self.unknown_event("unknown event tool_use", at);
             return;
         };
-        if !self.seen_calls.insert(id.to_string()) {
+        if self.seen_calls.contains(id) {
             return;
         }
+        if self.seen_calls.len() >= MAX_SEEN_IDS {
+            self.overflowed(at);
+            return;
+        }
+        if !self.has_room(at) {
+            return;
+        }
+        self.seen_calls.insert(id.to_string());
         let input = block.get("input");
         let field = |name: &str| input.and_then(|input| input.get(name));
         let call = OpenCall {
             name: block
                 .get("name")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
+                .map(|name| cut(name).to_string()),
             timeout_ms: field("timeout").and_then(serde_json::Value::as_u64),
             run_in_background: field("run_in_background").and_then(serde_json::Value::as_bool),
             opened_at: at,
@@ -531,12 +645,30 @@ impl IdleTracker {
         }
     }
 
-    /// Fold a `system` line's tasks and background list.
+    /// Fold a `system` line: tasks, the background list, retries and
+    /// compaction. Every other known subtype changes no budget.
     fn observe_system(&mut self, event: &serde_json::Value, at: Duration) {
         match event.get("subtype").and_then(serde_json::Value::as_str) {
             Some("task_started" | "task_progress") => self.touch_task(event, at),
             Some("task_notification" | "task_updated") => self.update_task(event, at),
             Some("background_tasks_changed") => self.observe_background(event.get("tasks"), at),
+            Some("api_retry") => {
+                let delay_ms = event
+                    .get("retry_delay_ms")
+                    .and_then(serde_json::Value::as_u64);
+                let opened = self.open(at);
+                self.retry = Some(PendingRetry { delay_ms, opened });
+            }
+            Some("status") => {
+                let compacting =
+                    event.get("status").and_then(serde_json::Value::as_str) == Some("compacting");
+                if !compacting {
+                    self.compaction = None;
+                } else if self.compaction.is_none() {
+                    self.compaction = Some(self.open(at));
+                }
+            }
+            Some("compact_boundary") => self.compaction = None,
             _ => {}
         }
     }
@@ -548,7 +680,7 @@ impl IdleTracker {
             event
                 .get(name)
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
+                .map(|text| cut(text).to_string())
         };
         let Some(task_id) = text("task_id") else {
             return;
@@ -557,6 +689,9 @@ impl IdleTracker {
         if let Some(task) = self.tasks.get_mut(&task_id) {
             task.task_type = task.task_type.take().or(task_type);
             task.tool_use_id = task.tool_use_id.take().or(tool_use_id);
+            return;
+        }
+        if !self.has_room(at) {
             return;
         }
         let task = OpenTask {
@@ -572,7 +707,11 @@ impl IdleTracker {
     /// status, or none, keeps it open, opening it untyped when unseen
     /// (review #6). A terminal status for an unseen id changes nothing (D-04).
     fn update_task(&mut self, event: &serde_json::Value, at: Duration) {
-        let Some(task_id) = event.get("task_id").and_then(serde_json::Value::as_str) else {
+        let Some(task_id) = event
+            .get("task_id")
+            .and_then(serde_json::Value::as_str)
+            .map(cut)
+        else {
             return;
         };
         let terminal = [Some(event), event.get("patch")]
@@ -596,23 +735,33 @@ impl IdleTracker {
             return;
         };
         self.background_unreadable = None;
+        let room = MAX_TRACKED_ITEMS
+            .saturating_sub(self.calls.len() + self.tasks.len() + self.attached.len());
         let mut listed: HashMap<String, BackgroundEntry> = HashMap::new();
         let mut idless = false;
         for entry in entries {
-            let Some(task_id) = entry.get("task_id").and_then(serde_json::Value::as_str) else {
+            let Some(task_id) = entry
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .map(cut)
+            else {
                 idless = true;
                 continue;
             };
             let task_type = entry
                 .get("task_type")
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
+                .map(|task_type| cut(task_type).to_string());
             let kept = self
                 .background
                 .remove(task_id)
                 .or_else(|| listed.remove(task_id));
             let mut kept = match kept {
                 Some(kept) => kept,
+                None if listed.len() >= room => {
+                    self.overflowed(at);
+                    continue;
+                }
                 None => BackgroundEntry {
                     task_type: None,
                     opened: self.open(at),
@@ -674,11 +823,29 @@ impl IdleTracker {
         let singles = [
             ("task untyped", self.background_idless),
             ("background tasks unreadable", self.background_unreadable),
+            ("compaction", self.compaction),
         ];
         for (label, opened) in singles {
             if let Some(opened) = opened {
                 found.push(extended(label.to_string(), None, opened));
             }
+        }
+        if let Some(opened) = self.overflow {
+            // Once the tracker has lost count, no item it still holds explains
+            // the budget, so the overflow wins every tie.
+            let at_last = Opened {
+                seq: u64::MAX,
+                ..opened
+            };
+            found.push(extended("untracked items".to_string(), None, at_last));
+        }
+        if let Some(retry) = self.retry {
+            let mut candidate = extended("api_retry".to_string(), None, retry.opened);
+            if let Some(delay_ms) = retry.delay_ms {
+                candidate.0 = BudgetClass::Bounded;
+                candidate.1 = Duration::from_millis(delay_ms).saturating_add(budgets.retry_margin);
+            }
+            found.push(candidate);
         }
         if let Some(transient) = &self.transient {
             let Transient { item, seq } = transient.clone();
@@ -726,6 +893,34 @@ impl IdleTracker {
                 call.name.as_deref() == Some("Bash") && call.run_in_background != Some(true)
             })
     }
+}
+
+/// The label of an event outside the known set, or `None` for a known one:
+/// `unknown event {type}`, `unknown event system/{subtype}` (`?` for a
+/// missing subtype), or `unknown event` when `type` is not a string.
+fn unknown_event_label(event: &serde_json::Value) -> Option<String> {
+    let Some(event_type) = event.get("type").and_then(serde_json::Value::as_str) else {
+        return Some("unknown event".to_string());
+    };
+    if !KNOWN_EVENT_TYPES.contains(&event_type) {
+        return Some(format!("unknown event {event_type}"));
+    }
+    if event_type != "system" {
+        return None;
+    }
+    match event.get("subtype").and_then(serde_json::Value::as_str) {
+        Some(subtype) if KNOWN_SYSTEM_SUBTYPES.contains(&subtype) => None,
+        Some(subtype) => Some(format!("unknown event system/{subtype}")),
+        None => Some("unknown event system/?".to_string()),
+    }
+}
+
+/// `text` cut to its first [`MAX_STORED_CHARS`] characters, so an id or name
+/// the agent writes takes bounded memory and every lookup cuts the same way.
+fn cut(text: &str) -> &str {
+    text.char_indices()
+        .nth(MAX_STORED_CHARS)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
 /// `task {task_type}`, or `task untyped` when no type is known.
