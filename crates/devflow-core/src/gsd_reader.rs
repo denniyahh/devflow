@@ -709,6 +709,25 @@ pub fn phase_complete(
     Ok(value)
 }
 
+/// Set `phase`'s `## Progress` row in ROADMAP.md through GSD's own writer,
+/// `query roadmap.update-plan-progress <phase> --json-errors` (#381): GSD
+/// counts the phase's plans and summaries and writes the row, Complete with
+/// its date once the phase is complete. `phase.complete` can leave that row
+/// unedited (commit 07a031f), so the completion step runs this before its
+/// commit. DevFlow edits no planning file itself.
+///
+/// Returns GSD's `updated`: `true` when it rewrote ROADMAP.md. A decline exits
+/// 0 with `updated: false`; a reply whose `updated` is not a JSON boolean is a
+/// failure.
+pub fn update_plan_progress(
+    home: &Path,
+    evidence_root: &Path,
+    phase: PhaseId,
+) -> Result<bool, ReaderFailure> {
+    let _ = (home, evidence_root, phase);
+    Ok(false)
+}
+
 /// Commit `files` with `message` through GSD's own
 /// `query commit <message> --json-errors --files <files…>` (the operator's
 /// plan-phase answer, 2026-11-20: after `phase.complete`, GSD commits what it
@@ -843,6 +862,49 @@ mod tests {
             fx.cwd(),
             fx.root.canonicalize().unwrap(),
             "in the evidence root"
+        );
+    }
+
+    #[test]
+    fn update_plan_progress_runs_gsds_writer_by_argv() {
+        let fx = Fixture::new();
+        fx.plant_printing(
+            r#"{"updated":true,"phase":"53.1","status":"Complete","complete":true}"#,
+            0,
+        );
+
+        let updated = update_plan_progress(&fx.home, &fx.root, PhaseId::with_minor(53, 1))
+            .expect("an update reply");
+
+        assert!(updated, "GSD reported it updated ROADMAP.md");
+        assert_eq!(
+            fx.argv(),
+            vec![
+                "query",
+                "roadmap.update-plan-progress",
+                "53.1",
+                "--json-errors"
+            ],
+            "GSD's Progress-row writer by argv"
+        );
+        assert_eq!(
+            fx.cwd(),
+            fx.root.canonicalize().unwrap(),
+            "in the evidence root"
+        );
+    }
+
+    #[test]
+    fn an_update_plan_progress_reply_without_a_boolean_updated_is_a_failure() {
+        let fx = Fixture::new();
+        fx.plant_printing(r#"{"updated":"yes"}"#, 0);
+
+        let failure = update_plan_progress(&fx.home, &fx.root, PhaseId::with_minor(53, 1))
+            .expect_err("a non-boolean updated is a failure");
+
+        assert!(
+            matches!(&failure, ReaderFailure::MissingField { key } if key == "updated"),
+            "{failure:?}"
         );
     }
 
