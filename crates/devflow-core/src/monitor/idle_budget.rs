@@ -39,6 +39,20 @@ pub(crate) const EXTENDED_BUDGET: Duration = Duration::from_secs(1800);
 /// Unicode scalar values (D-10, #362-3).
 pub(crate) const MAX_TEXT_FIELD_CHARS: usize = 64;
 
+/// The most open items one tracker holds across calls, tasks, attached
+/// partway items and background entries. Bounds the memory a stream that
+/// opens items forever can take; past it the budget in force is the extended
+/// one, naming `untracked items`, never a shorter one (RESEARCH Security).
+pub(crate) const MAX_TRACKED_ITEMS: usize = 4096;
+
+/// The most call ids one tracker remembers as seen. Bounds the memory a stream
+/// that opens and closes calls forever can take; past it the budget in force
+/// is the extended one, naming `untracked items` (RESEARCH Security).
+pub(crate) const MAX_SEEN_IDS: usize = 65536;
+
+/// The most distinct unknown-event labels one tracker logs.
+const MAX_LOGGED_UNKNOWN_LABELS: usize = 32;
+
 /// The tools whose calls finish in the time of a reply: short wherever they
 /// run (D-07).
 const SHORT_TOOLS: &[&str] = &[
@@ -398,6 +412,9 @@ pub(crate) struct IdleTracker {
     /// The open sequence: each newly opened item takes the next value, so a
     /// tie names the item opened latest.
     next_seq: u64,
+    /// The unknown-event labels already logged, at most
+    /// [`MAX_LOGGED_UNKNOWN_LABELS`].
+    logged_unknown: HashSet<String>,
 }
 
 impl IdleTracker {
@@ -1463,5 +1480,225 @@ mod tests {
             extended_kill_text(&budget, secs(0)),
             "extended budget 1800s, silent 1800s, open: task untyped t-9, age 1800s"
         );
+    }
+
+    fn system(subtype: &str, fields: serde_json::Value) -> serde_json::Value {
+        let mut line = serde_json::json!({"type": "system", "subtype": subtype});
+        if let (Some(line), Some(fields)) = (line.as_object_mut(), fields.as_object()) {
+            line.extend(fields.clone());
+        }
+        line
+    }
+
+    fn api_retry(delay: serde_json::Value) -> serde_json::Value {
+        system("api_retry", serde_json::json!({"retry_delay_ms": delay}))
+    }
+
+    fn status(status: serde_json::Value) -> serde_json::Value {
+        system("status", serde_json::json!({"status": status}))
+    }
+
+    #[test]
+    fn an_api_retry_is_bounded_by_its_delay_plus_two_minutes() {
+        let budget = budget_after(&[(secs(0), api_retry(serde_json::json!(34_897)))]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, millis(154_897), "{budget:?}");
+        assert_eq!(label_of(&budget), Some("api_retry"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_huge_retry_delay_is_capped_at_the_extended_budget() {
+        let budget = budget_after(&[(secs(0), api_retry(serde_json::json!(u64::MAX)))]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(budget.limit, secs(1800), "{budget:?}");
+        let Wake::Kill(kill) = judge_wake(&budget, None, secs(1800), secs(1800)) else {
+            panic!("a retry delay of u64::MAX was not capped: {budget:?}");
+        };
+        assert_eq!(
+            kill.text(),
+            "bounded budget 1800s, silent 1800s, open: api_retry, age 1800s"
+        );
+    }
+
+    #[test]
+    fn the_next_assistant_line_clears_a_pending_retry() {
+        let budget = budget_after(&[
+            (secs(0), api_retry(serde_json::json!(34_897))),
+            (secs(40), assistant_text()),
+        ]);
+        assert_eq!(budget, Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn an_api_retry_without_a_readable_delay_is_extended() {
+        let budget = budget_after(&[(secs(0), system("api_retry", serde_json::json!({})))]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("api_retry"), "{budget:?}");
+    }
+
+    #[test]
+    fn compaction_is_extended_until_its_boundary() {
+        let mut tracker = IdleTracker::default();
+        tracker.observe(&status(serde_json::json!("compacting")), secs(0));
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("compaction"), "{budget:?}");
+        tracker.observe(&system("compact_boundary", serde_json::json!({})), secs(30));
+        assert_eq!(
+            tracker.budget_in_force(&budgets()),
+            Budget::short(&budgets())
+        );
+    }
+
+    #[test]
+    fn a_status_other_than_compacting_ends_compaction() {
+        let budget = budget_after(&[
+            (secs(0), status(serde_json::json!("compacting"))),
+            (secs(30), status(serde_json::Value::Null)),
+        ]);
+        assert_eq!(budget, Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn an_unknown_event_type_makes_the_following_silence_extended() {
+        let budget = budget_after(&[(secs(0), serde_json::json!({"type": "brand_new_event"}))]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(
+            label_of(&budget),
+            Some("unknown event brand_new_event"),
+            "{budget:?}"
+        );
+    }
+
+    #[test]
+    fn the_next_known_line_ends_an_unknown_events_extension() {
+        let budget = budget_after(&[
+            (secs(0), serde_json::json!({"type": "brand_new_event"})),
+            (secs(1), assistant_text()),
+        ]);
+        assert_eq!(budget, Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn an_unknown_system_subtype_is_an_unknown_event() {
+        let budget = budget_after(&[(secs(0), system("brand_new", serde_json::json!({})))]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(
+            label_of(&budget),
+            Some("unknown event system/brand_new"),
+            "{budget:?}"
+        );
+    }
+
+    #[test]
+    fn a_tool_use_without_an_id_is_an_unknown_event() {
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {}}]},
+        });
+        let budget = budget_after(&[(secs(0), line)]);
+        assert_eq!(budget.class, BudgetClass::Extended, "{budget:?}");
+        assert_eq!(
+            label_of(&budget),
+            Some("unknown event tool_use"),
+            "{budget:?}"
+        );
+    }
+
+    fn stream_event() -> serde_json::Value {
+        serde_json::json!({
+            "type": "stream_event",
+            "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}},
+        })
+    }
+
+    #[test]
+    fn a_stream_event_after_a_bash_call_keeps_the_bash_as_the_item() {
+        let budget = budget_after(&[
+            (secs(0), assistant_tool_use("c-1", "Bash", bash(300_000))),
+            (secs(1), stream_event()),
+        ]);
+        assert_eq!(budget.class, BudgetClass::Bounded, "{budget:?}");
+        assert_eq!(label_of(&budget), Some("Bash"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_stream_event_with_nothing_open_stays_short() {
+        let budget = budget_after(&[(secs(0), stream_event())]);
+        assert_eq!(budget, Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn a_vcs_state_changed_line_changes_no_budget() {
+        let line = system("vcs_state_changed", serde_json::json!({}));
+        assert_eq!(budget_after(&[(secs(0), line)]), Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn a_permission_denied_line_changes_no_budget() {
+        let line = system(
+            "permission_denied",
+            serde_json::json!({"tool_name": "Bash"}),
+        );
+        assert_eq!(budget_after(&[(secs(0), line)]), Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn a_commands_changed_line_changes_no_budget() {
+        let line = system("commands_changed", serde_json::json!({}));
+        assert_eq!(budget_after(&[(secs(0), line)]), Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn a_command_lifecycle_line_changes_no_budget() {
+        let line = serde_json::json!({"type": "command_lifecycle", "state": "started"});
+        assert_eq!(budget_after(&[(secs(0), line)]), Budget::short(&budgets()));
+    }
+
+    #[test]
+    fn an_unknown_event_type_is_logged_once() {
+        let mut tracker = IdleTracker::default();
+        let line = serde_json::json!({"type": "brand_new_event"});
+        tracker.observe(&line, secs(0));
+        tracker.observe(&line, secs(1));
+        assert_eq!(
+            tracker.logged_unknown.len(),
+            1,
+            "{:?}",
+            tracker.logged_unknown
+        );
+    }
+
+    fn untracked_budget(tracker: &IdleTracker) {
+        let budget = tracker.budget_in_force(&budgets());
+        assert_eq!(budget.class, BudgetClass::Extended, "{:?}", budget.item);
+        assert_eq!(label_of(&budget), Some("untracked items"), "{budget:?}");
+    }
+
+    #[test]
+    fn a_tracker_past_its_item_cap_falls_to_the_extended_budget() {
+        let mut tracker = IdleTracker::default();
+        for n in 0..=MAX_TRACKED_ITEMS {
+            let id = format!("r-{n}");
+            tracker.observe(
+                &assistant_tool_use(&id, "Read", serde_json::json!({})),
+                secs(1),
+            );
+        }
+        untracked_budget(&tracker);
+    }
+
+    #[test]
+    fn a_tracker_past_its_seen_id_cap_falls_to_the_extended_budget() {
+        let mut tracker = IdleTracker::default();
+        for n in 0..=MAX_SEEN_IDS {
+            let id = format!("r-{n}");
+            tracker.observe(
+                &assistant_tool_use(&id, "Read", serde_json::json!({})),
+                secs(1),
+            );
+            tracker.observe(&tool_result(&id), secs(1));
+        }
+        untracked_budget(&tracker);
     }
 }
