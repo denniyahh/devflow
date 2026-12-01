@@ -1,0 +1,47 @@
+{"fixture": "t2_fg_subagent_bash", "claude_code": "2.1.332", "source": "trial:t2_fg_subagent_bash", "timing": "recorded", "closing_line": 36, "short_secs": 120, "expect_kill_text": "extended budget 1800s, silent 1800s, open: task local_agent aeabc5d6ddaa61f3a, age 1807s", "min_surviving_short_ms": 2889, "marker_before_cut": false}
+{"at_ms": 1201, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1208, "event": {"type": "system", "subtype": "hook_started"}}
+{"at_ms": 1425, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 1445, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 1445, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 1455, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 1906, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 1924, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 1924, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 1924, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 4161, "event": {"type": "system", "subtype": "hook_response"}}
+{"at_ms": 7049, "event": {"type": "system", "subtype": "init"}}
+{"at_ms": 8617, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 8685, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 8739, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "thinking"}]}}}
+{"at_ms": 9299, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "name": "Agent"}]}}}
+{"at_ms": 9441, "event": {"type": "rate_limit_event"}}
+{"at_ms": 9949, "event": {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "aeabc5d6ddaa61f3a", "task_type": "local_agent"}]}}
+{"at_ms": 9956, "event": {"type": "system", "subtype": "task_started", "tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "task_id": "aeabc5d6ddaa61f3a", "task_type": "local_agent"}}
+{"at_ms": 10483, "event": {"type": "user", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY"}]}}}
+{"at_ms": 11893, "event": {"type": "assistant", "parent_tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "message": {"content": [{"type": "thinking"}]}}}
+{"at_ms": 12049, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 12204, "event": {"type": "assistant", "parent_tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "message": {"content": [{"type": "tool_use", "id": "toolu_01VSYEBmd6AgaPhU7d6LkDna", "name": "Bash", "input": {"timeout": 300000}}]}}}
+{"at_ms": 12218, "event": {"type": "system", "subtype": "task_progress", "tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "task_id": "aeabc5d6ddaa61f3a"}}
+{"at_ms": 12817, "event": {"type": "system", "subtype": "thinking_tokens"}}
+{"at_ms": 12821, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "thinking"}]}}}
+{"at_ms": 13206, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text"}]}}}
+{"at_ms": 17093, "event": {"type": "system", "subtype": "task_started", "tool_use_id": "toolu_01VSYEBmd6AgaPhU7d6LkDna", "task_id": "bx4opmmut", "task_type": "local_bash"}}
+{"at_ms": 214178, "event": {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_01VSYEBmd6AgaPhU7d6LkDna", "task_id": "bx4opmmut", "status": "completed"}}
+{"at_ms": 214268, "event": {"type": "user", "parent_tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_01VSYEBmd6AgaPhU7d6LkDna"}]}}}
+{"at_ms": 215695, "event": {"type": "assistant", "parent_tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "message": {"content": [{"type": "text"}]}}}
+{"at_ms": 215708, "event": {"type": "rate_limit_event"}}
+{"at_ms": 215825, "event": {"type": "system", "subtype": "task_updated", "task_id": "aeabc5d6ddaa61f3a", "patch": {"status": "completed"}}}
+{"at_ms": 215825, "event": {"type": "system", "subtype": "task_notification", "tool_use_id": "toolu_01AAMFFtuM1q7eXSxVXNLqUY", "task_id": "aeabc5d6ddaa61f3a", "status": "completed"}}
+{"at_ms": 215826, "event": {"type": "system", "subtype": "background_tasks_changed", "tasks": []}}
+{"at_ms": 215890, "event": {"type": "system", "subtype": "init"}}
+{"at_ms": 216842, "event": {"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text"}]}}}
+{"at_ms": 216940, "event": {"type": "result", "subtype": "success"}}
+{"at_ms": 216940, "event": {"type": "result", "subtype": "success"}}
