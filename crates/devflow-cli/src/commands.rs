@@ -18246,6 +18246,87 @@ mod tests {
         );
     }
 
+    /// The `run_status` line of a live run at `stage` with `gate_pending`, whose gate
+    /// file is opened with `kind` (`None`: a kindless file) and `context`; with the
+    /// gate's id, the runner hold and the waiter registration the caller keeps.
+    fn live_gate_line(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        kind: Option<GateKind>,
+        context: &str,
+    ) -> (String, String, liveness::Hold, WaiterRegistration) {
+        let hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let registration = registered_gate_of(root, phase, stage, kind, context);
+        let gate_id = crate::pipeline_gate::read_gate_file(root, phase, stage)
+            .expect("the planted gate file reads")
+            .gate_id;
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .expect("a live run has a status")
+            .line(phase);
+        (line, gate_id, hold, registration)
+    }
+
+    /// D-11, D-15: a live run at a preflight gate names approve and stop, each command
+    /// carrying the gate's stage and id, and never reject, which a preflight gate refuses.
+    #[test]
+    fn a_preflight_gate_line_does_not_name_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5431), Stage::Code);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "a preflight gate line does not name approve with its stage and id: {line}"
+        );
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("gate reject"),
+            "a preflight gate line names reject, which the gate refuses: {line}"
+        );
+        registration.finish();
+    }
+
+    /// D-15 control: a verification gate accepts both answers, so its line names
+    /// approve and reject, each with the gate's stage and id.
+    #[test]
+    fn a_verification_gate_line_names_approve_and_reject_with_the_gate_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5432), Stage::Validate);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::HumanNeeded),
+            "human sign-off needed",
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate reject {phase} --stage {stage} --gate-id {gate_id} --note <reason>`"
+            )),
+            "a verification gate line does not name reject with its stage and id: {line}"
+        );
+        registration.finish();
+    }
+
     /// F20, in a process of its own: a run branch whose recorded base is gone is still
     /// listed by name, with that base and `not compared`.
     #[test]
