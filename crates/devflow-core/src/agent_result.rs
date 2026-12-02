@@ -1233,6 +1233,13 @@ fn last_top_level_result(events: &[serde_json::Value]) -> Option<&serde_json::Va
     })
 }
 
+/// A top-level Claude `result` event: the session's final verdict. The
+/// verdict's torn check and the monitor's denial answer scope a torn line by
+/// this one predicate, so they agree on the same capture bytes (#384).
+fn is_top_level_result(event: &serde_json::Value) -> bool {
+    event.get("type").and_then(serde_json::Value::as_str) == Some("result") && is_top_level(event)
+}
+
 /// Whether a declared canary `token` came back inside a TOP-LEVEL `result`
 /// event of this capture (D-13).
 ///
@@ -1612,15 +1619,14 @@ fn parse_claude_event_result(stdout: &str) -> Option<AgentResult> {
     // JSON lines and resurrect it through the back door. The cost is a false
     // failure when the torn trailing line was a quiet task-notification turn;
     // that reads as loop-back noise, not a silent wrong advance.
-    if capture.torn_json_after_last_matching(|v| {
-        v.get("type").and_then(serde_json::Value::as_str) == Some("result") && is_top_level(v)
-    }) {
+    if capture.torn_json_after_last_matching(is_top_level_result) {
         return Some(indeterminate_capture_failure());
     }
 
     // The torn guard above already returns for every capture the shared rule
-    // reads as torn; going through it anyway keeps one precedence rule for the
-    // verdict and the monitor (D-16).
+    // reads as torn (#384: the rule uses the same result-scoped torn check);
+    // going through it anyway keeps one precedence rule for the verdict and
+    // the monitor (D-16).
     if let (CaptureDenial::Denied, Some(retry)) = classify_capture_denial(&capture) {
         return Some(rate_limited_result(retry));
     }
@@ -2333,21 +2339,23 @@ pub fn capture_shows_rate_limit_denial(project_root: &Path, phase: PhaseId) -> b
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureDenial {
     /// [`detect_claude_stream_rate_limit`] finds an explicit denial, and no
-    /// torn JSON line follows the last parsed event.
+    /// torn JSON line follows the last top-level `result` (or sits anywhere,
+    /// when there is none).
     Denied,
     /// No denial, and no torn JSON line after the last parsed event (a missing
     /// capture also answers this).
     NotDenied,
-    /// A torn JSON line sits after the last parsed event, whether or not a
-    /// denial was parsed before it: the torn line may be the one that said
-    /// "denied", or a later event that replaced an earlier denial.
-    TornAfterLastEvent,
+    /// A torn JSON line sits after the last parsed event, or, when a denial
+    /// was parsed, after the last top-level `result` (#384): the torn line may
+    /// be the one that said "denied", or a later event that replaced an
+    /// earlier denial.
+    Torn,
 }
 
 /// The three-way denial answer for the phase's capture, from ONE parse.
 ///
 /// The monitor's idle path calls this to decide between suppressing the
-/// idle-timeout record (`Denied`), writing it flagged (`TornAfterLastEvent`)
+/// idle-timeout record (`Denied`), writing it flagged (`Torn`)
 /// and writing it as before (`NotDenied`); [`parse_idle_timeout_side_channel`]
 /// calls it again at read time, because the partial line of a killed child
 /// reaches the capture only at EOF, after the monitor's check. That re-check
@@ -2369,16 +2377,23 @@ pub(crate) fn capture_rate_limit_denial(project_root: &Path, phase: PhaseId) -> 
 /// idle-timeout record, so the verdict sees the torn line and returns an
 /// indeterminate `Failed` (a gate, no failover, no cron; known residual,
 /// backlog 999.207). The rule itself: a torn
-/// JSON line after the last parsed event wins over a parsed denial, because
+/// JSON line after the last parsed event, or anywhere after the last top-level
+/// `result` when a denial was parsed (the verdict's own torn check, #384),
+/// wins over a parsed denial, because
 /// [`detect_claude_stream_rate_limit`] takes the last rate-limit event and the
 /// torn line may be a later one, or a result, that replaced the denial. Nothing
 /// that survives before the tear stands in for it. The retry text comes back
 /// only with [`CaptureDenial::Denied`].
 fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<String>) {
     if capture.torn_json_after_last_matching(|_| true) {
-        return (CaptureDenial::TornAfterLastEvent, None);
+        return (CaptureDenial::Torn, None);
     }
     match detect_claude_stream_rate_limit(&capture.events) {
+        // #384: the verdict's own torn check, so a torn line mid-stream with
+        // no result after it is torn for both, whatever parsed event follows.
+        Some(_) if capture.torn_json_after_last_matching(is_top_level_result) => {
+            (CaptureDenial::Torn, None)
+        }
         Some(retry) => (CaptureDenial::Denied, Some(retry)),
         None => (CaptureDenial::NotDenied, None),
     }
@@ -2392,7 +2407,7 @@ fn classify_capture_denial(capture: &ParsedCapture) -> (CaptureDenial, Option<St
 /// but only Claude's `rate_limit_event` is a denial the classifier can read, so
 /// "a quota denial cannot be ruled out" would claim a gap that an Antigravity
 /// capture has whether or not its last line is torn.
-const TORN_FINAL_LINE_SEGMENT: &str = "torn final line after the last parsed event";
+const TORN_FINAL_LINE_SEGMENT: &str = "torn JSON line with no parsed result after it";
 
 fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Option<AgentResult> {
     let path = idle_timeout_path(project_root, phase);
@@ -2438,7 +2453,7 @@ fn parse_idle_timeout_side_channel(project_root: &Path, phase: PhaseId) -> Optio
     // child's partial line is teed at EOF, after the monitor checked), leads
     // the clause. It changes the wording only; the verdict stays IdleTimeout.
     let torn = on_disk.capture_torn_final_line
-        || capture_rate_limit_denial(project_root, phase) == CaptureDenial::TornAfterLastEvent;
+        || capture_rate_limit_denial(project_root, phase) == CaptureDenial::Torn;
     // D-10: the class segment sits after the torn segment and before the last
     // result, so it survives the clause cap when the last result is long.
     let segments: Vec<String> = torn
@@ -6383,7 +6398,7 @@ mod tests {
             .unwrap_or_else(|| panic!("the reason has no clause: {reason}"));
         assert!(
             clause.starts_with(
-                "torn final line after the last parsed event; extended budget 1800s; \
+                "torn JSON line with no parsed result after it; extended budget 1800s; \
                  last result:"
             ),
             "clause: {clause}"
@@ -6526,7 +6541,7 @@ mod tests {
 
     /// The torn segment's fixed text, pinned here as a literal so a change to
     /// the production wording fails a test.
-    const TORN_SEGMENT_TEXT: &str = "torn final line after the last parsed event";
+    const TORN_SEGMENT_TEXT: &str = "torn JSON line with no parsed result after it";
 
     /// A torn line cut inside a `result` event's type, as a killed child
     /// leaves it.
@@ -6551,7 +6566,7 @@ mod tests {
 
         assert_eq!(
             capture_rate_limit_denial(root, phase),
-            CaptureDenial::TornAfterLastEvent,
+            CaptureDenial::Torn,
             "the monitor read a denial with a torn line after it as a proven denial"
         );
         let verdict = parse_claude_event_result(&lines.join("\n"))
@@ -6563,6 +6578,37 @@ mod tests {
         );
         let layer1 = evaluate_layer1(root, phase).expect("the capture yields a verdict");
         assert_ne!(layer1.status, AgentStatus::RateLimited, "{layer1:?}");
+    }
+
+    /// #384: a quota denial, a torn line, then a later parsed event and no
+    /// `result` is torn for the monitor and an indeterminate `Failed` for the
+    /// verdict, over the same bytes: the torn line may be a later event or the
+    /// result that replaced the denial, and a later parsed event does not
+    /// restore what was lost.
+    #[test]
+    fn a_denial_a_torn_line_and_a_later_event_is_torn_for_the_monitor_and_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let phase = PhaseId::new(76);
+        let lines = [
+            V3_INIT_EVENT.to_string(),
+            v3_rate_limit_event("rejected"),
+            TORN_RESULT_LINE.to_string(),
+            r#"{"type":"stream_event","event":{"type":"message_start"},"session_id":"s-rl"}"#
+                .to_string(),
+        ];
+        write_capture_lines(root, phase, &lines);
+
+        assert_eq!(
+            capture_rate_limit_denial(root, phase),
+            CaptureDenial::Torn,
+            "the monitor read a denial with a torn line after it as a proven denial"
+        );
+        let verdict = parse_claude_event_result(&lines.join("\n"))
+            .expect("a Claude stream capture yields a verdict");
+        assert_eq!(verdict.status, AgentStatus::Failed, "{verdict:?}");
+        assert_eq!(verdict.reason, indeterminate_capture_failure().reason);
     }
 
     /// The control for the test above: the same denial with no torn tail is a
@@ -6607,7 +6653,7 @@ mod tests {
         );
         assert_eq!(
             capture_rate_limit_denial(root, torn),
-            CaptureDenial::TornAfterLastEvent,
+            CaptureDenial::Torn,
             "a capture ending in a torn rate-limit line read as a clean ending"
         );
 
@@ -6626,7 +6672,7 @@ mod tests {
             "the torn segment must open the clause; got: {reason}"
         );
         assert_eq!(
-            reason.matches("torn final line").count(),
+            reason.matches("torn JSON line").count(),
             1,
             "the torn text belongs in one place; got: {reason}"
         );

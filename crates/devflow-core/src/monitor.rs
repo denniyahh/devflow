@@ -1677,11 +1677,11 @@ fn fire_idle_timeout(
     // 1c. A torn final line is recorded, never suppressed: the write below is
     //     still what stops Layer 2 scoring partial commits as success. The
     //     flag puts the torn segment at the front of the reason's clause.
-    let torn = denial == CaptureDenial::TornAfterLastEvent;
+    let torn = denial == CaptureDenial::Torn;
     if torn {
         warn!(
-            "idle timeout after {idle_secs}s: the capture ends in a torn JSON line after its \
-             last parsed event, so if the agent is Claude a quota denial cannot be ruled out \
+            "idle timeout after {idle_secs}s: the capture has a torn JSON line with no parsed \
+             result after it, so if the agent is Claude a quota denial cannot be ruled out \
              (only Claude's stream is classified for one); recording the timeout with \
              capture_torn_final_line"
         );
@@ -6346,17 +6346,13 @@ exit 0
         assert_eq!(with.reason, without.reason);
     }
 
-    /// Review #10: a quota denial, an unparsed line, then a partial message
-    /// and silence is still classified as a quota denial by the monitor (no
-    /// idle-timeout record), because the first delta after an unparsed line is
-    /// teed and the filter invents no torn tail. Its negative control is
-    /// `a_denial_followed_by_a_torn_line_at_the_idle_timeout_is_recorded_not_suppressed`,
-    /// the same stream without the delta, which records an idle timeout. The
-    /// verdict is the one the same stream gives unfiltered; today that is an
-    /// indeterminate `Failed`, not `RateLimited`, because the verdict's torn
-    /// check runs before its denial check (#384).
+    /// Review #10 and #384: a quota denial, an unparsed line, then a partial
+    /// message and silence records an idle timeout flagged torn, because the
+    /// torn line may be the event that replaced the denial, and the verdict
+    /// reads it the same way. The first delta after the unparsed line is teed,
+    /// so the filtered capture and its verdict equal the unfiltered stream's.
     #[test]
-    fn a_denial_a_torn_line_and_a_delta_classify_as_a_quota_denial() {
+    fn a_denial_a_torn_line_and_a_delta_record_a_torn_idle_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(64);
@@ -6375,9 +6371,12 @@ exit 0
 "#
         );
         supervise_claude_stub(root, phase, PARTIAL_MESSAGE_WINDOW, script);
+        let record = std::fs::read_to_string(crate::agent_result::idle_timeout_path(root, phase))
+            .expect("the monitor read the denial behind a torn line as proven");
         assert!(
-            !crate::agent_result::idle_timeout_path(root, phase).exists(),
-            "the quota denial was hidden behind a torn tail the filter invented"
+            serde_json::from_str::<serde_json::Value>(&record).unwrap()["capture_torn_final_line"]
+                == true,
+            "the idle-timeout record is not flagged torn: {record}"
         );
         let (capture, _) = capture_line_types(root, phase);
         assert_eq!(
@@ -6385,20 +6384,25 @@ exit 0
             Some(STREAM_EVENT_LINE),
             "the first delta after the unparsed line must be teed: {capture}"
         );
-        let unfiltered_dir = tempfile::tempdir().unwrap();
-        let unfiltered_capture = crate::agent_result::stdout_path(unfiltered_dir.path(), phase);
-        std::fs::create_dir_all(unfiltered_capture.parent().unwrap()).unwrap();
-        std::fs::write(
-            &unfiltered_capture,
-            format!("{INIT_LINE}\n{denial}\n{torn}\n{STREAM_EVENT_LINE}\n"),
-        )
-        .unwrap();
+        assert_eq!(
+            capture.lines().collect::<Vec<_>>(),
+            [INIT_LINE, denial, torn, STREAM_EVENT_LINE],
+            "the filtered capture differs from the unfiltered stream"
+        );
         let verdict =
             crate::agent_result::evaluate_layer1(root, phase).expect("the capture is a verdict");
-        let unfiltered = crate::agent_result::evaluate_layer1(unfiltered_dir.path(), phase)
-            .expect("the unfiltered stream is a verdict");
-        assert_eq!(verdict.status, unfiltered.status, "{verdict:?}");
-        assert_eq!(verdict.reason, unfiltered.reason, "{verdict:?}");
+        assert_eq!(
+            verdict.status,
+            crate::agent_result::AgentStatus::IdleTimeout,
+            "{verdict:?}"
+        );
+        assert!(
+            verdict
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("idle timeout (torn JSON line")),
+            "{verdict:?}"
+        );
     }
 
     #[test]
