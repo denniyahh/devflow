@@ -2680,6 +2680,100 @@ fn runner_pid_note(pid: Option<u32>) -> String {
     pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
 }
 
+/// The gate a live run with `gate_pending` waits at, as its gate file reads (D-11).
+/// Named apart from [`OpenGate`], the gate directory's listing entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingGate {
+    /// The gate file reads: its stage, its recorded kind and its id.
+    Read {
+        /// The stage whose gate file this is.
+        stage: Stage,
+        /// The gate's recorded kind; `None` for a kindless file.
+        kind: Option<GateKind>,
+        /// The gate's id as its file records it.
+        gate_id: String,
+    },
+    /// A gate file exists and does not read, so no answer can be written to it.
+    Unreadable,
+    /// The state records the gate and its file is not written yet.
+    NotWritten,
+    /// No stage is known, so no gate file can be looked up.
+    StageUnknown,
+}
+
+/// The gate `phase` waits at, read from its gate file at `stage` (D-11).
+pub(crate) fn read_pending_gate(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+) -> PendingGate {
+    let Some(stage) = stage else {
+        return PendingGate::StageUnknown;
+    };
+    match crate::pipeline_gate::read_gate_file(project_root, phase, stage) {
+        Some(gate) => PendingGate::Read {
+            stage,
+            kind: gate.gate_kind,
+            gate_id: gate.gate_id,
+        },
+        None if Gates::gate_path(project_root, phase, stage).exists() => PendingGate::Unreadable,
+        None => PendingGate::NotWritten,
+    }
+}
+
+/// D-11, D-15: the answers `gate` accepts and the ways to end the run, each a command
+/// that names the gate's stage and id, so it answers that gate and no other. The verbs
+/// come from the routers the answer verbs enforce; the gate's context is never printed.
+pub(crate) fn gate_answer_clause(gate: &PendingGate, phase: PhaseId) -> String {
+    use crate::pipeline_outcomes::{
+        ApproveRoute, RejectRoute, approve_route_by_kind, reject_route_by_kind, unread_evidence,
+    };
+    let stop = format!("`devflow stop --phase {phase}`");
+    let (stage, kind, gate_id) = match gate {
+        PendingGate::Read {
+            stage,
+            kind,
+            gate_id,
+        } => (stage, *kind, gate_id),
+        PendingGate::Unreadable => {
+            return format!(
+                "its gate file could not be read, so no answer can be written to it; end it \
+                 with {stop}"
+            );
+        }
+        PendingGate::NotWritten => {
+            return format!(
+                "its gate is still opening and takes no answer yet; end it with {stop}"
+            );
+        }
+        PendingGate::StageUnknown => {
+            return format!(
+                "its stage could not be read, so its gate cannot be named; end it with {stop}"
+            );
+        }
+    };
+    let target = format!("{phase} --stage {stage} --gate-id {gate_id}");
+    let mut answers = Vec::new();
+    if !matches!(
+        approve_route_by_kind(kind, None, unread_evidence),
+        ApproveRoute::Refused(_)
+    ) {
+        answers.push(format!("`devflow gate approve {target}`"));
+    }
+    if !matches!(
+        reject_route_by_kind(kind, None, "<reason>"),
+        RejectRoute::Refused(_)
+    ) {
+        answers.push(format!("`devflow gate reject {target} --note <reason>`"));
+    }
+    let end = format!("end it with `devflow gate abort {target}` or {stop}");
+    if answers.is_empty() {
+        end
+    } else {
+        format!("answer it with {}; {end}", answers.join(" or "))
+    }
+}
+
 /// D-09: a phase's run as `status` and `logs -f` name it, one word and the verb that
 /// applies, from [`runner_liveness`] first and only then the state (RESEARCH "Guard
 /// Sequence and Status Classification").
@@ -2693,6 +2787,9 @@ pub(crate) enum RunStatus {
         stage: Option<Stage>,
         /// Whether the state records a gate the runner is waiting on.
         gate_pending: bool,
+        /// The gate the runner waits at, read from its file (D-11); `None` when no gate
+        /// is pending.
+        gate: Option<PendingGate>,
         /// The question gate open at the state's stage, which the `__ask` server opens
         /// with `gate_pending` false (F12); `None` with no state or no question.
         question: Option<GateId>,
@@ -2759,14 +2856,13 @@ impl RunStatus {
             RunStatus::Live {
                 pid,
                 stage,
-                gate_pending: true,
+                gate: Some(gate),
                 ..
             } => format!(
-                "{word}{runner}, waiting at its {stage} gate — answer it with `devflow gate \
-                 approve {phase}` or `devflow gate reject {phase} --note <reason>`; end it with \
-                 {stop}",
+                "{word}{runner}, waiting at its {stage} gate — {clause}",
                 runner = runner_note(*pid),
                 stage = stage.map_or_else(|| "pending".to_string(), |stage| stage.to_string()),
+                clause = gate_answer_clause(gate, phase),
             ),
             RunStatus::Live {
                 pid,
@@ -2864,10 +2960,13 @@ pub(crate) fn run_status(
     match runner_liveness(project_root, phase) {
         Err(why) => return Some(RunStatus::Error(why)),
         Ok(RunnerLiveness::Live { pid }) => {
+            let gate_pending = loaded.is_some_and(|state| state.gate_pending);
+            let stage = loaded.map(|state| state.stage);
             return Some(RunStatus::Live {
                 pid,
-                stage: loaded.map(|state| state.stage),
-                gate_pending: loaded.is_some_and(|state| state.gate_pending),
+                stage,
+                gate_pending,
+                gate: gate_pending.then(|| read_pending_gate(project_root, phase, stage)),
                 question: loaded.and_then(|state| open_question_of(project_root, state)),
             });
         }
@@ -5003,6 +5102,7 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                     pid,
                     stage: Some(s.stage),
                     gate_pending: true,
+                    gate: None,
                     question: None,
                 }
                 .line(phase);
@@ -18232,6 +18332,7 @@ mod tests {
             pid: Some(42),
             stage: Some(Stage::Plan),
             gate_pending: false,
+            gate: None,
             question,
         };
         let line = live(Some(gate_id)).line(phase);
