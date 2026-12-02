@@ -3508,6 +3508,27 @@ mod tests {
         crate::pipeline_outcomes::can_finish(&evidence).expect("the evidence passes can_finish")
     }
 
+    /// 54.3 R2-C1: the finish record names the launch that finished, beside its existing
+    /// fields.
+    #[test]
+    fn a_finish_record_carries_the_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5432));
+        let mut state = noted_state(root, phase, Stage::Validate);
+        state.launch_id = Some("00000000000000a1".to_string());
+        workflow::save_state(&state).unwrap();
+        finish_run(root, &mut state, test_permit()).unwrap();
+        let finished = events_named(root, "workflow_finished");
+        assert_eq!(finished.len(), 1, "{finished:?}");
+        assert_eq!(
+            finished[0]["launch_id"], "00000000000000a1",
+            "{}",
+            finished[0]
+        );
+        assert_eq!(finished[0]["reason"], "finished", "{}", finished[0]);
+        assert_eq!(finished[0]["shipped"], false, "{}", finished[0]);
+    }
+
     /// A rate-limit gate file for phase 1's Code stage, recording `not_before`.
     fn rate_limit_gate(not_before: Option<i64>) -> GateFile {
         GateFile {

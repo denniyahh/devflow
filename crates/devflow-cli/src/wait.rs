@@ -715,6 +715,50 @@ fn last_phase_event(
     Ok(last)
 }
 
+/// A position in the event log a follow reads on from (#376, 54.3 R2-C1, R3-C3).
+#[allow(dead_code, reason = "Plan 04's follow reads it")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LogCursor {
+    offset: u64,
+    file_id: Option<(u64, u64)>,
+    prefix_digest: u64,
+}
+
+#[allow(dead_code, reason = "Plan 04's follow reads it")]
+impl LogCursor {
+    /// The cursor at the end of `project_root`'s event log as it is now.
+    pub(crate) fn at_end(_project_root: &Path) -> LogCursor {
+        LogCursor {
+            offset: 0,
+            file_id: None,
+            prefix_digest: 0,
+        }
+    }
+}
+
+/// One terminal record of the event log.
+#[allow(dead_code, reason = "Plan 04's follow reads it")]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TerminalRecord {
+    /// The record's event name.
+    pub(crate) event: String,
+    /// The stop it records.
+    pub(crate) stop: StopKind,
+    /// The parsed line.
+    pub(crate) record: serde_json::Value,
+}
+
+/// The first terminal record of `phase`'s launch `launch` after `cursor`.
+#[allow(dead_code, reason = "Plan 04's follow reads it")]
+pub(crate) fn terminal_record_after(
+    _project_root: &Path,
+    _phase: PhaseId,
+    _cursor: &LogCursor,
+    _launch: Option<&str>,
+) -> Option<TerminalRecord> {
+    None
+}
+
 /// The line and code of a run still running at the deadline (D-03, D-04); `slow` when
 /// the user manager did not answer within the bound (C3).
 fn still_running(phase: PhaseId, stage: Option<Stage>, slow: bool) -> WaitOutcome {
@@ -1846,6 +1890,85 @@ mod tests {
         assert!(
             large_took < WAIT_BOUND / 2,
             "the large history took {large_took:?}"
+        );
+    }
+
+    /// Append a `workflow_finished` of `phase` with `reason`, carrying `launch` when it
+    /// is `Some`.
+    fn finished_of(root: &Path, phase: PhaseId, reason: &str, launch: Option<&str>) {
+        let mut fields = serde_json::json!({ "reason": reason });
+        if let Some(launch) = launch {
+            fields["launch_id"] = serde_json::json!(launch);
+        }
+        events::emit(root, phase, "workflow_finished", fields);
+    }
+
+    /// Replace the event log with a new file (a new inode) holding `lines`.
+    fn replace_log(root: &Path, lines: &[serde_json::Value]) {
+        let path = events::events_path(root);
+        let fresh = path.with_extension("new");
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&fresh, text).unwrap();
+        std::fs::rename(&fresh, &path).unwrap();
+    }
+
+    #[test]
+    fn the_cursor_reader_finds_its_launchs_stop_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7670));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        finished_of(root, phase, "stopped_at", Some("L0"));
+        finished_of(root, phase, "finished", Some("L1"));
+        let found =
+            terminal_record_after(root, phase, &cursor, Some("L1")).expect("L1's stop is found");
+        assert_eq!(found.record["launch_id"], "L1", "{:?}", found.record);
+        assert_eq!(found.stop, StopKind::Finished);
+        assert_eq!(found.event, "workflow_finished");
+        assert_eq!(
+            terminal_record_after(root, phase, &cursor, Some("L2")),
+            None,
+            "no record of another launch is L2's"
+        );
+    }
+
+    #[test]
+    fn a_follow_with_no_launch_id_matches_only_records_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7671));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        finished_of(root, phase, "stopped_at", Some("L1"));
+        finished_of(root, phase, "finished", None);
+        let found =
+            terminal_record_after(root, phase, &cursor, None).expect("the id-less stop is found");
+        assert_eq!(found.record["reason"], "finished", "{:?}", found.record);
+        assert!(
+            found.record.get("launch_id").is_none(),
+            "{:?}",
+            found.record
+        );
+
+        let all: Vec<serde_json::Value> = std::fs::read_to_string(events::events_path(root))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        replace_log(root, &all);
+        assert_eq!(
+            terminal_record_after(root, phase, &cursor, None),
+            None,
+            "a discarded cursor matches nothing for a follow without a launch id"
         );
     }
 }
