@@ -86,10 +86,10 @@ enum Command {
         ///
         /// Persisted in the run state (`state-NN.json`) before the first
         /// runner launches, and checked here as far as launch can tell: it
-        /// must differ from `--agent`, its binary must be installed and its
-        /// driver healthy, and in `--mode auto` it must be `claude` or
-        /// `antigravity` (the unattended launch shape). The full preflight runs
-        /// again at the handoff itself.
+        /// must differ from `--agent`, its binary must be installed, it must
+        /// have a `devflow_ask` registration (claude, codex or pi) and its
+        /// driver must be healthy. The full preflight runs again at the handoff
+        /// itself.
         ///
         /// Overrides a `fallback_agent` key in `devflow.toml` when both are
         /// given. No environment variable selects it.
