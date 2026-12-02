@@ -5096,13 +5096,14 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 }
             }
             // D-05 (OQ3): no boundary sits between a gate and the stage it leads to, so a
-            // run waiting at one is refused naming approve, reject and stop.
+            // run waiting at one is refused naming the answers its gate accepts and stop
+            // (D-11: the same clause `status` renders).
             if s.gate_pending {
                 let line = RunStatus::Live {
                     pid,
                     stage: Some(s.stage),
                     gate_pending: true,
-                    gate: None,
+                    gate: Some(read_pending_gate(project_root, phase, Some(s.stage))),
                     question: None,
                 }
                 .line(phase);
@@ -9078,9 +9079,18 @@ mod tests {
 
         let hold = liveness::claim_runner_lock(root, phase).expect("hold the runner lock");
         row("held", &loaded(&|_| {}), "live", &[&stop, &logs]);
-        let gate = format!("`devflow gate approve {phase}`");
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Code,
+            GateKind::StageFailure,
+            "code failed",
+        )
+        .unwrap();
+        let gate = format!("`devflow gate approve {phase} --stage code --gate-id ");
         let at_gate = loaded(&|state| state.gate_pending = true);
         row("held at a gate", &at_gate, "live", &[&gate, &stop]);
+        Gates::close(root, phase, Stage::Code).unwrap();
         row(
             "held, no state",
             &workflow::Existing::Missing,
@@ -9443,6 +9453,14 @@ mod tests {
             waiting.try_recv().is_err(),
             "follow ended on the exit file before the advance"
         );
+        Gates::open_gate(
+            &root,
+            phase,
+            Stage::Plan,
+            GateKind::StageFailure,
+            "plan failed",
+        )
+        .unwrap();
         let mut advanced = state.clone();
         advanced.gate_pending = true;
         workflow::save_state(&advanced).unwrap();
@@ -9451,7 +9469,10 @@ mod tests {
             .expect("no gate line after the advance")
             .unwrap();
         assert!(
-            line.contains(&format!("`devflow gate approve {phase}`")),
+            line.contains(&format!(
+                "`devflow gate approve {phase} --stage {stage} --gate-id ",
+                stage = Stage::Plan
+            )),
             "no gate line after the advance: {line}"
         );
 
@@ -17756,6 +17777,14 @@ mod tests {
         let _runner = live_run(root, phase, Stage::Validate, |state| {
             state.gate_pending = true
         });
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Validate,
+            GateKind::HumanNeeded,
+            "sign-off",
+        )
+        .unwrap();
         let before = state_bytes(root, phase);
         let result = pause_report(root, phase);
         let Err(err) = result else {
@@ -17764,8 +17793,9 @@ mod tests {
         let text = err.to_string();
         for want in [
             "waiting at its validate gate".to_string(),
-            format!("devflow gate approve {phase}"),
-            format!("devflow gate reject {phase} --note <reason>"),
+            format!("devflow gate approve {phase} --stage validate --gate-id "),
+            format!("devflow gate reject {phase} --stage validate --gate-id "),
+            "--note <reason>".to_string(),
             format!("devflow stop --phase {phase}"),
         ] {
             assert!(text.contains(&want), "{want:?} missing from {text:?}");
