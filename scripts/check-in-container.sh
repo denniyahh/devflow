@@ -148,15 +148,23 @@ echo "==> cpus:   $CPUS"
 
 # Serialize concurrent container runs across worktrees on this host: both runs
 # pin to the same CPU list (scripts/lib/ci-cpus.sh), so overlapping runs contend
-# on those cores and cause timing-sensitive E2E flakes. The lock fd stays open
-# across `exec` and is released by the kernel when `docker run` exits.
+# on those cores and cause timing-sensitive E2E flakes. Open append-only before
+# acquiring so a waiting process never truncates the holder metadata; the lock
+# fd stays open across `exec` and is released by the kernel when `docker run` exits.
 if command -v flock >/dev/null 2>&1; then
     LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/devflow-check-in-container.lock"
-    exec 9>"$LOCK_FILE"
+    LOCK_TIMEOUT_SECS="${DEVFLOW_CONTAINER_LOCK_TIMEOUT:-900}"
+    exec 9>>"$LOCK_FILE"
     if ! flock -n 9; then
-        echo "==> waiting for another check-in-container.sh run (${LOCK_FILE})..." >&2
-        flock 9
+        holder="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+        echo "==> waiting up to ${LOCK_TIMEOUT_SECS}s for another check-in-container.sh run (${LOCK_FILE}${holder:+, held by: ${holder}})..." >&2
+        if ! flock -w "$LOCK_TIMEOUT_SECS" 9; then
+            holder="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+            echo "error: timed out after ${LOCK_TIMEOUT_SECS}s waiting for container lock ${LOCK_FILE}${holder:+ (held by: ${holder})}" >&2
+            exit 1
+        fi
     fi
+    printf 'pid=%s repo=%s started=%s\n' "$$" "$REPO_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$LOCK_FILE"
 fi
 
 exec "${DOCKER[@]}" run --rm -t \

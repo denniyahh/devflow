@@ -158,7 +158,7 @@ if [ "${#existing_issue_wts[@]}" -gt 0 ] && [ "$ALLOW_PARALLEL" -eq 0 ]; then
     exit 1
 fi
 
-# 3. Optional GitHub issue claiming.
+# 3. Pre-check GitHub issue claim before mutating local worktrees.
 if [ -n "$CLAIM_AGENT" ]; then
     command -v gh >/dev/null 2>&1 || { echo "error: gh CLI required for --claim" >&2; exit 1; }
     target_label="agent:${CLAIM_AGENT}"
@@ -168,12 +168,6 @@ if [ -n "$CLAIM_AGENT" ]; then
         echo "error: issue #${ISSUE} is already claimed by ${other_owner}" >&2
         exit 1
     fi
-    echo "==> claiming issue #${ISSUE} with label '${target_label}'"
-    gh label create "$target_label" \
-        --description "Claimed by ${CLAIM_AGENT} for parallel backlog development" \
-        --color "1d76db" \
-        --force >/dev/null
-    gh issue edit "$ISSUE" --add-label "$target_label" --add-assignee @me >/dev/null
 fi
 
 # 4. Create the worktree off origin/develop.
@@ -184,7 +178,17 @@ else
     git -C "$MAIN_ROOT" worktree add "$WT_PATH" -b "$BRANCH" origin/develop
 fi
 
-# 5. Surface repo AGENTS.md inside the develop-based worktree without risking leaks.
+# 5. Apply GitHub claim only after the worktree exists (avoids dangling claims on add failure).
+if [ -n "$CLAIM_AGENT" ]; then
+    echo "==> claiming issue #${ISSUE} with label '${target_label}'"
+    gh label create "$target_label" \
+        --description "Claimed by ${CLAIM_AGENT} for parallel backlog development" \
+        --color "1d76db" \
+        --force >/dev/null
+    gh issue edit "$ISSUE" --add-label "$target_label" --add-assignee @me >/dev/null
+fi
+
+# 6. Surface repo AGENTS.md inside the develop-based worktree without risking leaks.
 if [ -f "${MAIN_ROOT}/AGENTS.md" ] && [ ! -e "${WT_PATH}/AGENTS.md" ]; then
     exclude_file="${COMMON_DIR}/info/exclude"
     mkdir -p "$(dirname "$exclude_file")"
@@ -194,7 +198,14 @@ if [ -f "${MAIN_ROOT}/AGENTS.md" ] && [ ! -e "${WT_PATH}/AGENTS.md" ]; then
     ln -s "${MAIN_ROOT}/AGENTS.md" "${WT_PATH}/AGENTS.md"
 fi
 
-# 6. Surface files modified in active phase worktrees so overlap is visible upfront.
+# 7. Surface crates/ and scripts/ modified in active phase worktrees relative to
+# each phase's own base branch (avoids listing workspace-only files like .planning/).
+default_phase_base=""
+mapfile -t ws_branches < <(git -C "$MAIN_ROOT" for-each-ref --format='%(refname:short)' 'refs/heads/workspace/*')
+if [ "${#ws_branches[@]}" -eq 1 ]; then
+    default_phase_base="${ws_branches[0]}"
+fi
+
 phase_overlap=0
 while IFS= read -r line; do
     case "$line" in
@@ -202,10 +213,18 @@ while IFS= read -r line; do
             wt="${line#worktree }"
             case "$wt" in
                 "${MAIN_ROOT}/.worktrees/phase-"*)
-                    changed="$(git -C "$wt" diff --name-only origin/develop 2>/dev/null || true)"
+                    phase_base=""
+                    if [ -f "${wt}/devflow.toml" ]; then
+                        phase_base="$(awk -F'"' '/^[[:space:]]*base_branch[[:space:]]*=/{print $2; exit}' "${wt}/devflow.toml" 2>/dev/null || true)"
+                    fi
+                    if [ -z "$phase_base" ]; then
+                        phase_base="${default_phase_base:-origin/develop}"
+                    fi
+                    diff_base="$(git -C "$wt" merge-base "$phase_base" HEAD 2>/dev/null || echo origin/develop)"
+                    changed="$(git -C "$wt" diff --name-only "$diff_base" -- crates/ scripts/ 2>/dev/null || true)"
                     if [ -n "$changed" ]; then
                         phase_overlap=1
-                        echo "==> active phase worktree files (${wt}):"
+                        echo "==> active phase worktree files (${wt}, vs ${phase_base}):"
                         printf '%s\n' "$changed" | sed 's/^/    /'
                     fi
                     ;;
@@ -215,7 +234,7 @@ while IFS= read -r line; do
 done < <(git -C "$MAIN_ROOT" worktree list --porcelain)
 
 if [ "$phase_overlap" -eq 0 ]; then
-    echo "==> no modified files in active phase worktrees relative to origin/develop"
+    echo "==> no modified crates/ or scripts/ files in active phase worktrees"
 fi
 
 echo "==> ready: cd ${WT_PATH}"
