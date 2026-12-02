@@ -609,35 +609,42 @@ Plans:
 **Goal:** DevFlow tells the driving agent, with no flag and nothing for the agent to remember, whenever a run reaches a stop point (a gate opens; the run finishes, pauses, hits its `--until` cap, fails or stops): `start`, `resume` and the gate answers follow the run to its next stop point, and `devflow wait --phase N` re-attaches. Desktop notification stays optional and off by default. Operator decisions and proposed design: #376.
 **Requirements**: #376 (design input, operator 2026-12-01: `devflow wait` is the one primitive the other verbs call, returning within a fixed time with a distinct still-running exit code; measure the Codex and pi command time limits before discuss); #389 (sign-offs recorded at the Validate gate leave the verification report stale; establish the cause before choosing the fix, operator 2026-12-01; operator 2026-12-02: its own plan, which the phase can drop without losing #376); #371 (the stop-point line names only the answers the open gate's kind accepts, operator 2026-12-02); #321 (a state file's `gate_notify_cmd` runs as a shell command, fixed with the notify hook this phase reworks, operator 2026-12-02); #393 (`--mode auto` refuses pi as fallback or agent because the chain-flag guard engages only for stream launches; fix so pi is accepted for an unattended run, operator 2026-12-02). Design input for #376 (operator 2026-12-02, from the 2026-12-01 measurement recorded on #376): `devflow wait` returns within a fixed time under 10 seconds, because Codex and agy keep a command in the foreground for about 10 seconds. Close-out check (operator 2026-12-02): this phase's completion commit, made by a binary that carries 54.2 Plan 06, passing the Progress-row hook with no refusal and no bypass is the live evidence that closes #381. Moved out 2026-12-01 by the operator: #379 and #380 to Phase 54.4; #384 to a fix branch that lands before this phase starts
 **Depends on:** Phase 54.2
-**Plans:** 11 plans
+**Plans:** 12 plans
 
 Plans:
 **Wave 1**
-- [ ] 54.3-01-PLAN.md — pi accepted in `--mode auto`: the chain-flag guard covers the capture launch; codex stays refused (#393)
-- [ ] 54.3-02-PLAN.md — the stop-point gate line names only the answers its kind accepts (#371)
+- [ ] 54.3-01-PLAN.md — pi and codex accepted in `--mode auto`: the chain-flag guard covers the capture launch; opencode and hermes stay refused by the ask registration check (#393)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 54.3-03-PLAN.md — `devflow wait --phase N`: one line, exit 0/1/75 within 8 s, every stop point classified (#376)
+- [ ] 54.3-02-PLAN.md — the stop-point gate line names only the answers its kind accepts, each with `--gate-id` (#371)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 54.3-04-PLAN.md — start, resume and the gate answers follow the run to its next stop (#376)
+- [ ] 54.3-03-PLAN.md — `devflow wait --phase N`: one line, exit 0/1/75 within 8 s, every stop point classified (#376)
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 54.3-05-PLAN.md — launch-side e2e suites assert the following verbs' codes and lines (#376)
-- [ ] 54.3-06-PLAN.md — answer-side e2e suites assert the following verbs' codes and lines (#376)
-- [ ] 54.3-07-PLAN.md — the runner and the verbs take the notify command from the environment only; the state file's is never written or run (#321)
+- [ ] 54.3-12-PLAN.md — an abort records itself before it clears the run; terminal records carry the run's identity (#376)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 54.3-11-PLAN.md — the `__ask` server runs no notify command, the old notify tests get their dispositions, a source scan and the docs (#321; wave 5, before Plan 08)
+- [ ] 54.3-04-PLAN.md — start, resume and the gate answers follow the run to its next stop (#376)
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 54.3-08-PLAN.md — one stop-point list drives the hook; the runner notifies question gates, aborts, stops and failure stops (#321, #376)
+- [ ] 54.3-05-PLAN.md — launch-side e2e suites assert the following verbs' codes and lines (#376)
+- [ ] 54.3-06-PLAN.md — answer-side e2e suites assert the following verbs' codes and lines (#376)
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 54.3-09-PLAN.md — a stale read after a sign-off quick pass re-verifies without a gate (#389)
+- [ ] 54.3-07-PLAN.md — the runner and the verbs take the notify command from the environment only; the state file's is never written or run (#321, one acceptance gate with Plan 11)
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 54.3-10-PLAN.md — full suite, container check, and the D-16 live check and D-17 completion-commit procedures (#381, #376)
+- [ ] 54.3-11-PLAN.md — the `__ask` server runs no notify command, the old notify tests get their dispositions, a source scan and the docs (#321)
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 54.3-08-PLAN.md — one stop-point list drives the hook; the runner notifies question gates, aborts, stops (once, at a gate too) and failure stops (#321, #376)
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 54.3-09-PLAN.md — a stale read after a Validate-gate reject's quick pass re-verifies without a gate (#389)
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [ ] 54.3-10-PLAN.md — full suite, container check, and the D-16 live check and D-17 completion-commit procedures with a refused negative control (#381, #376)
 
 **Cross-cutting constraints:** <!-- gsd:generated -->
 - No test sets an env var, flag or sleep to shorten or dodge the 8 s bound (D-02)
