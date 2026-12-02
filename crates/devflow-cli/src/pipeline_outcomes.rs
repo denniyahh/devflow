@@ -2787,6 +2787,29 @@ mod tests {
     use devflow_core::test_support::{answer_open_gate, gate_answer_files, preanswer_gate};
     use devflow_core::workflow;
 
+    /// 54.3 R3-C3: a refused relaunch's record names the launch it stopped, beside its
+    /// existing fields.
+    #[test]
+    fn a_refused_relaunch_record_carries_the_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5438));
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stage = Stage::Code;
+        state.launch_id = Some("00000000000000e1".to_string());
+        workflow::save_state(&state).unwrap();
+        refuse_relaunch(root, &mut state, Stage::Code, "the canary refused").unwrap();
+        let refused = events_named(root, phase, "gate_relaunch_refused");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(
+            refused[0]["launch_id"], "00000000000000e1",
+            "{}",
+            refused[0]
+        );
+        assert_eq!(refused[0]["stage"], "code", "{}", refused[0]);
+        assert_eq!(refused[0]["agent"], "codex", "{}", refused[0]);
+        assert_eq!(refused[0]["reason"], "the canary refused", "{}", refused[0]);
+    }
+
     /// D-10: approve and reject on a question gate are refused by the screen,
     /// before anything is written, each refusal naming `devflow gate answer`.
     /// Control: an abort on the same kind is accepted.

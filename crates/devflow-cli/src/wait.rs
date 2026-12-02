@@ -2079,4 +2079,259 @@ mod tests {
             "a discarded cursor matches nothing for a follow without a launch id"
         );
     }
+
+    /// A `workflow_finished` line of `phase` as the log holds it, padded with a `pad`
+    /// field to `len` bytes when `len` is given.
+    fn finished_line(phase: PhaseId, reason: &str, launch: &str, len: Option<usize>) -> String {
+        let mut record = serde_json::json!({
+            "v": 1, "ts": 1, "phase": phase.to_string().parse::<u64>().unwrap(),
+            "event": "workflow_finished", "reason": reason, "launch_id": launch, "pad": "",
+        });
+        let bare = record.to_string().len();
+        if let Some(len) = len {
+            record["pad"] = serde_json::json!("x".repeat(len - bare));
+        }
+        record.to_string()
+    }
+
+    /// `count` unrelated lines of `phase`, each `width` bytes with its newline.
+    fn filler(phase: PhaseId, count: usize, width: usize) -> String {
+        (0..count)
+            .map(|index| {
+                let mut line = serde_json::json!({
+                    "v": 1, "ts": index, "phase": phase.to_string().parse::<u64>().unwrap(),
+                    "event": "transition", "pad": "",
+                });
+                let bare = line.to_string().len() + 1;
+                line["pad"] = serde_json::json!("y".repeat(width - bare));
+                format!("{line}\n")
+            })
+            .collect()
+    }
+
+    /// Overwrite the event log in place (same inode) with `text`, truncating it first
+    /// when `truncate` holds.
+    fn rewrite_in_place(root: &Path, text: &str, truncate: bool) {
+        use std::io::Write as _;
+        let path = events::events_path(root);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(truncate)
+            .open(&path)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// The log's inode.
+    fn inode(root: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(events::events_path(root)).unwrap().ino()
+    }
+
+    #[test]
+    fn an_earlier_record_of_the_same_run_in_a_replaced_log_is_not_this_launchs_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7672));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        let earlier: serde_json::Value =
+            serde_json::from_str(&finished_line(phase, "stopped_at", "L0", None)).unwrap();
+        replace_log(root, &[earlier]);
+        assert_eq!(
+            terminal_record_after(root, phase, &cursor, Some("L1")),
+            None,
+            "an earlier launch's cap halt of the same run is not L1's stop"
+        );
+        assert!(
+            terminal_record_after(root, phase, &cursor, Some("L0")).is_some(),
+            "control: the replaced log is read from its start"
+        );
+    }
+
+    #[test]
+    fn a_follow_finds_its_launchs_stop_after_a_second_resume_moved_the_state_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7673));
+        save_run(root, phase, Stage::Plan, |s| {
+            s.launch_id = Some("L1".to_string())
+        });
+        let cursor = LogCursor::at_end(root);
+        finished_of(root, phase, "stopped_at", Some("L1"));
+        save_run(root, phase, Stage::Plan, |s| {
+            s.launch_id = Some("L2".to_string())
+        });
+        finished_of(root, phase, "stopped_at", Some("L2"));
+        let found = terminal_record_after(root, phase, &cursor, Some("L1"))
+            .expect("L1's cap halt is still found");
+        assert_eq!(found.stop, StopKind::UntilCap);
+        assert_eq!(found.record["launch_id"], "L1", "{:?}", found.record);
+    }
+
+    #[test]
+    fn two_starts_in_the_same_second_have_distinct_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7674));
+        let first = commands::fresh_state_carrying_phase_failures(
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
+        let mut second = commands::fresh_state_carrying_phase_failures(
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
+        second.started_at = first.started_at.clone();
+        let (first_id, second_id) = (first.launch_id.unwrap(), second.launch_id.unwrap());
+        assert_ne!(
+            first_id, second_id,
+            "two starts in one second share an identity"
+        );
+        let cursor = LogCursor::at_end(root);
+        finished_of(root, phase, "finished", Some(&first_id));
+        assert_eq!(
+            terminal_record_after(root, phase, &cursor, Some(&second_id)),
+            None,
+            "the first start's record is not the second's"
+        );
+        assert!(
+            terminal_record_after(root, phase, &cursor, Some(&first_id)).is_some(),
+            "control: the first start's record is its own"
+        );
+    }
+
+    #[test]
+    fn a_log_truncated_and_refilled_in_place_is_read_from_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7675));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(events::events_path(root))
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                file.write_all(filler(phase, 8, 512).as_bytes())
+            })
+            .unwrap();
+        let cursor = LogCursor::at_end(root);
+        let before = inode(root);
+        let refill = format!(
+            "{}\n{}",
+            finished_line(phase, "finished", "L1", None),
+            filler(phase, 16, 512)
+        );
+        rewrite_in_place(root, &refill, true);
+        assert_eq!(inode(root), before, "the same file");
+        assert!(
+            refill.len() as u64 > cursor.offset,
+            "refilled past the offset"
+        );
+        let found = terminal_record_after(root, phase, &cursor, Some("L1"))
+            .expect("this launch's stop before the offset is found");
+        assert_eq!(found.stop, StopKind::Finished);
+    }
+
+    #[test]
+    fn a_record_inserted_before_an_unchanged_suffix_is_found() {
+        const WIDTH: usize = 512;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7676));
+        let original = filler(phase, 24, WIDTH);
+        std::fs::create_dir_all(events::events_path(root).parent().unwrap()).unwrap();
+        std::fs::write(events::events_path(root), &original).unwrap();
+        assert!(original.len() > 8 * 1024, "a log longer than 8 KiB");
+        let cursor = LogCursor::at_end(root);
+        let before = inode(root);
+        let stop = finished_line(phase, "finished", "L1", Some(WIDTH - 1));
+        let rewritten = format!("{}\n{}", stop, &original[WIDTH..]);
+        assert_eq!(rewritten.len(), original.len(), "the length is unchanged");
+        assert_eq!(
+            rewritten[rewritten.len() - 4096..],
+            original[original.len() - 4096..],
+            "the last 4 KiB before the offset are byte-identical"
+        );
+        rewrite_in_place(root, &rewritten, false);
+        assert_eq!(inode(root), before, "the same file");
+        let found = terminal_record_after(root, phase, &cursor, Some("L1"))
+            .expect("the stop inserted before the unchanged suffix is found");
+        assert_eq!(found.record["launch_id"], "L1", "{:?}", found.record);
+    }
+
+    #[test]
+    fn a_replaced_shorter_log_does_not_re_report_another_launchs_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7677));
+        for _ in 0..4 {
+            events::emit(
+                root,
+                phase,
+                "transition",
+                serde_json::json!({ "to": "code" }),
+            );
+        }
+        let cursor = LogCursor::at_end(root);
+        let other: serde_json::Value =
+            serde_json::from_str(&finished_line(phase, "finished", "L0", None)).unwrap();
+        replace_log(root, &[other]);
+        assert!(
+            std::fs::metadata(events::events_path(root)).unwrap().len() < cursor.offset,
+            "the replacement is shorter"
+        );
+        assert_eq!(
+            terminal_record_after(root, phase, &cursor, Some("L1")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stop_appended_after_the_cursor_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7678));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        finished_of(root, phase, "paused", Some("L1"));
+        let found = terminal_record_after(root, phase, &cursor, Some("L1"))
+            .expect("the appended stop is found");
+        assert_eq!(found.stop, StopKind::Paused);
+    }
+
+    #[test]
+    fn a_refused_relaunch_record_is_a_failed_terminal_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7679));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        events::emit(
+            root,
+            phase,
+            "gate_relaunch_refused",
+            serde_json::json!({ "stage": "code", "agent": "codex", "reason": "r", "launch_id": "L1" }),
+        );
+        let found = terminal_record_after(root, phase, &cursor, Some("L1"))
+            .expect("a refused relaunch is a terminal record");
+        assert_eq!(found.stop, StopKind::Failed);
+        assert_eq!(found.event, "gate_relaunch_refused");
+    }
 }
