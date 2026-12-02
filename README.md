@@ -127,6 +127,7 @@ Rate-limit detection: if an agent's stdout contains rate-limit messages (429), D
 | `devflow gate list` | List gates awaiting a response |
 | `devflow gate approve\|reject <phase> [--stage STAGE] [--note "..."] [--gate-id ID]` | Answer a human gate — the pause points where the workflow waits for approval |
 | `devflow logs [--phase N] [--follow] [--stderr]` | Print or follow (`-f`) an agent's captured output for a phase |
+| `devflow wait --phase N [PROJECT]` | Wait up to 8 s for the run's next stop point and print it in one line: exit 0 at a stop that expects an answer or a resume, 1 at a failure, 75 while it is still running (call it again); it only reads, so an agent can loop on it |
 | `devflow resume --phase N` | Continue a stopped or paused run from its saved stage, as a new unit |
 | `devflow stop --phase N [PROJECT]` | Stop the phase's run by stopping its user unit; `resume` continues it |
 | `devflow history [N]` | Correlate a phase's events with retained capture and review evidence |
