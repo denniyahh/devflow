@@ -17488,6 +17488,23 @@ mod tests {
         workflow::save_state(&state).unwrap();
     }
 
+    /// R2-C5: outside `wait`, each of `runner_liveness`'s two systemctl calls keeps its
+    /// own SYSTEMCTL_CALL_BOUND.
+    #[test]
+    fn runner_liveness_gives_each_systemctl_call_its_own_call_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7655));
+        assert_eq!(
+            runner_liveness(root, phase),
+            Ok(RunnerLiveness::NotLive),
+            "premise: the lock is free and the double's unit reads inactive"
+        );
+        assert_eq!(
+            crate::service::double::bounds_given(),
+            vec![crate::service::SYSTEMCTL_CALL_BOUND; 2]
+        );
+    }
+
     /// [`save_run`] with its runner lock claimed in this process, so the run reads live.
     fn live_run(
         root: &Path,

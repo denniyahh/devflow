@@ -601,6 +601,14 @@ pub(crate) mod double {
         });
     }
 
+    /// Make the manager probe and every unit read on this thread time out (`true`).
+    pub(crate) fn set_timed_out(_timed_out: bool) {}
+
+    /// Every bound a manager probe or unit read on this thread was given, in order.
+    pub(crate) fn bounds_given() -> Vec<std::time::Duration> {
+        Vec::new()
+    }
+
     /// How many times a unit was read on this thread.
     pub(crate) fn unit_reads() -> usize {
         DOUBLE.with_borrow(|double| double.unit_reads)
@@ -1227,6 +1235,70 @@ mod tests {
             found == -1 && errno == Some(libc::ESRCH),
             "child not reaped: kill({pid}, 0) returned {found} (errno {errno:?})"
         );
+    }
+
+    /// R2-C5: a grandchild that keeps the output pipe open after the child exits cannot
+    /// hold the call past its deadline.
+    #[test]
+    fn a_grandchild_holding_the_output_pipe_cannot_outlive_the_deadline() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("sleep 3 & exit 0");
+        let started = Instant::now();
+        let error = run_bounded(command, Duration::from_millis(300))
+            .expect_err("the held pipe kept the call past its deadline and returned output");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the call took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The control for the drain: a prompt child's output is read as before.
+    #[test]
+    fn a_child_that_exits_promptly_returns_its_output() {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg("echo ok");
+        let output = run_bounded(command, Duration::from_secs(5)).expect("a prompt answer");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    }
+
+    /// A timed-out call kills the child's process group, so a grandchild holding its
+    /// pipe dies and nothing is left behind in a long-lived runner.
+    #[test]
+    fn a_timed_out_call_leaves_no_grandchild_holding_its_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; exit 0")
+            .arg("sh")
+            .arg(&pid_file);
+        let error = run_bounded(command, Duration::from_millis(300))
+            .expect_err("the held pipe kept the call past its deadline and returned output");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        let returned = Instant::now();
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("the child recorded the grandchild's pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        loop {
+            // SAFETY: signal 0 only checks that `pid` exists; nothing is delivered.
+            let found = unsafe { libc::kill(pid, 0) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if found == -1 && errno == Some(libc::ESRCH) {
+                break;
+            }
+            if returned.elapsed() > Duration::from_secs(1) {
+                // SAFETY: the grandchild this test's own child started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("the grandchild {pid} outlived the call by a second");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The control for the kill: a child that exits in time keeps its output.

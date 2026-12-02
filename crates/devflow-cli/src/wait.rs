@@ -185,6 +185,27 @@ enum Observation {
     Unloadable(String),
 }
 
+/// A read phase of one poll, named to the `on_read` seam at its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadPhase {
+    /// The runner lock and, with it free, the user manager and the unit.
+    Liveness,
+    /// The run's state file.
+    State,
+    /// The pending gate's file, answer and claim.
+    Gate,
+    /// The question gate at the state's stage.
+    Question,
+    /// The event log.
+    EventLog,
+}
+
+/// The bound one systemctl call inside a wait may take at `now`: the time left before
+/// `deadline`, at most [`crate::service::SYSTEMCTL_CALL_BOUND`]; `None` once it has passed.
+pub(crate) fn call_bound(_deadline: Instant, _now: Instant) -> Option<Duration> {
+    None
+}
+
 /// Wait until `deadline` for `phase`'s next stop point (D-01..D-04).
 pub(crate) fn wait(
     project_root: &Path,
@@ -192,26 +213,41 @@ pub(crate) fn wait(
     from: &WaitFrom,
     deadline: Instant,
 ) -> WaitOutcome {
-    wait_with(project_root, phase, from, deadline, &mut || {})
+    wait_with(project_root, phase, from, deadline, &mut |_| {})
 }
 
-/// [`wait`] with `between_reads` run after each poll's liveness read and before its
-/// state read, so a test can force what happens between the two. Every poll is
-/// classified before the deadline is looked at, so a stop already reached is reported
-/// even when the deadline has passed.
+/// [`wait`] with `on_read` called at the start of each read phase, so a test can force
+/// what happens between reads.
 pub(crate) fn wait_with(
     project_root: &Path,
     phase: PhaseId,
     from: &WaitFrom,
     deadline: Instant,
-    between_reads: &mut dyn FnMut(),
+    on_read: &mut dyn FnMut(ReadPhase),
+) -> WaitOutcome {
+    wait_noting(project_root, phase, from, deadline, on_read, &mut |note| {
+        eprintln!("{note}");
+    })
+}
+
+/// [`wait_with`] handing the user manager's note to `on_note`. Every poll is
+/// classified before the deadline is looked at, so a stop already reached is reported
+/// even when the deadline has passed.
+fn wait_noting(
+    project_root: &Path,
+    phase: PhaseId,
+    from: &WaitFrom,
+    deadline: Instant,
+    on_read: &mut dyn FnMut(ReadPhase),
+    _on_note: &mut dyn FnMut(&str),
 ) -> WaitOutcome {
     let WaitFrom::Now = from;
     let mut failed_loads = 0;
     let mut stage = None;
     loop {
+        on_read(ReadPhase::Liveness);
         let liveness = commands::runner_liveness(project_root, phase);
-        between_reads();
+        on_read(ReadPhase::State);
         let observation = observe(project_root, phase, &liveness);
         let at_deadline = Instant::now() >= deadline;
         match observation {
@@ -581,15 +617,19 @@ mod tests {
         wait(root, phase, &WaitFrom::Now, Instant::now() + SHORT)
     }
 
-    /// `wait` from now until `deadline`, running `hook` between each poll's liveness and
-    /// state reads.
+    /// `wait` from now until `deadline`, running `hook` at the start of each poll's state
+    /// read, after its liveness read.
     fn wait_between(
         root: &Path,
         phase: PhaseId,
         deadline: Instant,
         hook: &mut dyn FnMut(),
     ) -> WaitOutcome {
-        wait_with(root, phase, &WaitFrom::Now, deadline, hook)
+        wait_with(root, phase, &WaitFrom::Now, deadline, &mut |read| {
+            if read == ReadPhase::State {
+                hook();
+            }
+        })
     }
 
     /// Open a gate of `kind` at `stage`, as a fixture opens one; its id.
@@ -1487,5 +1527,161 @@ mod tests {
                 "{what}: operator stop"
             );
         }
+    }
+
+    #[test]
+    fn the_call_bound_is_the_time_left_under_the_systemctl_bound() {
+        let now = Instant::now();
+        let systemctl = crate::service::SYSTEMCTL_CALL_BOUND;
+        let short = Duration::from_millis(700);
+        assert_eq!(call_bound(now + short, now), Some(short));
+        assert_eq!(call_bound(now + systemctl * 2, now), Some(systemctl));
+        assert_eq!(call_bound(now, now), None);
+        assert_eq!(call_bound(now, now + short), None);
+    }
+
+    #[test]
+    fn the_manager_note_prints_at_most_once_per_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7650));
+        save_run(root, phase, Stage::Code, |_| {});
+        std::fs::write(workflow::state_path(root, phase), BROKEN_STATE).unwrap();
+        crate::service::double::set_manager(Some(crate::service::ManagerUnavailableKind::Absent));
+        let mut polls = 0;
+        let mut notes = Vec::new();
+        let outcome = wait_noting(
+            root,
+            phase,
+            &WaitFrom::Now,
+            Instant::now() + AT_ONCE,
+            &mut |read| polls += usize::from(read == ReadPhase::Liveness),
+            &mut |note| notes.push(note.to_string()),
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert_eq!(polls, 2, "premise: two polls read liveness");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+
+    #[test]
+    fn a_manager_double_that_times_out_reads_as_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7651));
+        save_run(root, phase, Stage::Code, |_| {});
+        crate::service::double::set_timed_out(true);
+        let outcome = wait_short(root, phase);
+        assert_eq!(outcome.code, STILL_RUNNING_EXIT_CODE, "{}", outcome.line);
+        assert!(outcome.line.contains("service manager"), "{}", outcome.line);
+        assert!(
+            outcome
+                .line
+                .contains(&format!("devflow wait --phase {phase}")),
+            "{}",
+            outcome.line
+        );
+    }
+
+    #[test]
+    fn the_last_sleep_is_clamped_to_the_time_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7652));
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let bound = Duration::from_millis(150);
+        let started = Instant::now();
+        let outcome = wait(root, phase, &WaitFrom::Now, started + bound);
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.code, STILL_RUNNING_EXIT_CODE, "{}", outcome.line);
+        assert!(elapsed >= bound, "returned early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "slept past the deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn no_read_starts_after_the_deadline_once_the_first_poll_is_done() {
+        /// How far past the deadline the stalled read phase sleeps.
+        const STALL_PAST: Duration = Duration::from_millis(200);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7653));
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let deadline = Instant::now() + SHORT;
+        let mut polls = 0;
+        let mut after_stall: Vec<ReadPhase> = Vec::new();
+        let mut stall_end: Option<Instant> = None;
+        let outcome = wait_with(root, phase, &WaitFrom::Now, deadline, &mut |read| {
+            if stall_end.is_some() {
+                after_stall.push(read);
+                return;
+            }
+            if read == ReadPhase::Liveness {
+                polls += 1;
+                if polls == 2 {
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(Instant::now()) + STALL_PAST,
+                    );
+                    stall_end = Some(Instant::now());
+                }
+            }
+        });
+        let returned = Instant::now();
+        assert_eq!(outcome.code, STILL_RUNNING_EXIT_CODE, "{}", outcome.line);
+        let stall_end = stall_end.expect("premise: a second poll stalled");
+        assert!(
+            after_stall.is_empty(),
+            "reads after the deadline: {after_stall:?}"
+        );
+        assert!(
+            returned.duration_since(stall_end) < Duration::from_millis(100),
+            "returned {:?} after the stall",
+            returned.duration_since(stall_end)
+        );
+    }
+
+    /// `wait` with its deadline already passed over `phase`'s abort, with `lines` event
+    /// lines and `gates` gate files of other phases before it; the outcome and how long
+    /// it took.
+    fn wait_over_history(lines: usize, gates: u32) -> (WaitOutcome, Duration) {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7654));
+        let log = events::events_path(root);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let mut history = String::new();
+        for line in 0..lines {
+            writeln!(
+                history,
+                r#"{{"v":1,"ts":1,"phase":{},"event":"gate_fired","stage":"code","gate_id":"g{line}","gate_kind":"human_needed"}}"#,
+                1 + line % 50
+            )
+            .unwrap();
+        }
+        std::fs::write(&log, history).unwrap();
+        for other in 0..gates {
+            let path = Gates::gate_path(root, PhaseId::new(8000 + other), Stage::Code);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}").unwrap();
+        }
+        events::emit(
+            root,
+            phase,
+            "workflow_aborted",
+            serde_json::json!({ "reason": "ended" }),
+        );
+        let started = Instant::now();
+        let outcome = wait(root, phase, &WaitFrom::Now, started);
+        (outcome, started.elapsed())
+    }
+
+    #[test]
+    fn a_large_history_does_not_delay_the_first_poll() {
+        let (large, large_took) = wait_over_history(100_000, 2_000);
+        let (empty, empty_took) = wait_over_history(0, 0);
+        eprintln!("large history: {large_took:?}; empty history: {empty_took:?}");
+        assert_eq!(large.code, 1, "{}", large.line);
+        assert_eq!(large, empty, "the same stop over both histories");
+        assert!(
+            large_took < WAIT_BOUND / 2,
+            "the large history took {large_took:?}"
+        );
     }
 }
