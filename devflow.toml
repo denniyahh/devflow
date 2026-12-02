@@ -5,7 +5,9 @@ base_branch = "workspace/denniyahh"
 
 # Standing Code-stage rate-limit fallback (operator, 2026-11-20): pi, which runs
 # its own default model (litellm/deepseek-flash, from ~/.pi/agent/settings.json).
-fallback_agent = "pi"
+# Suspended 2026-12-02 (operator) for the Phase 54.3 auto-mode run: --mode auto
+# refuses pi (#393). Restore once #393 lands.
+# fallback_agent = "pi"
 
 # Decision triage (Phase 54). Turned on by the operator 2026-11-30 (it was left
 # off at first, D-09). Phases 53.1 and 53.2 are not used as examples of how the
