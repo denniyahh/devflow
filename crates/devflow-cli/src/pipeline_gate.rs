@@ -947,7 +947,7 @@ pub(crate) fn run_gate_with_timeout(
 }
 
 /// Notify the operator of an opened gate, the one way every gate does (D-11):
-/// emit `gate_fired`, run the notify hook (`notify_cmd` unless
+/// emit `gate_fired` carrying the opened gate's `gate_id` (R3-M2), run the notify hook (`notify_cmd` unless
 /// `DEVFLOW_GATE_NOTIFY_CMD` overrides it), then emit `notify_fired`. The
 /// hook run is bounded by [`gates::NOTIFY_HOOK_TIMEOUT`] and killed as soon as
 /// `cancel` answers `true`. The runner and the `__ask` server both call it.
@@ -959,6 +959,7 @@ pub(crate) fn fire_gate_notify_events(
     context: &str,
     event_context: &str,
     kind: GateKind,
+    gate_id: &str,
     unexpected: bool,
     notify_cmd: Option<&str>,
     cancel: &dyn Fn() -> bool,
@@ -972,6 +973,7 @@ pub(crate) fn fire_gate_notify_events(
             "unexpected": unexpected,
             "context": event_context,
             "gate_kind": kind,
+            "gate_id": gate_id,
         }),
     );
     gates::fire_gate_notify_with_fallback_cancellable(
@@ -1069,6 +1071,7 @@ fn open_and_await(
             &context,
             &event_context,
             label.kind,
+            gate_id.as_str(),
             unexpected,
             state.gate_notify_cmd.as_deref(),
             &|| false,
@@ -3295,9 +3298,9 @@ mod tests {
         );
     }
 
-    /// One `"workflow_finished"` literal in a file's non-test text: the file,
-    /// the function it sits in, and the text from the literal to the end of its
-    /// statement.
+    /// One emission of `"workflow_finished"` in a file's non-test text, or a constant
+    /// naming it: the file, the function it sits in, and the text from the literal to
+    /// the end of its statement.
     #[derive(Debug, Clone)]
     struct FinishedSite {
         file: String,
@@ -3306,8 +3309,12 @@ mod tests {
         constant: bool,
     }
 
-    /// The `"workflow_finished"` literals in `source`'s non-test text: the text
-    /// before the test-module marker, or the whole file when it has none.
+    /// The emission sites of `"workflow_finished"` in `source`'s non-test text (the
+    /// text before the test-module marker, or the whole file when it has none): each
+    /// literal inside the argument list of an `emit(` or `try_emit(` call, the nearest
+    /// `emit(` before it with no `;` between them, and each literal on a `const` or
+    /// `static` line, recorded as a constant. Any other literal reads the event and is
+    /// not a site (R3-C1).
     fn workflow_finished_sites(file: &str, source: &str) -> Vec<FinishedSite> {
         const TEST_MODULE_MARKER: &str = "\n#[cfg(test)]\nmod tests {";
         let literal = concat!("\"workflow", "_finished\"");
@@ -3338,6 +3345,12 @@ mod tests {
             let constant = ["const ", "static "]
                 .iter()
                 .any(|keyword| line.contains(keyword));
+            let emitted = before
+                .rfind("emit(")
+                .is_some_and(|call| !before[call..].contains(';'));
+            if !constant && !emitted {
+                continue;
+            }
             let rest = &non_test[at..];
             let payload = rest[..rest.find(");").unwrap_or(rest.len())].to_string();
             sites.push(FinishedSite {
@@ -3410,10 +3423,12 @@ mod tests {
     /// `pipeline_gate.rs`: in `finish_run` (reason `finished`), in `transition`'s
     /// `--until` halt (reason `stopped_at`) and in `end_paused_run` (reason
     /// `paused`). The tree is walked at test time, so a new file is covered.
-    /// Controls in the same test: a planted fourth emission in another function,
-    /// a planted `paused` emission in `transition` and a planted constant naming
-    /// the event each report a violation; and since the real tree must yield
-    /// exactly three sites, a walk that reads no file fails too.
+    /// Only emissions count: a literal a reader matches on (`wait.rs`) is not a site
+    /// (R3-C1). Controls in the same test: a planted fourth emission in another
+    /// function, a planted `paused` emission in `transition` and a planted constant
+    /// naming the event each report a violation; since the real tree must yield
+    /// exactly three sites, a walk that reads no file fails too; and a planted reader
+    /// reports none.
     #[test]
     fn workflow_finished_is_emitted_only_by_finish_run_the_until_halt_and_the_pause_halt() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -3464,6 +3479,16 @@ mod tests {
         assert!(
             !workflow_finished_violations(&[]).is_empty(),
             "control: a walk that read no file is a violation"
+        );
+        let planted_reader = format!(
+            "fn classify(event: &str) {{\n    match event {{\n        {emit} => {{}}\n        _ => {{}}\n    }}\n}}\n"
+        );
+        let mut with_reader = sites.clone();
+        with_reader.extend(workflow_finished_sites("src/wait.rs", &planted_reader));
+        assert!(
+            workflow_finished_violations(&with_reader).is_empty(),
+            "control: a reader of the event is not a site: {:#?}",
+            workflow_finished_violations(&with_reader)
         );
     }
 

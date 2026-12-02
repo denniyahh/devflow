@@ -2937,7 +2937,7 @@ fn runner_note(pid: Option<u32>) -> String {
 /// its recorded delivery canary refuses the agent, as `resume` judges it
 /// ([`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), since
 /// only a handoff clears that canary.
-fn resume_verb(state: &State) -> String {
+pub(crate) fn resume_verb(state: &State) -> String {
     let phase = state.phase;
     if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
         format!("devflow resume --phase {phase} --agent <other>")
@@ -4334,7 +4334,7 @@ pub(crate) fn gate_answer(
 /// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
 /// the stage because the handler resolves the stage before it matches the id, and
 /// refuses a phase with several open gates and no `--stage` (R3-M5).
-fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateId) -> String {
+pub(crate) fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateId) -> String {
     format!(
         "devflow gate answer {phase} --stage {stage} --gate-id {gate_id} (--option <id> | \
          --text <answer>)"
