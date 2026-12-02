@@ -18630,6 +18630,263 @@ mod tests {
         );
     }
 
+    /// The command between backticks in `line` that starts with `prefix`, as an agent
+    /// reading the line would copy it.
+    fn backticked_command<'a>(line: &'a str, prefix: &str) -> &'a str {
+        line.split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|command| command.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}...` command in {line}"))
+    }
+
+    /// Run the approve command `line` prints, parsed by the CLI parser and passed to the
+    /// answer handler as parsed.
+    fn run_rendered_approve(root: &Path, line: &str) -> Result<String, CliError> {
+        let command = backticked_command(line, "devflow gate approve ");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("the command parses");
+        let Command::Gate {
+            action:
+                GateCmd::Approve {
+                    phase,
+                    stage,
+                    note,
+                    gate_id,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("not a gate approve: {command}");
+        };
+        gate_respond_report(root, phase, stage, GateAnswerKind::Approve, note, gate_id)
+    }
+
+    /// M3 control: the approve command the line prints, run verbatim, answers the gate
+    /// it names.
+    #[test]
+    fn the_rendered_approve_command_answers_the_gate_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5440), Stage::Code);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        run_rendered_approve(root, &line).expect("the rendered approve is accepted");
+        let gate_id = GateId::parse(&gate_id).unwrap();
+        let AnswerRead::Bound(answer) = Gates::read_answer(root, phase, stage, &gate_id) else {
+            panic!("the rendered approve wrote no answer for its gate");
+        };
+        assert!(answer.response.approved);
+        registration.finish();
+    }
+
+    /// R2-M5: with a gate file left at Plan and the open gate at Validate, the printed
+    /// approve command answers the Validate gate and writes nothing for the Plan one.
+    #[test]
+    fn the_rendered_command_answers_its_own_stage_when_two_stages_hold_gate_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5442);
+        let old = registered_gate_of(
+            root,
+            phase,
+            Stage::Plan,
+            Some(GateKind::StageFailure),
+            "old",
+        );
+        let old_id = GateId::parse(
+            &crate::pipeline_gate::read_gate_file(root, phase, Stage::Plan)
+                .unwrap()
+                .gate_id,
+        )
+        .unwrap();
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            Stage::Validate,
+            Some(GateKind::HumanNeeded),
+            "sign-off",
+        );
+        run_rendered_approve(root, &line).expect("the rendered approve is accepted");
+        let gate_id = GateId::parse(&gate_id).unwrap();
+        assert!(
+            matches!(
+                Gates::read_answer(root, phase, Stage::Validate, &gate_id),
+                AnswerRead::Bound(_)
+            ),
+            "the Validate gate the line names was not answered"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, Stage::Plan, &old_id),
+            AnswerRead::None,
+            "the printed command answered the Plan gate"
+        );
+        registration.finish();
+        old.finish();
+    }
+
+    /// M3, T-54.3-25: a line rendered for gate G1, run after the gate file at that stage
+    /// was replaced by G2, is refused as a changed gate and writes nothing for G2.
+    #[test]
+    fn a_rendered_command_for_a_replaced_gate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5443), Stage::Code);
+        let (line, g1, _hold, first) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        first.finish();
+        Gates::close(root, phase, stage).unwrap();
+        let (g2, second) =
+            Gates::open_registered(root, phase, stage, GateKind::Preflight, "again").unwrap();
+        let refused = run_rendered_approve(root, &line).expect_err("a replaced gate is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("is at gate {}, not gate {g1}", g2.gate_id)),
+            "not refused as a changed gate: {refused}"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, stage, &g2.gate_id),
+            AnswerRead::None,
+            "the replaced gate's command answered the new gate"
+        );
+        second.finish();
+    }
+
+    /// M3: abort, like every answer, is refused on a gate file that does not read, which
+    /// is why the line at such a gate names only stop.
+    #[test]
+    fn abort_on_an_unreadable_gate_file_is_refused_as_the_line_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5444), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let path = Gates::gate_path(root, phase, stage);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(!line.contains("gate abort"), "{line}");
+        let refused = gate_respond_report(
+            root,
+            phase,
+            Some(stage),
+            GateAnswerKind::Abort,
+            None,
+            Some("0123456789abcdef".to_string()),
+        )
+        .expect_err("abort on an unreadable gate file is refused");
+        assert!(
+            refused.to_string().contains("gate JSON failed"),
+            "not refused as an unreadable gate file: {refused}"
+        );
+        assert!(
+            gate_answer_files(root, phase, stage).is_empty(),
+            "a refused abort wrote an answer"
+        );
+    }
+
+    /// R3-M5: with an unanswered gate left at Plan and a live question at Code, the
+    /// printed answer command, its alternation filled with an offered option, answers
+    /// the question and writes nothing for the Plan gate.
+    #[test]
+    fn the_rendered_question_answer_answers_its_own_stage_when_an_old_gate_is_at_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5445);
+        let old = registered_gate_of(
+            root,
+            phase,
+            Stage::Plan,
+            Some(GateKind::StageFailure),
+            "old",
+        );
+        let old_id = GateId::parse(
+            &crate::pipeline_gate::read_gate_file(root, phase, Stage::Plan)
+                .unwrap()
+                .gate_id,
+        )
+        .unwrap();
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let (question, registration) = open_budget_question(root, phase, Stage::Code);
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        let command = backticked_command(&line, "devflow gate answer ")
+            .replace("(--option <id> | --text <answer>)", "--option budget-120");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("the command parses");
+        let Command::Gate {
+            action:
+                GateCmd::Answer {
+                    phase,
+                    stage,
+                    gate_id,
+                    option,
+                    text,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("not a gate answer: {command}");
+        };
+        let choice = crate::answer_choice(option, text).unwrap();
+        gate_answer_report(root, phase, stage, &gate_id, &choice)
+            .expect("the printed answer is accepted");
+        assert!(
+            matches!(
+                Gates::read_answer(root, phase, Stage::Code, &question.gate_id),
+                AnswerRead::Bound(_)
+            ),
+            "the question was not answered"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, Stage::Plan, &old_id),
+            AnswerRead::None,
+            "the printed answer answered the Plan gate"
+        );
+        registration.finish();
+        old.finish();
+    }
+
+    /// R3-M5: approve on a question gate is refused, and both commands the refusal
+    /// names carry the gate's stage and id.
+    #[test]
+    fn a_question_gate_refusal_names_the_stage_in_both_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5446), Stage::Code);
+        save_run(root, phase, stage, |_| {});
+        let (question, registration) = open_budget_question(root, phase, stage);
+        let refused = gate_respond_report(
+            root,
+            phase,
+            Some(stage),
+            GateAnswerKind::Approve,
+            None,
+            None,
+        )
+        .expect_err("approve on a question gate is refused")
+        .to_string();
+        let target = format!("{phase} --stage {stage} --gate-id {}", question.gate_id);
+        for want in [
+            format!("devflow gate answer {target}"),
+            format!("devflow gate abort {target}"),
+        ] {
+            assert!(refused.contains(&want), "{want:?} missing from {refused}");
+        }
+        registration.finish();
+    }
+
     /// F20, in a process of its own: a run branch whose recorded base is gone is still
     /// listed by name, with that base and `not compared`.
     #[test]

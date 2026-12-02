@@ -5935,6 +5935,45 @@ mod tests {
         );
     }
 
+    /// R2-M5: the gate-context answers name the gate's stage and a slot for its id,
+    /// which the context cannot hold (it is written before the id exists), and say
+    /// which commands print the command with the id filled in.
+    #[test]
+    fn the_gate_context_answers_name_the_stage_and_the_gate_id() {
+        let phase = PhaseId::new(5447);
+        let pointers = [
+            format!("`devflow wait --phase {phase}`"),
+            "`devflow status`".to_string(),
+        ];
+        for (which, sentence, command) in [
+            (
+                "sign-off route",
+                post_run_sign_off_route(phase),
+                format!(
+                    "`devflow gate reject {phase} --stage validate --gate-id <this gate's id> --note"
+                ),
+            ),
+            (
+                "decisions note",
+                decisions_note_sentence(phase, Stage::Plan, None),
+                format!(
+                    "`devflow gate reject {phase} --stage plan --gate-id <this gate's id> --note"
+                ),
+            ),
+        ] {
+            assert!(
+                sentence.contains(&command),
+                "{which} lacks {command:?}: {sentence}"
+            );
+            for pointer in &pointers {
+                assert!(
+                    sentence.contains(pointer.as_str()),
+                    "{which} lacks {pointer}: {sentence}"
+                );
+            }
+        }
+    }
+
     /// D-05: a decisions reason that itself names an answer word (the agent's
     /// text, which this test does not police) is stored verbatim and the gate
     /// still ends with the reject-note sentence.
