@@ -19,7 +19,7 @@ Always run targeted package tests first, then full workspace validation:
 
 ## Repo Traps (verification gates)
 Shapes that have shipped a false green, or a gate that fails correct work, here. `scripts/lint-plan-bashisms.sh` (pre-commit, staged `*PLAN.md`) refuses the first two inside `<automated>` blocks.
-- A filtered `cargo test` exits 0 on no match and `rg -c` prints nothing on zero matches. In Claude Code `~/.claude/hooks/bash-command-guard.py` catches both; Codex, agy and Pi do not run it. Gate on one named test per command, chained with `&&`: `cargo nextest run -p <pkg> --lib --no-tests=fail -E 'test(=module::path::name)'` (`--bin devflow` for the CLI); count with a Rust source-scan test (like `doc_check.rs`).
+- A filtered `cargo test` exits 0 on no match and `rg -c` prints nothing on zero matches. `~/.config/agents/hooks/bash-command-guard.py` catches both in Claude Code and Antigravity (`agy`). Gate on one named test per command, chained with `&&`: `cargo nextest run -p <pkg> --lib --no-tests=fail -E 'test(=module::path::name)'` (`--bin devflow` for the CLI); count with a Rust source-scan test (like `doc_check.rs`).
 - The CLI package is `devflow`, not `devflow-cli`.
 - Prefer a named Rust test to any shell pipeline; keep shell to the invocation.
 - Every literal `std::env::var("DEVFLOW_…"` / `var_os(` / `env_value(` read under `crates/` (tests included) and every `Command` variant must be named in README/ARCHITECTURE/CONTRIBUTING/OPERATIONS.md or `docs/guides/`, or allowlisted in `doc-check-allowlist.toml`, in the same change; otherwise `doc_check` fails `scripts/check.sh all`.
@@ -31,6 +31,11 @@ Shapes that have shipped a false green, or a gate that fails correct work, here.
 - Use `scripts/phase-worktree.sh <phase>` to initialize or attach to a phase worktree.
 - Never run concurrent git operations on the main checkout while an executor holds the working tree.
 - `graphify-out/` is ignored and never committed (since 2026-11-08). The operator's global auto-refresh hook rebuilds each checkout's graph after commits, and seeds a new worktree from the main checkout's graph. Do not delete the main checkout's `graphify-out/`: it holds the only copy of the LLM-derived semantic nodes.
+
+## Parallel / Backlog Development (secondary agents)
+- **Worktree & scope:** Cut standalone backlog branches directly from `origin/develop` via `scripts/backlog-worktree.sh <issue> <slug> --claim <agent>`. Keep one issue in flight at a time, avoid modules modified in active `.worktrees/phase-*` worktrees, and never touch the main checkout (`workspace/*`), `.worktrees/phase-*`, or main `graphify-out/`.
+- **PR & merge policy:** Rebase onto `origin/develop` before pushing (`pre-push` runs `scripts/check-in-container.sh all`; expect 2–9 min on cold runs). Secondary agents push feature branches and open PRs against `develop`; the operator or Claude merges them (avoid merging while a primary phase is in Code or Validate).
+- **CI failures:** Record CI failures on the PR or issue, never in `.planning/user/CI-FAILURES.md` (workspace-only and refused on clean branches).
 
 ## Dogfooding (operator rule, 2026-11-04)
 - From Phase 51 on, DevFlow drives its own phases: run them with `devflow start --phase N --mode <auto|supervise>` and the pipeline's gates, not by hand-running GSD commands in an agent session. A stage run by hand is an exception: say so and give the reason in the phase's notes.
