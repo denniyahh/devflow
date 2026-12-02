@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-01-PLAN.md
-last_updated: "2026-12-02T21:06:19.336Z"
+stopped_at: Completed 54.3-02-PLAN.md
+last_updated: "2026-12-02T22:51:39.612Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: 4ec89a68418c9759e7e6adfe04d147790e096775
+state_head: 5daeb081125f2ff048b3711d7dad131c8a9ca36a
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 136
+  completed_plans: 137
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 2 of 13
+Plan: 3 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1133,6 +1133,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.2]: 54.2-05: DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS is 120, the floor; every Rust replay survives at it and Plan 02's corpus max min_surviving_short_ms is 65,581 ms
 - [Phase 54.2]: 54.2-05: only Claude falls back to DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS; Antigravity, Codex and pi keep the 900 s single window
 - [Phase 54.3]: 54.3-01: the chain-flag guard is engaged for every launch shape; ensure_ask_registration is the one agent check for an unattended run (#393)
+- [Phase 54.3]: 54.3-02: the stop-point line's answer verbs come from approve_route_by_kind/reject_route_by_kind over the gate's kind; no second verb table (D-11)
+- [Phase 54.3]: 54.3-02: every printed gate answer carries --stage and --gate-id because the handler resolves the stage before matching the id (R2-M5, R3-M5)
+- [Phase 54.3]: 54.3-02: gate contexts hold a --gate-id slot; devflow wait and devflow status print the filled-in command
 
 ## Roadmap Evolution
 
@@ -1378,11 +1381,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.2 P04 | 13min | 3 tasks | 3 files |
 | Phase 54.2 P05 | 16 min | 3 tasks | 5 files |
 | Phase 54.3 P01 | 11m | 2 tasks | 9 files |
+| Phase 54.3 P02 | 100m | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-02T21:06:16.033Z
-**Stopped at:** Completed 54.3-01-PLAN.md
+**Last session:** 2026-12-02T22:51:35.314Z
+**Stopped at:** Completed 54.3-02-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
