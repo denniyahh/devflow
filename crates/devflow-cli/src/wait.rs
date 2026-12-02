@@ -816,6 +816,7 @@ fn terminal_kind(event: &serde_json::Value) -> Option<StopKind> {
         },
         "workflow_aborted" => StopKind::Aborted,
         "runner_stopped" | "advance_stopped" => StopKind::Stopped,
+        "gate_relaunch_refused" => StopKind::Failed,
         _ => return None,
     })
 }
