@@ -110,7 +110,11 @@ fn end_paused_run(project_root: &Path, state: &State, completed: Stage) {
         project_root,
         state.phase,
         "workflow_finished",
-        serde_json::json!({ "reason": "paused", "stage": completed.to_string() }),
+        serde_json::json!({
+            "reason": "paused",
+            "stage": completed.to_string(),
+            "launch_id": state.launch_id,
+        }),
     );
     notify_run_end(
         project_root,
@@ -255,6 +259,7 @@ pub(crate) fn transition(
                 serde_json::json!({
                     "reason": "stopped_at",
                     "stage": from.to_string(),
+                    "launch_id": state.launch_id,
                 }),
             );
             // D-06/D-29: the halt ends the run too, so it notifies once, after

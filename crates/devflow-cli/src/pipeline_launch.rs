@@ -1106,6 +1106,7 @@ pub(crate) fn record_advance_stop(state: &mut State, safe_point: u8) -> Result<(
             "stage": state.stage.to_string(),
             "safe_point": safe_point,
             "source": source,
+            "launch_id": state.launch_id,
         }),
     );
     info!("phase {}: {reason} (safe point {safe_point})", state.phase);
@@ -1415,7 +1416,7 @@ pub(crate) fn runner_stop_reason(source: Option<StopSource>) -> String {
 /// way.
 fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSource>) {
     let reason = runner_stop_reason(source);
-    let stage = match workflow::load_state(project_root, phase) {
+    let (stage, launch_id) = match workflow::load_state(project_root, phase) {
         Ok(state) if state.stopped => {
             info!(
                 "phase {phase}: the stop is already recorded ({:?})",
@@ -1423,7 +1424,7 @@ fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSo
             );
             return;
         }
-        Ok(state) => state.stage,
+        Ok(state) => (state.stage, state.launch_id),
         Err(err) => {
             info!("phase {phase}: no state to record the stop in ({err})");
             return;
@@ -1442,7 +1443,11 @@ fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSo
         project_root,
         phase,
         "runner_stopped",
-        serde_json::json!({ "stage": stage.to_string(), "reason": reason }),
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "reason": reason,
+            "launch_id": launch_id,
+        }),
     );
     eprintln!("phase {phase}: {reason}");
 }
@@ -2797,6 +2802,8 @@ fn resume_loaded(
             s.stopped = false;
             s.stop_reason = None;
         }
+        // 54.3 R2-C1: the launch this resume starts is its own.
+        s.launch_id = Some(devflow_core::liveness::new_launch_id());
         if reviews {
             s.reviews_pass = true;
         }
@@ -6224,6 +6231,12 @@ mod tests {
             "resume launched the runner unit"
         );
 
+        // 54.3 R2-C1: every resume is a new launch, so its id is the one other change.
+        let launch_id = after.as_object_mut().unwrap().remove("launch_id");
+        assert!(
+            launch_id.as_ref().is_some_and(serde_json::Value::is_string),
+            "resume wrote a launch id: {launch_id:?}"
+        );
         for value in [&mut before, &mut after] {
             value.as_object_mut().unwrap().remove("agent");
         }

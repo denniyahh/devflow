@@ -2766,6 +2766,7 @@ fn refuse_relaunch(
             "stage": stage.to_string(),
             "agent": agent.to_string(),
             "reason": refusal,
+            "launch_id": state.launch_id,
         }),
     );
     tracing::warn!("phase {phase}: {stop_reason}");
