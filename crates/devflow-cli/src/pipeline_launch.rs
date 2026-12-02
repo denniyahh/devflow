@@ -818,6 +818,12 @@ fn auto_chain_flag_eligible(stage: Stage, mode: Mode) -> bool {
 /// Holds GSD's `workflow._auto_chain_active` at a chosen value for the
 /// lifetime of a supervised child, and returns it to `false` on the way out.
 ///
+/// **Every launch shape engages it (54.3, #393).** `run_one_stage` builds it
+/// for a stream and a capture launch alike, and drops it in the same frame
+/// once the agent returns. It was once stream-only because, before 50-11, the
+/// capture arm was a detached shell script with no frame to hang a `Drop` on
+/// (`35.1-RESEARCH.md` Pitfall 4); today both shapes run in the runner.
+///
 /// **Symmetric by design (F-3).** [`Self::engage`] takes the value the launch
 /// requires — `true` when eligible, `false` when not — so an INELIGIBLE launch
 /// does not merely leave whatever it finds: it actively asserts `false`. That
@@ -1445,17 +1451,16 @@ fn run_one_stage(
     let relaunch = launch.relaunch.clone();
     let run_started_at = launch.state.started_at.clone();
     let overrides = std::mem::take(&mut launch.overrides);
-    let auto_chain_guard = match launch.launch {
-        StageShape::Stream { .. } => Some(AutoChainGuard::engage(
-            launch
-                .state
-                .worktree_path
-                .as_deref()
-                .unwrap_or(&launch.state.project_root),
-            auto_chain_flag_eligible(stage, launch.state.mode),
-        )),
-        StageShape::Capture => None,
-    };
+    // Every launch shape engages the guard (54.3, #393): both run in this frame,
+    // so the drop below bounds the flag to the agent's lifetime either way.
+    let auto_chain_guard = AutoChainGuard::engage(
+        launch
+            .state
+            .worktree_path
+            .as_deref()
+            .unwrap_or(&launch.state.project_root),
+        auto_chain_flag_eligible(stage, launch.state.mode),
+    );
     let ran = monitor::run_stage(runner_stage_spec(launch), token).map_err(|err| match err {
         // `MonitorError::Io`'s text names a monitor spawn; here the agent is spawned.
         monitor::MonitorError::Io(io) => {
@@ -7857,12 +7862,12 @@ mod tests {
         );
         assert!(
             matches!(launch, StageShape::Stream { .. }),
-            "premise: the launch shape is PipeOwning — the only arm run_monitor guards"
+            "premise: the launch shape is PipeOwning"
         );
         assert!(
             auto_chain_flag_eligible(Stage::Code, Mode::Auto),
-            "premise: the chain flag is eligible for auto Code — run_monitor engages \
-             the guard for ANY pipe-owning launch (Claude + Antigravity today)"
+            "premise: the chain flag is eligible for auto Code — run_one_stage engages \
+             the guard for every launch shape"
         );
     }
 
@@ -8050,9 +8055,9 @@ mod tests {
     /// does. The fallback stays unconsumed, the agent unchanged and
     /// `infra_failures` untouched (D-20).
     ///
-    /// Supervise mode: under Auto the candidate preflight refuses Codex at
-    /// Code on the unattended launch shape before the binary check runs, and
-    /// the reason would not name the missing binary.
+    /// Supervise mode: under Auto the candidate's generic preflight, which runs
+    /// before the binary check, applies the unattended-launch check, and a
+    /// refusal of its own would hide the missing binary.
     #[test]
     fn a_refused_handoff_waits_at_the_gate_and_names_the_refusal() {
         const NAME: &str =
