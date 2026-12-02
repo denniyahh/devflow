@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-02-PLAN.md
-last_updated: "2026-12-02T22:51:39.612Z"
+stopped_at: Completed 54.3-03-PLAN.md
+last_updated: "2026-12-02T23:31:05.329Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: 5daeb081125f2ff048b3711d7dad131c8a9ca36a
+state_head: 17d21600377f80f148deb3f872c8570bf3b13f24
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 137
+  completed_plans: 138
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 3 of 13
+Plan: 4 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1136,6 +1136,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-02: the stop-point line's answer verbs come from approve_route_by_kind/reject_route_by_kind over the gate's kind; no second verb table (D-11)
 - [Phase 54.3]: 54.3-02: every printed gate answer carries --stage and --gate-id because the handler resolves the stage before matching the id (R2-M5, R3-M5)
 - [Phase 54.3]: 54.3-02: gate contexts hold a --gate-id slot; devflow wait and devflow status print the filled-in command
+- [Phase 54.3]: 54.3-03: wait finds an open question from the stage's own gate file, not open_question_of (which lists the gates directory)
+- [Phase 54.3]: 54.3-03: a gate whose answer or claim file is on disk reads as still running
+- [Phase 54.3]: 54.3-03: a liveness read that ran out of time never decides a stop; terminal state still wins, else 75 naming the service manager
 
 ## Roadmap Evolution
 
@@ -1382,11 +1385,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.2 P05 | 16 min | 3 tasks | 5 files |
 | Phase 54.3 P01 | 11m | 2 tasks | 9 files |
 | Phase 54.3 P02 | 100m | 3 tasks | 4 files |
+| Phase 54.3 P03 | 37m | 3 tasks | 11 files |
 
 ## Session
 
-**Last session:** 2026-12-02T22:51:35.314Z
-**Stopped at:** Completed 54.3-02-PLAN.md
+**Last session:** 2026-12-02T23:31:01.805Z
+**Stopped at:** Completed 54.3-03-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
