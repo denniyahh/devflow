@@ -19,7 +19,6 @@ use crate::commands::phase_artifact_on_base;
 use crate::pipeline_gate::{abort, run_gate};
 use crate::pipeline_launch::close_gate;
 use crate::pipeline_launch::commit;
-use crate::pipeline_launch::stream_launch_enabled;
 use crate::pipeline_outcomes::truncate_reason;
 use crate::pipeline_outcomes::{Answer, ApproveRoute, StatusLessStep};
 use devflow_core::gates::GateKind;
@@ -767,8 +766,10 @@ pub(crate) fn preflight_interactivity_check_with(
 // when the conditions that let it FINISH do not hold.
 //
 // Phase 35.1 makes checkpoint auto-approval possible; it does not make it
-// universal. Three things each independently defeat it, silently, and each one
-// turns an overnight run into a stall discovered the next morning.
+// universal. Two things each independently defeat it, silently, and each one
+// turns an overnight run into a stall discovered the next morning. (A third,
+// a Code launch with no chain-flag guard, went in 54.3: the runner engages the
+// guard for every launch shape, #393.)
 // ---------------------------------------------------------------------------
 
 /// The four states one unattended-launch prerequisite can be in.
@@ -780,7 +781,7 @@ pub(crate) fn preflight_interactivity_check_with(
 /// Reasons are kept SHORT on purpose. [`run_preflight`] stores the joined
 /// refusal string whole (up to [`truncate_reason`]'s bound), but the banner,
 /// `gate list` and the notify hook show only the start of the gate context,
-/// cut with a 39-character truncation marker, and three verbose reasons would
+/// cut with a 39-character truncation marker, and several verbose reasons would
 /// not survive that cut. The unbounded detail lives in the printed report
 /// instead.
 #[derive(Debug)]
@@ -869,81 +870,15 @@ fn unattended_config_condition(launch_root: &Path) -> ConditionState {
     }
 }
 
-/// C2: the Code stage would launch on the pipe-owning arm AND the driver has
-/// a real dogfooded run (round-3 F5/D-04).
-///
-/// The chain-flag guard is engaged by the runner (`run_one_stage`) for a
-/// stream launch only, the one shape that bounds the flag's lifetime to the
-/// agent's. A capture launch runs in the same runner but never engages it
-/// (before 50-11 the legacy arm was a detached
-/// shell script with no frame to hang a `Drop` on, `35.1-RESEARCH.md`
-/// Pitfall 4). This turns that accepted gap from a silent stall hours into an
-/// unattended run into a refusal before the first agent is spawned.
-///
-/// Asks [`stream_launch_enabled`] — the launch path's OWN predicate —
-/// rather than re-deriving the answer, so the preflight and the launch cannot
-/// disagree about whether a guard will exist. `Stage::Code` is passed
-/// explicitly rather than `state.stage`: the question is about the stage where
-/// the mechanism is USED, not about the stage being launched right now.
-///
-/// **The dogfood term is the round-3 decision (F5/D-04).** Widening
-/// [`stream_launch_enabled`] to Antigravity allows `--mode auto` now that
-/// Phase 42 has validated Antigravity with `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS=300`.
-/// Antigravity joins Claude on the stream-json unattended launch path.
-fn unattended_launch_shape_condition(state: &State) -> ConditionState {
-    if stream_launch_enabled(state.agent, Stage::Code)
-        && (state.agent == AgentKind::Claude || state.agent == AgentKind::Antigravity)
-    {
-        return ConditionState::Holds;
-    }
-    let mut causes = Vec::new();
-    if state.agent != AgentKind::Claude && state.agent != AgentKind::Antigravity {
-        causes.push(format!(
-            "the agent is `{}`, not claude or antigravity",
-            state.agent
-        ));
-    }
-    if causes.is_empty() {
-        // Defensive: reachable only if `STREAM_JSON_STAGES` ever narrows to
-        // exclude Code. Reporting "no cause" would be worse than saying so.
-        causes.push("Code is not on the stream-json launch path".to_string());
-    }
-    // The reason names the CAUSE that applied, and then the consequence in
-    // terms true of every cause.
-    ConditionState::DoesNotHold(format!(
-        "{} — so Code would launch on the capture shape, and the runner engages the \
-         chain-flag guard only for a stream launch",
-        causes.join(" and ")
-    ))
-}
-
-/// D-03's auto-mode half: the refusal detail when `fallback` could not take over the
-/// Code stage of an unattended run, `None` when it could or the run is not unattended.
-///
-/// Failover happens only at Code (R-2), so the question is the Code-stage launch
-/// shape: [`unattended_launch_shape_condition`] evaluated for a candidate whose agent
-/// is `fallback`. Only `--mode auto` asks it; a supervised run has no chain flag to
-/// guard. Deliberately not widened: the condition is the one `run_preflight` and
-/// `hand_off_agent` apply, so launch and handoff cannot disagree.
-pub(crate) fn fallback_launch_shape_refusal(state: &State, fallback: AgentKind) -> Option<String> {
-    if state.mode != Mode::Auto {
-        return None;
-    }
-    let mut candidate = state.clone();
-    candidate.agent = fallback;
-    let condition = unattended_launch_shape_condition(&candidate);
-    condition
-        .refuses()
-        .then(|| condition.detail().unwrap_or("no detail").to_string())
-}
-
 /// The launch-time checks on a fallback agent (D-02, D-03), shared by `start` and
 /// `resume`. `state` is the run as it would launch: its `agent` is the primary the
 /// fallback stands behind.
 ///
-/// In order: the fallback must differ from the agent (D-02); in `--mode auto` it must
-/// hold the Code-stage launch shape ([`fallback_launch_shape_refusal`]); its binary
-/// must be installed; its driver must report healthy. Best effort by decision (D-03):
+/// In order: the fallback must differ from the agent (D-02); its binary must be
+/// installed; it must have a `devflow_ask` registration ([`ensure_ask_registration`],
+/// the one agent check, in every mode); its driver must report healthy. No launch shape
+/// is asked: the runner engages the chain-flag guard for every launch shape (54.3,
+/// #393). Best effort by decision (D-03):
 /// stage-dependent preflight conditions cannot be evaluated at launch, and the full
 /// bundle runs again at the handoff.
 ///
@@ -955,12 +890,6 @@ pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Res
             "--fallback-agent {fallback} is the run's own agent ({agent}); a fallback must be a \
              different agent",
             agent = state.agent
-        )));
-    }
-    if let Some(detail) = fallback_launch_shape_refusal(state, fallback) {
-        return Err(CliError::Message(format!(
-            "--fallback-agent {fallback} cannot take over an unattended (--mode auto) Code \
-             stage: the unattended launch shape does not hold for it ({detail})"
         )));
     }
     ensure_agent_binary(agent_program(fallback))?;
@@ -1101,10 +1030,6 @@ fn unattended_launch_check_reporting_to(
             unattended_config_condition(launch_root),
         ),
         (
-            "Code would launch on the pipe-owning arm",
-            unattended_launch_shape_condition(state),
-        ),
-        (
             "no plan declares a human-only checkpoint",
             unattended_planned_checkpoint_condition(launch_root, state),
         ),
@@ -1203,7 +1128,7 @@ pub(crate) fn generic_preflight_checks_with(
     //
     // The one check it CAN co-occur with is interactivity (a
     // `RequiresExistingArtifact` driver, Auto, Plan), and it outranks that deliberately: interactivity reports a
-    // symptom this check's C2 also reports, with more actionable detail and a
+    // symptom this check also reports, with more actionable detail and a
     // per-condition breakdown. Losing the shorter, more-redundant reason to
     // truncation costs less than losing this one.
     //
@@ -1806,8 +1731,8 @@ mod tests {
     // and the bound's reset must persist.
     //
     // These three tests deliberately fail via the generic checks (Codex +
-    // Auto + Plan, refused by `preflight_unattended_launch_check` since #330
-    // lifted the CONTEXT.md refusal), NOT via
+    // Auto + Plan in a repo with no GSD config, refused by
+    // `preflight_unattended_launch_check`'s config condition), NOT via
     // `AlwaysFailAdapter`'s adapter hook. `AlwaysFailAdapter` is still
     // passed as the `adapter` argument (defense in depth — it would also
     // fail were it ever reached), but it structurally CANNOT be what
@@ -1855,7 +1780,7 @@ mod tests {
         init_repo(root);
 
         let phase = PhaseId::new(620);
-        // Codex + Auto + Plan deterministically fails
+        // Codex + Auto + Plan with no GSD config deterministically fails
         // `preflight_unattended_launch_check`
         // — see the section doc comment above for why this (not the adapter
         // hook) is what actually reproduces the wedge across a relaunch.
@@ -3099,7 +3024,7 @@ mod tests {
 
         // A wholly NOT-viable fixture parked at a non-applicable stage still
         // passes — the early return is what is being measured, so the fixture
-        // is deliberately one that would otherwise refuse three times over.
+        // is deliberately one that would otherwise refuse twice over.
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::new(
             PhaseId::new(80),
@@ -3168,7 +3093,7 @@ mod tests {
         );
     }
 
-    /// C1, NOT-viable fixture 1 of 3. An absent GSD config refuses; creating a
+    /// C1, NOT-viable fixture 1 of 2. An absent GSD config refuses; creating a
     /// valid one — the single change between the two halves — passes. Without
     /// the second half, an `Err` here could equally mean the fixture was broken
     /// in some way that has nothing to do with the config.
@@ -3217,34 +3142,7 @@ mod tests {
         );
     }
 
-    /// C2, NOT-viable fixture 2 of 3, and `35.1-RESEARCH.md` Pitfall 4's
-    /// accepted gap becoming a refusal. Every arm that cannot host the
-    /// chain-flag guard is walked, then the viable arm is restored.
-    #[test]
-    fn unattended_check_refuses_a_non_stream_launch_shape() {
-        let (dir, mut state) = viable_unattended_fixture(PhaseId::new(85));
-
-        for agent in [AgentKind::Codex, AgentKind::OpenCode] {
-            state.agent = agent;
-            let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
-            assert!(
-                err.contains(&format!("the agent is `{agent}`")),
-                "agent {agent} must be named in its own refusal: {err}"
-            );
-            assert!(
-                err.contains("Code would launch on the pipe-owning arm"),
-                "{err}"
-            );
-        }
-
-        state.agent = AgentKind::Claude;
-        assert!(
-            preflight_unattended_launch_check(dir.path(), &state).is_ok(),
-            "claude on the stream shape is a viable shape and must pass"
-        );
-    }
-
-    /// C3, NOT-viable fixture 3 of 3. The two halves differ only in the plan's
+    /// C3, NOT-viable fixture 2 of 2. The two halves differ only in the plan's
     /// gate value, which is what proves the check DISCRIMINATES between the
     /// checkpoint class phase 35.1 makes auto-approvable and the class no mode
     /// can approve — rather than refusing any phase that plans a checkpoint.
@@ -3302,7 +3200,7 @@ mod tests {
 
     /// D-08. The two halves differ by EXACTLY one field assignment, which is
     /// what makes this a control rather than two unrelated cases. The fixture
-    /// is the most comprehensively NOT-viable one available: all three
+    /// is the most comprehensively NOT-viable one available: both
     /// conditions refuse.
     #[test]
     fn unattended_check_reports_but_does_not_refuse_in_supervise_mode() {
@@ -3310,14 +3208,9 @@ mod tests {
         let (dir, mut state) = viable_unattended_fixture(phase);
         std::fs::remove_file(dir.path().join(".planning/config.json")).unwrap();
         std::fs::remove_dir_all(dir.path().join(".planning/phases")).unwrap();
-        state.agent = AgentKind::Codex;
 
         let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
         assert!(err.contains("GSD config can hold the chain flag"), "{err}");
-        assert!(
-            err.contains("Code would launch on the pipe-owning arm"),
-            "{err}"
-        );
         assert!(
             err.contains("no plan declares a human-only checkpoint"),
             "{err}"
@@ -3338,14 +3231,13 @@ mod tests {
     ///
     /// The fixture fails BOTH: a driver declaring Plan `RequiresExistingArtifact`
     /// with no CONTEXT.md on develop trips `preflight_interactivity_check_with`,
-    /// and the Codex agent trips this check's C2 (no non-Claude agent can host
-    /// the chain-flag guard).
+    /// and a malformed GSD config trips this check's C1.
     #[test]
     fn generic_preflight_checks_surfaces_the_unattended_reason_alongside_an_earlier_failure() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
-        write_gsd_config(root, VIABLE_GSD_CONFIG);
+        write_gsd_config(root, "{ this is not json");
 
         let phase = PhaseId::new(90);
         write_plan_for_phase(
@@ -3362,7 +3254,7 @@ mod tests {
             "the interactivity reason must survive aggregation: {err}"
         );
         assert!(
-            err.contains("Code would launch on the pipe-owning arm"),
+            err.contains("GSD config can hold the chain flag"),
             "the unattended reason must survive aggregation: {err}"
         );
 
@@ -3374,7 +3266,7 @@ mod tests {
             crate::commands::GATE_CONTEXT_DISPLAY_CHARS,
         );
         assert!(
-            shown.contains("Code would launch on the pipe-owning arm"),
+            shown.contains("GSD config can hold the chain flag"),
             "{shown}"
         );
     }
@@ -3526,152 +3418,6 @@ mod tests {
                 "suggested {agent} is refused: {registered:?}"
             );
             assert_unattended_check_admits(agent);
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Phase 42 Task 3 (ANTG-04, D-07): unattended `--mode auto` holds for
-    // Antigravity following successful supervised dogfood run.
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn unattended_launch_shape_condition_antigravity_allowed() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = State::new(
-            PhaseId::new(42),
-            AgentKind::Antigravity,
-            Mode::Auto,
-            dir.path().to_path_buf(),
-        );
-
-        let condition = unattended_launch_shape_condition(&state);
-        assert!(
-            matches!(condition, ConditionState::Holds),
-            "antigravity --mode auto must HOLD following dogfooding, got {condition:?}"
-        );
-    }
-
-    /// D-03: a fallback is held to the Code-stage launch shape in `--mode auto` only, and
-    /// the check refuses exactly what `unattended_launch_shape_condition` refuses.
-    #[test]
-    fn the_fallback_launch_shape_check_refuses_only_in_auto_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = |agent, mode| State::new(PhaseId::new(51), agent, mode, dir.path().to_path_buf());
-
-        let refusal =
-            fallback_launch_shape_refusal(&run(AgentKind::Claude, Mode::Auto), AgentKind::Codex)
-                .expect("codex cannot take over an unattended Code stage");
-        assert!(
-            refusal.contains("codex"),
-            "the refusal names the fallback: {refusal}"
-        );
-        assert!(
-            refusal.contains("not claude or antigravity"),
-            "the refusal names the launch-shape cause: {refusal}"
-        );
-
-        assert_eq!(
-            fallback_launch_shape_refusal(
-                &run(AgentKind::Claude, Mode::Auto),
-                AgentKind::Antigravity
-            ),
-            None,
-            "antigravity holds the unattended launch shape"
-        );
-        assert_eq!(
-            fallback_launch_shape_refusal(
-                &run(AgentKind::Claude, Mode::Supervise),
-                AgentKind::Codex
-            ),
-            None,
-            "a supervised run is not held to the unattended launch shape"
-        );
-        assert_eq!(
-            fallback_launch_shape_refusal(
-                &run(AgentKind::Antigravity, Mode::Auto),
-                AgentKind::Claude
-            ),
-            None,
-            "claude holds the unattended launch shape"
-        );
-    }
-
-    #[test]
-    fn unattended_launch_shape_condition_claude_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = State::new(
-            PhaseId::new(41),
-            AgentKind::Claude,
-            Mode::Auto,
-            dir.path().to_path_buf(),
-        );
-
-        // Claude on the stream path holds, exactly as before the widening.
-        assert!(
-            matches!(
-                unattended_launch_shape_condition(&state),
-                ConditionState::Holds
-            ),
-            "claude must hold on the stream path"
-        );
-    }
-
-    #[test]
-    fn unattended_launch_shape_condition_non_stream_agent_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = State::new(
-            PhaseId::new(42),
-            AgentKind::Pi,
-            Mode::Auto,
-            dir.path().to_path_buf(),
-        );
-
-        let ConditionState::DoesNotHold(reason) = unattended_launch_shape_condition(&state) else {
-            panic!("pi --mode auto must be refused");
-        };
-        assert!(
-            reason.contains("not claude or antigravity"),
-            "the refusal must name the non-stream cause: {reason}"
-        );
-        assert_eq!(
-            agent_program(AgentKind::Antigravity),
-            "agy",
-            "the driver still resolves the agy program (unchanged path)"
-        );
-    }
-
-    /// Both launch shapes run in the same runner, and only a stream launch
-    /// engages the chain-flag guard. The refusal
-    /// says so, for every cause, and no longer says the capture shape
-    /// "never starts" a pipe-owning monitor.
-    #[test]
-    fn unattended_launch_shape_refusal_names_the_runners_stream_only_guard() {
-        let dir = tempfile::tempdir().unwrap();
-        let pi = State::new(
-            PhaseId::new(43),
-            AgentKind::Pi,
-            Mode::Auto,
-            dir.path().to_path_buf(),
-        );
-        let codex = State::new(
-            PhaseId::new(44),
-            AgentKind::Codex,
-            Mode::Auto,
-            dir.path().to_path_buf(),
-        );
-        for state in [pi, codex] {
-            let ConditionState::DoesNotHold(reason) = unattended_launch_shape_condition(&state)
-            else {
-                panic!("{} --mode auto must be refused", state.agent);
-            };
-            assert!(
-                reason.ends_with(
-                    " — so Code would launch on the capture shape, and the runner engages the \
-                     chain-flag guard only for a stream launch"
-                ),
-                "{reason}"
-            );
-            assert!(!reason.contains("never starts"), "{reason}");
         }
     }
 

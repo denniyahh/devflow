@@ -7,9 +7,9 @@
 //! to the fallback. A Claude fallback must pass its OWN delivery canary inside
 //! the supervisor before its stage turn runs; a refused canary ends at the
 //! never-silent Code gate (R2-D1). The handoff runs use `--mode supervise`,
-//! because in `--mode auto` a fallback must hold the unattended launch shape,
-//! which Codex does not. A run with no fallback waits at that gate without
-//! ever invoking the Codex stub on PATH.
+//! chosen when `--mode auto` still refused a Codex fallback (54.3 lifted that,
+//! #393). A run with no fallback waits at that gate without ever invoking the
+//! Codex stub on PATH.
 //!
 //! Every `devflow` child is built by `common::hermetic_devflow`, so its
 //! registry entries and sockets live under a tempdir `HOME`. The stubs log to
