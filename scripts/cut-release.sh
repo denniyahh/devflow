@@ -118,13 +118,24 @@ try:
             anchor = cand
             break
 
-    commits = subprocess.check_output(['git', 'log', '--no-merges', f'{anchor}..HEAD', '--format=%s'], stderr=subprocess.DEVNULL).decode().splitlines()
+    raw_commits = subprocess.check_output(
+        ['git', 'log', '--no-merges', f'{anchor}..HEAD', '--format=%s%n%b%x00'],
+        stderr=subprocess.DEVNULL,
+    ).decode()
     has_breaking = False
     has_feat = False
-    for c in commits:
-        if '!' in c.split(':', 1)[0] or 'BREAKING CHANGE' in c:
+    breaking_footer_re = re.compile(r'^BREAKING[ -]CHANGE:', re.MULTILINE)
+    for record in raw_commits.split('\x00'):
+        record = record.strip()
+        if not record:
+            continue
+        lines = record.splitlines()
+        subject = lines[0]
+        body = '\n'.join(lines[1:])
+        prefix = subject.split(':', 1)[0] if ':' in subject else ''
+        if '!' in prefix or breaking_footer_re.search(body):
             has_breaking = True
-        elif c.startswith('feat'):
+        elif subject.startswith('feat'):
             has_feat = True
 
     if has_breaking:
