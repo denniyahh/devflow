@@ -440,7 +440,7 @@ pub struct State {
     /// can tell its own launch's stop from any other (#376, 54.3 R2-C1).
     ///
     /// `None` also means "the state was written by a binary predating this field".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<String>,
 }
 

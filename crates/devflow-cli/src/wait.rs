@@ -715,7 +715,11 @@ fn last_phase_event(
     Ok(last)
 }
 
-/// A position in the event log a follow reads on from (#376, 54.3 R2-C1, R3-C3).
+/// A position in the event log a follow reads on from (#376, 54.3 R2-C1, R3-C3): the
+/// byte offset, the log file's identity (device, inode) and a digest of every byte
+/// before the offset. A log that was replaced, shortened or changed anywhere before the
+/// offset no longer matches, and is read from its start. The digest detects change; it
+/// does not authenticate, since any local writer can append a record anyway (T-54.3-28).
 #[allow(dead_code, reason = "Plan 04's follow reads it")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogCursor {
@@ -726,17 +730,71 @@ pub(crate) struct LogCursor {
 
 #[allow(dead_code, reason = "Plan 04's follow reads it")]
 impl LogCursor {
-    /// The cursor at the end of `project_root`'s event log as it is now.
-    pub(crate) fn at_end(_project_root: &Path) -> LogCursor {
-        LogCursor {
+    /// The cursor at the end of `project_root`'s event log as it is now; offset 0, no
+    /// identity and the empty digest when there is no log.
+    pub(crate) fn at_end(project_root: &Path) -> LogCursor {
+        let empty = LogCursor {
             offset: 0,
             file_id: None,
-            prefix_digest: 0,
+            prefix_digest: prefix_digest(&mut std::io::empty(), 0).unwrap_or_default(),
+        };
+        let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
+            return empty;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return empty;
+        };
+        let offset = metadata.len();
+        match prefix_digest(&mut file, offset) {
+            Ok(prefix_digest) => LogCursor {
+                offset,
+                file_id: Some(file_id(&metadata)),
+                prefix_digest,
+            },
+            Err(_) => empty,
         }
+    }
+
+    /// Whether `file`, with `metadata`, is still the log this cursor was taken on, with
+    /// every byte before the offset unchanged.
+    fn still_holds(&self, file: &mut std::fs::File, metadata: &std::fs::Metadata) -> bool {
+        self.file_id == Some(file_id(metadata))
+            && metadata.len() >= self.offset
+            && prefix_digest(file, self.offset).is_ok_and(|digest| digest == self.prefix_digest)
     }
 }
 
-/// One terminal record of the event log.
+/// A file's (device, inode).
+fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
+}
+
+/// The digest of the first `len` bytes of `source`, read in [`EVENT_LOG_CHUNK`]s; an
+/// error when it holds fewer.
+fn prefix_digest(source: &mut dyn std::io::Read, len: u64) -> std::io::Result<u64> {
+    use std::hash::Hasher as _;
+    use std::io::Read as _;
+    let mut hasher = std::hash::DefaultHasher::new();
+    let mut chunk = vec![0; EVENT_LOG_CHUNK];
+    let mut left = source.take(len);
+    let mut read_total = 0;
+    loop {
+        let read = left.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.write(&chunk[..read]);
+        read_total += read as u64;
+    }
+    if read_total < len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    hasher.write_u64(len);
+    Ok(hasher.finish())
+}
+
+/// One terminal record of the event log: a record that ends, or means to end, a launch.
 #[allow(dead_code, reason = "Plan 04's follow reads it")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TerminalRecord {
@@ -748,15 +806,65 @@ pub(crate) struct TerminalRecord {
     pub(crate) record: serde_json::Value,
 }
 
-/// The first terminal record of `phase`'s launch `launch` after `cursor`.
+/// The stop a terminal event records, `None` for an event that is not terminal.
+fn terminal_kind(event: &serde_json::Value) -> Option<StopKind> {
+    Some(match event["event"].as_str()? {
+        "workflow_finished" => match event["reason"].as_str() {
+            Some("stopped_at") => StopKind::UntilCap,
+            Some("paused") => StopKind::Paused,
+            _ => StopKind::Finished,
+        },
+        "workflow_aborted" => StopKind::Aborted,
+        "runner_stopped" | "advance_stopped" => StopKind::Stopped,
+        _ => return None,
+    })
+}
+
+/// The first terminal record of `phase` after `cursor` that belongs to launch `launch`
+/// (#376, 54.3 R2-C1, R3-C3). The log is read from the cursor's offset while the cursor
+/// still holds ([`LogCursor::still_holds`]), and from its start otherwise. `Some(id)`
+/// matches records carrying that `launch_id`, which no other launch's record does, so a
+/// read from the start is safe; it never matches a record without one. `None` (a state
+/// written before launch ids, or a `State::new` fixture) matches only a record without a
+/// `launch_id` after a cursor that still holds, and nothing once it had to be discarded.
+/// Torn and unparsable lines are skipped.
 #[allow(dead_code, reason = "Plan 04's follow reads it")]
 pub(crate) fn terminal_record_after(
-    _project_root: &Path,
-    _phase: PhaseId,
-    _cursor: &LogCursor,
-    _launch: Option<&str>,
+    project_root: &Path,
+    phase: PhaseId,
+    cursor: &LogCursor,
+    launch: Option<&str>,
 ) -> Option<TerminalRecord> {
-    None
+    use std::io::{BufRead as _, Seek as _};
+    let mut file = std::fs::File::open(events::events_path(project_root)).ok()?;
+    let metadata = file.metadata().ok()?;
+    let from = if cursor.still_holds(&mut file, &metadata) {
+        cursor.offset
+    } else if launch.is_none() {
+        return None;
+    } else {
+        0
+    };
+    file.seek(std::io::SeekFrom::Start(from)).ok()?;
+    std::io::BufReader::new(file)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(&line).ok())
+        .filter(|event| phase.matches_json(event.get("phase")))
+        .filter(|event| {
+            let id = event.get("launch_id").filter(|id| !id.is_null());
+            match launch {
+                Some(launch) => id.and_then(serde_json::Value::as_str) == Some(launch),
+                None => id.is_none(),
+            }
+        })
+        .find_map(|record| {
+            terminal_kind(&record).map(|stop| TerminalRecord {
+                event: record["event"].as_str().unwrap_or_default().to_string(),
+                stop,
+                record,
+            })
+        })
 }
 
 /// The line and code of a run still running at the deadline (D-03, D-04); `slow` when
