@@ -625,8 +625,9 @@ denial in its capture ends as an idle timeout, which takes neither answer. Its
 failure names the last top-level `result` event's `terminal_reason`, `origin`
 and `errors` when the capture carries them, as in
 `idle timeout (last result: terminal_reason aborted_tools; origin task-notification; …)`.
-When the capture ends in a torn final line, the clause starts with
-`torn final line after the last parsed event`, and the verdict stays an idle
+When the capture has a torn JSON line with no parsed result after it (a torn
+final line, or one after a quota denial), the clause starts with
+`torn JSON line with no parsed result after it`, and the verdict stays an idle
 timeout. After the torn-line segment the clause names the idle budget class in
 force and its budget, as in `idle timeout (extended budget 1800s)`; the
 reason's body adds the silence and the open item that set the budget, or
