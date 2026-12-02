@@ -7775,6 +7775,32 @@ mod tests {
     use devflow_core::gates::WaiterRegistration;
     use devflow_core::test_support::{gate_answer_files, with_answer_before_publish};
 
+    /// 54.3 R2-C1: each `start` state is its own launch: two fresh states for one phase,
+    /// built back to back (whole-second `started_at` cannot tell them apart), carry
+    /// different 16-hex-digit launch ids.
+    #[test]
+    fn each_fresh_state_carries_a_new_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5431));
+        let first = fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto);
+        let second =
+            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto);
+        let (first_id, second_id) = (
+            first.launch_id.expect("a fresh state carries a launch id"),
+            second.launch_id.expect("a fresh state carries a launch id"),
+        );
+        assert_ne!(first_id, second_id, "two starts share no launch id");
+        for id in [&first_id, &second_id] {
+            assert!(
+                id.len() == 16
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{id}"
+            );
+        }
+    }
+
     /// A phase-54 log with one question triage decided and one it escalated
     /// that the operator has not answered.
     fn write_triaged_and_escalated_questions(root: &Path) {

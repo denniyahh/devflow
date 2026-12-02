@@ -435,6 +435,13 @@ pub struct State {
     /// field".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviews_pass: bool,
+    /// The identity of the launch that runs this state now: fresh per `devflow start`
+    /// and per `devflow resume`, and written into every terminal record, so a follow
+    /// can tell its own launch's stop from any other (#376, 54.3 R2-C1).
+    ///
+    /// `None` also means "the state was written by a binary predating this field".
+    #[serde(default)]
+    pub launch_id: Option<String>,
 }
 
 /// Supported coding agents.
@@ -531,6 +538,7 @@ impl State {
             validate_pass_head: None,
             gap_closure_pass: false,
             reviews_pass: false,
+            launch_id: None,
         }
     }
 }
@@ -1132,6 +1140,26 @@ mod tests {
             missing_phase.is_err(),
             "control: a file without the required `phase` must fail to load"
         );
+    }
+
+    /// 54.3 R2-C1: a state file written before `launch_id` existed loads with `None`; a
+    /// `None` is not written back, and a `Some` round-trips.
+    #[test]
+    fn a_state_file_without_a_launch_id_loads_with_none() {
+        let old = r#"{ "stage": "code", "phase": 50, "agent": "claude", "mode": "auto",
+            "started_at": "0", "project_root": "/repo" }"#;
+        let loaded: State = serde_json::from_str(old).expect("an old state file loads");
+        assert_eq!(loaded.launch_id, None);
+        let written = serde_json::to_value(&loaded).unwrap();
+        assert!(
+            !written.as_object().unwrap().contains_key("launch_id"),
+            "a None launch id is not written: {written}"
+        );
+        let mut launched = loaded;
+        launched.launch_id = Some("00000000000000ab".to_string());
+        let reloaded: State =
+            serde_json::from_value(serde_json::to_value(&launched).unwrap()).unwrap();
+        assert_eq!(reloaded.launch_id.as_deref(), Some("00000000000000ab"));
     }
 
     /// `session_id` round-trips through serde as an exact `Option<String>`
