@@ -24,7 +24,8 @@ if ! command -v git >/dev/null 2>&1; then
         /app/github-desktop/resources/app/git/bin/git \
         /app/lib/desktop/resources/app/git/bin/git; do
         if [ -x "$git_candidate" ]; then
-            export PATH="$(dirname "$git_candidate"):$PATH"
+            git_bin_dir="$(dirname "$git_candidate")"
+            export PATH="$git_bin_dir:$PATH"
             break
         fi
     done
@@ -106,6 +107,7 @@ REGISTRY_VOLUME="devflow-ci-registry-${CACHE_SUFFIX}"
 # C-06). The helper sets an argv PREFIX rather than running the command,
 # because the value is needed inside the `docker run` below where a host-shell
 # function does not exist.
+# shellcheck source=scripts/lib/ci-cpus.sh disable=SC1091
 . scripts/lib/ci-cpus.sh
 cpu_pin_prefix
 
