@@ -5,12 +5,23 @@
 //! 1 at a failure, [`STILL_RUNNING_EXIT_CODE`] while the run is still running (D-03).
 //!
 //! The exit map for the stops D-03 left open is the operator's (Q1 = A, 2026-12-02): a
-//! `stage_failure` gate exits 1, a `devflow stop`ped run exits 0, an abort exits 1.
+//! `stage_failure` gate exits 1, a `devflow stop`ped run exits 0, an abort exits 1; a
+//! rate-limit gate exits 1 (operator decision 1, 54.3-REVIEWS.md round 2), and so does a
+//! gate whose kind cannot be read.
+//!
+//! Each poll reads liveness first, then the state (C2a), and a terminal state wins over
+//! liveness (C2c): a run that finished or stopped is reported with its own code while its
+//! runner is still exiting.
 
 use crate::commands::{self, PendingGate, RunnerLiveness};
+use crate::pipeline_gate::{pause_fired, paused_after, read_gate_file, until_cap_fired};
+use devflow_core::events;
+use devflow_core::gates::{GateId, GateKind, Gates, render_gate_context};
 use devflow_core::phase_id::PhaseId;
+use devflow_core::stage::Stage;
 use devflow_core::state::State;
 use devflow_core::workflow;
+use std::io::BufRead as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -23,6 +34,12 @@ pub(crate) const STILL_RUNNING_EXIT_CODE: i32 = 75;
 
 /// How long `wait` sleeps between polls.
 pub(crate) const WAIT_POLL: Duration = Duration::from_millis(500);
+
+/// The longest stop or abort reason a line carries (T-54.3-05).
+const REASON_CHARS: usize = 300;
+
+/// What a line about a terminal state ends with while its runner still holds its lock.
+const STILL_EXITING: &str = " (its runner is still exiting)";
 
 /// The one list of a run's stop points (D-10), read by `wait` and by the notify hook
 /// sites.
@@ -56,6 +73,7 @@ pub(crate) enum StopKind {
 
 impl StopKind {
     /// Every stop point, once.
+    #[allow(dead_code, reason = "the notify hook sites read it")]
     pub(crate) const ALL: [StopKind; 12] = [
         StopKind::GateOpen,
         StopKind::QuestionOpen,
@@ -71,9 +89,70 @@ impl StopKind {
         StopKind::RunnerDead,
     ];
 
-    /// The exit code `wait` reports this stop with.
+    /// The exit code `wait` reports this stop with: the operator's map (Q1 = A,
+    /// 2026-12-02; round-2 decision 1), and a failure stop is 1 by D-03.
     pub(crate) fn exit_code(self) -> i32 {
-        0
+        match self {
+            StopKind::GateOpen
+            | StopKind::QuestionOpen
+            | StopKind::Finished
+            | StopKind::UntilCap
+            | StopKind::Paused
+            | StopKind::Stopped => 0,
+            StopKind::StageFailureGate
+            | StopKind::RateLimitGate
+            | StopKind::UnknownGate
+            | StopKind::Failed
+            | StopKind::Aborted
+            | StopKind::RunnerDead => 1,
+        }
+    }
+
+    /// The stop's stable snake_case name, as an event records it.
+    #[allow(dead_code, reason = "the notify hook sites read it")]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            StopKind::GateOpen => "gate_open",
+            StopKind::QuestionOpen => "question_open",
+            StopKind::StageFailureGate => "stage_failure_gate",
+            StopKind::RateLimitGate => "rate_limit_gate",
+            StopKind::UnknownGate => "unknown_gate",
+            StopKind::Finished => "finished",
+            StopKind::UntilCap => "until_cap",
+            StopKind::Paused => "paused",
+            StopKind::Stopped => "stopped",
+            StopKind::Failed => "failed",
+            StopKind::Aborted => "aborted",
+            StopKind::RunnerDead => "runner_dead",
+        }
+    }
+
+    /// Whether the run's notify hook fires at this stop. Not at a dead runner, which has
+    /// nothing left to run it, and not at an unknown gate, which is `wait`'s reading of a
+    /// gate whose hook the runner fired with the kind it opened it with.
+    #[allow(dead_code, reason = "the notify hook sites read it")]
+    pub(crate) fn hook_fires(self) -> bool {
+        match self {
+            StopKind::RunnerDead | StopKind::UnknownGate => false,
+            StopKind::GateOpen
+            | StopKind::QuestionOpen
+            | StopKind::StageFailureGate
+            | StopKind::RateLimitGate
+            | StopKind::Finished
+            | StopKind::UntilCap
+            | StopKind::Paused
+            | StopKind::Stopped
+            | StopKind::Failed
+            | StopKind::Aborted => true,
+        }
+    }
+
+    /// This stop's outcome with `line`.
+    fn outcome(self, line: String) -> WaitOutcome {
+        WaitOutcome {
+            code: self.exit_code(),
+            line,
+        }
     }
 }
 
@@ -93,6 +172,19 @@ pub(crate) enum WaitFrom {
     Now,
 }
 
+/// What one poll's reads show.
+enum Observation {
+    /// A stop to report now.
+    Stop(WaitOutcome),
+    /// A terminal state whose runner still holds its lock or unit: reported once the
+    /// runner exits, or at the deadline with [`STILL_EXITING`] (C2c).
+    Exiting(WaitOutcome),
+    /// Still running, in the stage when the state names one.
+    Running(Option<Stage>),
+    /// The state file exists and does not load.
+    Unloadable(String),
+}
+
 /// Wait until `deadline` for `phase`'s next stop point (D-01..D-04).
 pub(crate) fn wait(
     project_root: &Path,
@@ -104,7 +196,9 @@ pub(crate) fn wait(
 }
 
 /// [`wait`] with `between_reads` run after each poll's liveness read and before its
-/// state read, so a test can force what happens between the two.
+/// state read, so a test can force what happens between the two. Every poll is
+/// classified before the deadline is looked at, so a stop already reached is reported
+/// even when the deadline has passed.
 pub(crate) fn wait_with(
     project_root: &Path,
     phase: PhaseId,
@@ -113,48 +207,324 @@ pub(crate) fn wait_with(
     between_reads: &mut dyn FnMut(),
 ) -> WaitOutcome {
     let WaitFrom::Now = from;
+    let mut failed_loads = 0;
+    let mut stage = None;
     loop {
         let liveness = commands::runner_liveness(project_root, phase);
         between_reads();
-        let state = workflow::load_state(project_root, phase).ok();
-        if let Some(outcome) = classify(project_root, phase, &liveness, state.as_ref()) {
-            return outcome;
-        }
-        if Instant::now() >= deadline {
-            return still_running(phase, state.as_ref());
+        let observation = observe(project_root, phase, &liveness);
+        let at_deadline = Instant::now() >= deadline;
+        match observation {
+            Observation::Stop(outcome) => return outcome,
+            Observation::Exiting(outcome) if at_deadline => {
+                return WaitOutcome {
+                    line: format!("{}{STILL_EXITING}", outcome.line),
+                    ..outcome
+                };
+            }
+            Observation::Exiting(_) => failed_loads = 0,
+            Observation::Running(seen) => {
+                failed_loads = 0;
+                stage = seen.or(stage);
+                if at_deadline {
+                    return still_running(phase, stage);
+                }
+            }
+            Observation::Unloadable(error) => {
+                failed_loads += 1;
+                if failed_loads >= 2 || at_deadline {
+                    return WaitOutcome {
+                        code: 1,
+                        line: format!(
+                            "phase {phase}: its state file does not load ({error}); remove it \
+                             with `devflow discard --phase {phase}`"
+                        ),
+                    };
+                }
+            }
         }
         std::thread::sleep(WAIT_POLL);
     }
 }
 
-/// The stop one poll's reads show, `None` while the run is still running.
-fn classify(
+/// One poll's observation from `liveness`, read first, and the state read after it.
+fn observe(
     project_root: &Path,
     phase: PhaseId,
     liveness: &Result<RunnerLiveness, String>,
-    state: Option<&State>,
-) -> Option<WaitOutcome> {
-    let Ok(RunnerLiveness::Live { .. }) = liveness else {
-        return None;
+) -> Observation {
+    let held = matches!(
+        liveness,
+        Ok(RunnerLiveness::Live { .. } | RunnerLiveness::Stopping { .. })
+    );
+    if !workflow::state_path(project_root, phase).exists() {
+        if let Some(outcome) = recorded_end(project_root, phase) {
+            return Observation::Stop(outcome);
+        }
+        return match liveness {
+            Err(why) => Observation::Stop(liveness_error(phase, why)),
+            Ok(_) if held => Observation::Running(None),
+            Ok(_) => Observation::Stop(WaitOutcome {
+                code: 1,
+                line: format!("phase {phase}: no run and no record of one"),
+            }),
+        };
+    }
+    let state = match workflow::load_state(project_root, phase) {
+        Ok(state) => state,
+        Err(error) => return Observation::Unloadable(error.to_string()),
     };
-    let state = state.filter(|state| state.gate_pending)?;
-    let gate = commands::read_pending_gate(project_root, phase, Some(state.stage));
-    let PendingGate::Read { stage, .. } = &gate else {
+    if let Some(outcome) = terminal_stop(&state) {
+        return if held {
+            Observation::Exiting(outcome)
+        } else {
+            Observation::Stop(outcome)
+        };
+    }
+    match liveness {
+        Err(why) => Observation::Stop(liveness_error(phase, why)),
+        Ok(RunnerLiveness::Stopping { .. }) => Observation::Running(Some(state.stage)),
+        Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(&state)),
+        Ok(RunnerLiveness::Live { .. }) => live_stop(project_root, &state)
+            .map_or(Observation::Running(Some(state.stage)), Observation::Stop),
+    }
+}
+
+/// The stop a finished or stopped state records, `None` for a run that is neither.
+fn terminal_stop(state: &State) -> Option<WaitOutcome> {
+    let phase = state.phase;
+    let discard = format!("`devflow discard --phase {phase}`");
+    if state.finished {
+        return Some(StopKind::Finished.outcome(format!(
+            "phase {phase}: finished — close the phase out, then remove its run with {discard}"
+        )));
+    }
+    if !state.stopped {
         return None;
-    };
-    Some(WaitOutcome {
-        code: 0,
-        line: format!(
-            "phase {phase}: waiting at its {stage} gate — {}",
-            commands::gate_answer_clause(&gate, phase)
-        ),
+    }
+    let resume = commands::resume_verb(state);
+    let stage = state.stage;
+    if until_cap_fired(state) {
+        return Some(StopKind::UntilCap.outcome(format!(
+            "phase {phase}: stopped after {stage} completed (--until {stage}) — continue it \
+             with `{resume}`"
+        )));
+    }
+    if pause_fired(state) {
+        let completed = paused_after(state).unwrap_or(stage);
+        return Some(StopKind::Paused.outcome(format!(
+            "phase {phase}: paused after {completed} completed (devflow pause) — continue it \
+             with `{resume}`"
+        )));
+    }
+    let reason = render_gate_context(
+        state.stop_reason.as_deref().unwrap_or("no reason recorded"),
+        REASON_CHARS,
+    );
+    Some(if crate::pipeline_launch::operator_stop_recorded(state) {
+        StopKind::Stopped.outcome(format!(
+            "phase {phase}: stopped ({reason}) — continue it with `{resume}`, or remove it \
+             with {discard}"
+        ))
+    } else {
+        StopKind::Failed.outcome(format!(
+            "phase {phase}: stopped by a failure ({reason}) — continue it with `{resume}`, or \
+             remove it with {discard}"
+        ))
     })
 }
 
+/// The stop of a run whose runner is gone and whose state is neither finished nor
+/// stopped.
+fn runner_dead(state: &State) -> WaitOutcome {
+    let phase = state.phase;
+    StopKind::RunnerDead.outcome(format!(
+        "phase {phase}: its runner is gone in {stage}{gate} and nothing advances it — \
+         continue it with `{resume}`, or remove it with `devflow discard --phase {phase}`",
+        stage = state.stage,
+        gate = if state.gate_pending {
+            " with a gate pending"
+        } else {
+            ""
+        },
+        resume = commands::resume_verb(state),
+    ))
+}
+
+/// The line of a liveness read that failed.
+fn liveness_error(phase: PhaseId, why: &str) -> WaitOutcome {
+    WaitOutcome {
+        code: 1,
+        line: format!("phase {phase}: whether a run is live could not be read: {why}"),
+    }
+}
+
+/// The stop a live run waits at: its pending gate, or a question open at its stage;
+/// `None` while it waits at neither (C2b) or its gate is answered (R3-M3).
+fn live_stop(project_root: &Path, state: &State) -> Option<WaitOutcome> {
+    let phase = state.phase;
+    if !state.gate_pending {
+        return open_question(project_root, state);
+    }
+    let gate = commands::read_pending_gate(project_root, phase, Some(state.stage));
+    let (stage, kind, gate_id) = match &gate {
+        PendingGate::NotWritten | PendingGate::StageUnknown => return None,
+        PendingGate::Unreadable => {
+            return Some(gate_outcome(
+                StopKind::UnknownGate,
+                phase,
+                state.stage,
+                &gate,
+            ));
+        }
+        PendingGate::Read {
+            stage,
+            kind,
+            gate_id,
+        } => (*stage, *kind, gate_id),
+    };
+    if answered(project_root, phase, stage, gate_id) {
+        return None;
+    }
+    let kind = kind.or_else(|| fired_kind(project_root, phase, stage, gate_id));
+    let stop = match kind {
+        None => StopKind::UnknownGate,
+        Some(GateKind::StageFailure) => StopKind::StageFailureGate,
+        Some(GateKind::RateLimit) => StopKind::RateLimitGate,
+        Some(_) => StopKind::GateOpen,
+    };
+    let gate = PendingGate::Read {
+        stage,
+        kind,
+        gate_id: gate_id.clone(),
+    };
+    Some(gate_outcome(stop, phase, stage, &gate))
+}
+
+/// The line of a gate stop: what the gate is, then the answers its kind accepts.
+fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate) -> WaitOutcome {
+    let what = match stop {
+        StopKind::StageFailureGate => format!("its {stage} stage failed and waits at its gate"),
+        StopKind::RateLimitGate => format!("rate-limited in {stage}, waiting at its gate"),
+        StopKind::UnknownGate => {
+            format!("waiting at its {stage} gate, whose kind could not be read")
+        }
+        _ => format!("waiting at its {stage} gate"),
+    };
+    stop.outcome(format!(
+        "phase {phase}: {what} — {}",
+        commands::gate_answer_clause(gate, phase)
+    ))
+}
+
+/// The question gate open at `state`'s stage, read from that stage's gate file alone,
+/// reported unless its answer is on disk (R3-M3). The answer command is
+/// [`commands::question_answer_line`]'s, never one of `wait`'s own (R3-M5).
+fn open_question(project_root: &Path, state: &State) -> Option<WaitOutcome> {
+    let (phase, stage) = (state.phase, state.stage);
+    let gate = read_gate_file(project_root, phase, stage)?;
+    if gate.gate_kind != Some(GateKind::Question)
+        || answered(project_root, phase, stage, &gate.gate_id)
+    {
+        return None;
+    }
+    let gate_id = GateId::parse(&gate.gate_id).ok()?;
+    Some(StopKind::QuestionOpen.outcome(format!(
+        "phase {phase}: waiting at its {stage} question gate {gate_id} — answer it with \
+         `{answer}`; end it with `devflow stop --phase {phase}`",
+        answer = commands::question_answer_line(phase, stage, &gate_id),
+    )))
+}
+
+/// Whether the answer or the claim of gate `gate_id` is on disk: the runner has its
+/// answer and has not yet committed `gate_pending = false` (R3-M3).
+fn answered(project_root: &Path, phase: PhaseId, stage: Stage, gate_id: &str) -> bool {
+    GateId::parse(gate_id).is_ok_and(|id| {
+        Gates::answer_path(project_root, phase, stage, &id).exists()
+            || Gates::claim_path(project_root, phase, stage, &id).exists()
+    })
+}
+
+/// The kind the `gate_fired` for `phase`'s `stage` carrying `gate_id` recorded; `None`
+/// when no such event is recorded. Matched by id, never by time (R2-M1, R3-M2).
+fn fired_kind(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    gate_id: &str,
+) -> Option<GateKind> {
+    let stage = stage.to_string();
+    let fired = last_phase_event(project_root, phase, |event| {
+        event["event"] == "gate_fired"
+            && event["stage"] == stage.as_str()
+            && event["gate_id"] == gate_id
+    })?;
+    serde_json::from_value(fired["gate_kind"].clone()).ok()
+}
+
+/// The end the event log records for a phase whose state is gone (D-06): its last
+/// terminal event, `None` when it records none.
+fn recorded_end(project_root: &Path, phase: PhaseId) -> Option<WaitOutcome> {
+    let event = last_phase_event(project_root, phase, |event| {
+        matches!(
+            event["event"].as_str(),
+            Some("workflow_finished" | "workflow_aborted" | "runner_stopped" | "advance_stopped")
+        )
+    })?;
+    let start = format!("`devflow start --phase {phase}`");
+    let gone = "its run state is gone";
+    Some(match event["event"].as_str() {
+        Some("workflow_aborted") => {
+            let reason = render_gate_context(
+                event["reason"].as_str().unwrap_or("no reason recorded"),
+                REASON_CHARS,
+            );
+            StopKind::Aborted.outcome(format!(
+                "phase {phase}: aborted ({reason}) — start it again with {start}"
+            ))
+        }
+        Some("workflow_finished") => match event["reason"].as_str() {
+            Some("stopped_at") => StopKind::UntilCap.outcome(format!(
+                "phase {phase}: stopped at its --until cap and {gone}; start it again with {start}"
+            )),
+            Some("paused") => StopKind::Paused.outcome(format!(
+                "phase {phase}: paused and {gone}; start it again with {start}"
+            )),
+            _ => StopKind::Finished.outcome(format!(
+                "phase {phase}: finished and {gone}; close the phase out"
+            )),
+        },
+        _ => StopKind::Stopped.outcome(format!(
+            "phase {phase}: stopped and {gone}; start it again with {start}"
+        )),
+    })
+}
+
+/// The last event of `phase` in the project's event log for which `wanted` holds. A
+/// torn or unparsable line is skipped; a missing log has none.
+fn last_phase_event(
+    project_root: &Path,
+    phase: PhaseId,
+    wanted: impl Fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
+    let file = std::fs::File::open(events::events_path(project_root)).ok()?;
+    let mut last = None;
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        let Ok(line) = line else { break };
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if phase.matches_json(event.get("phase")) && wanted(&event) {
+            last = Some(event);
+        }
+    }
+    last
+}
+
 /// The line and code of a run still running at the deadline (D-03, D-04).
-fn still_running(phase: PhaseId, state: Option<&State>) -> WaitOutcome {
-    let at = state
-        .map(|state| format!(" in {}", state.stage))
+fn still_running(phase: PhaseId, stage: Option<Stage>) -> WaitOutcome {
+    let at = stage
+        .map(|stage| format!(" in {stage}"))
         .unwrap_or_default();
     WaitOutcome {
         code: STILL_RUNNING_EXIT_CODE,
@@ -1050,9 +1420,13 @@ mod tests {
         );
     }
 
+    /// A case of the agreement test: its name, how it stops the run, the runner's code
+    /// and wait's code.
+    type Agreement = (&'static str, Box<dyn Fn(&mut State)>, i32, i32);
+
     #[test]
     fn runner_exit_code_and_wait_agree_except_on_an_operator_stop() {
-        let cases: [(&str, Box<dyn Fn(&mut State)>, i32, i32); 5] = [
+        let cases: [Agreement; 5] = [
             (
                 "finished",
                 Box::new(|s: &mut State| {

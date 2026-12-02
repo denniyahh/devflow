@@ -937,9 +937,21 @@ impl Drop for AutoChainGuard {
 pub(crate) const ADVANCE_STOP_REASON: &str =
     "stopped during advance: the runner was ended by its unit stop";
 
-/// Whether `state`'s recorded stop reason is one the operator's stop paths write.
-pub(crate) fn operator_stop_recorded(_state: &State) -> bool {
-    false
+/// Whether `state`'s recorded stop reason is one the operator's stop paths write: an
+/// advance stopped at a safe point ([`record_advance_stop`]) or the runner's own stop
+/// ([`record_runner_stop`]), built from the same constant and function. Any other
+/// stopped state that is not a cap or a pause is a failure (D-03, Q1 = A).
+pub(crate) fn operator_stop_recorded(state: &State) -> bool {
+    /// The highest signal number the runner's stop reason can name.
+    const LAST_SIGNAL: i32 = 64;
+    let Some(reason) = state.stop_reason.as_deref() else {
+        return false;
+    };
+    reason == ADVANCE_STOP_REASON
+        || [None, Some(StopSource::Socket), Some(StopSource::Ownership)]
+            .into_iter()
+            .chain((1..=LAST_SIGNAL).map(|signal| Some(StopSource::Signal(signal))))
+            .any(|source| runner_stop_reason(source) == reason)
 }
 
 /// What an advance reads on this thread (50-13): its stop token, for the advance's
@@ -1590,15 +1602,16 @@ fn failed_advance(
 }
 
 /// The runner's exit code for the state on disk after its loop (review r2 agy-3): 0 for
-/// a run that reads finished, stopped at its `--until` stage (transition's clean stop
-/// leaves `stage` at the stage that completed, with `stop_until == Some(stage)`), or
+/// a run that reads finished, stopped by its own `--until` cap
+/// ([`until_cap_fired`](crate::pipeline_gate::until_cap_fired), its stop reason
+/// included, so a refused relaunch at the capped stage is 1, M1), or
 /// halted by a pause (#342, a clean stop, read from its stop reason because the
 /// loop-back halt leaves `stage` at Code); 1 when the state is absent (an abort cleared
 /// it), stopped any other way, or anything else.
 pub(crate) fn runner_exit_code(state: Option<&State>) -> i32 {
     match state {
         Some(state) if state.finished => 0,
-        Some(state) if state.stopped && state.stop_until == Some(state.stage) => 0,
+        Some(state) if crate::pipeline_gate::until_cap_fired(state) => 0,
         Some(state) if crate::pipeline_gate::pause_fired(state) => 0,
         _ => 1,
     }
@@ -12056,6 +12069,7 @@ mod tests {
         let until_halt = at(Stage::Code, &|s| {
             s.stopped = true;
             s.stop_until = Some(Stage::Code);
+            s.stop_reason = Some(crate::pipeline_gate::until_halt_reason(Stage::Code));
         });
         let stopped_no_until = at(Stage::Code, &|s| s.stopped = true);
         let stopped_other_until = at(Stage::Code, &|s| {

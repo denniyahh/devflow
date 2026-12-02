@@ -1013,7 +1013,7 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
              awaiting `devflow gate answer`",
             phase.padded()
         );
-        let notifier = Notifier::spawn(args, spec);
+        let notifier = Notifier::spawn(args, spec, &gate_id);
         emit_question_asked(args, spec, &gate_id, question.triage.as_ref());
         if let Some((reason, detail)) = &question.fallback {
             emit_triage_fallback(args, spec, *reason, detail);
@@ -1189,7 +1189,7 @@ struct Notifier {
 impl Notifier {
     /// Start notifying for `spec`'s just-opened gate, with the run's persisted
     /// notify command.
-    fn spawn(args: &AskArgs, spec: &QuestionSpec) -> Self {
+    fn spawn(args: &AskArgs, spec: &QuestionSpec, gate_id: &GateId) -> Self {
         let ended = Arc::new(AtomicBool::new(false));
         let notify_cmd = match workflow::load_state(&args.project, args.phase) {
             Ok(state) => state.gate_notify_cmd,
@@ -1202,6 +1202,7 @@ impl Notifier {
         };
         let (project, phase, stage) = (args.project.clone(), args.phase, args.stage);
         let context = render_question_context(spec);
+        let gate_id = gate_id.to_string();
         let thread_ended = Arc::clone(&ended);
         let thread = std::thread::Builder::new()
             .name("ask-notify".to_string())
@@ -1215,6 +1216,7 @@ impl Notifier {
                     &context,
                     &context,
                     GateKind::Question,
+                    &gate_id,
                     false,
                     notify_cmd.as_deref(),
                     &|| thread_ended.load(Ordering::SeqCst),
