@@ -13,7 +13,7 @@
 //! liveness (C2c): a run that finished or stopped is reported with its own code while its
 //! runner is still exiting.
 
-use crate::commands::{self, PendingGate, RunnerLiveness};
+use crate::commands::{self, LivenessError, PendingGate, RunnerLiveness};
 use crate::pipeline_gate::{pause_fired, paused_after, read_gate_file, until_cap_fired};
 use devflow_core::events;
 use devflow_core::gates::{GateId, GateKind, Gates, render_gate_context};
@@ -21,7 +21,6 @@ use devflow_core::phase_id::PhaseId;
 use devflow_core::stage::Stage;
 use devflow_core::state::State;
 use devflow_core::workflow;
-use std::io::BufRead as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -179,10 +178,18 @@ enum Observation {
     /// A terminal state whose runner still holds its lock or unit: reported once the
     /// runner exits, or at the deadline with [`STILL_EXITING`] (C2c).
     Exiting(WaitOutcome),
-    /// Still running, in the stage when the state names one.
-    Running(Option<Stage>),
+    /// Still running, in the stage when the state names one; `slow` when the user
+    /// manager did not answer in time (C3).
+    Running {
+        /// The state's stage, when it was read.
+        stage: Option<Stage>,
+        /// Whether the liveness read ran out of time.
+        slow: bool,
+    },
     /// The state file exists and does not load.
     Unloadable(String),
+    /// The deadline passed between two reads of a poll after the first (R3-M4).
+    Late,
 }
 
 /// A read phase of one poll, named to the `on_read` seam at its start.
@@ -200,10 +207,42 @@ pub(crate) enum ReadPhase {
     EventLog,
 }
 
+/// The deadline passed between two reads of a poll after the first.
+struct Late;
+
+/// One poll's reads: names each read phase to the seam at its start and, in every
+/// poll after the first, ends the poll there once the deadline has passed, so no read
+/// starts after it (R3-M4). The first poll runs every read it needs, so a stop already
+/// reached is reported even with the deadline passed.
+struct Reads<'a> {
+    deadline: Instant,
+    first_poll: bool,
+    on_read: &'a mut dyn FnMut(ReadPhase),
+}
+
+impl Reads<'_> {
+    /// Start `phase`'s read, or [`Late`].
+    fn begin(&mut self, phase: ReadPhase) -> Result<(), Late> {
+        (self.on_read)(phase);
+        self.check()
+    }
+
+    /// [`Late`] once the deadline has passed after the first poll.
+    fn check(&self) -> Result<(), Late> {
+        if !self.first_poll && Instant::now() >= self.deadline {
+            Err(Late)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// The bound one systemctl call inside a wait may take at `now`: the time left before
-/// `deadline`, at most [`crate::service::SYSTEMCTL_CALL_BOUND`]; `None` once it has passed.
-pub(crate) fn call_bound(_deadline: Instant, _now: Instant) -> Option<Duration> {
-    None
+/// `deadline`, at most [`crate::service::SYSTEMCTL_CALL_BOUND`]; `None` once it has
+/// passed (C3).
+pub(crate) fn call_bound(deadline: Instant, now: Instant) -> Option<Duration> {
+    let left = deadline.checked_duration_since(now)?;
+    (!left.is_zero()).then(|| left.min(crate::service::SYSTEMCTL_CALL_BOUND))
 }
 
 /// Wait until `deadline` for `phase`'s next stop point (D-01..D-04).
@@ -230,100 +269,172 @@ pub(crate) fn wait_with(
     })
 }
 
-/// [`wait_with`] handing the user manager's note to `on_note`. Every poll is
-/// classified before the deadline is looked at, so a stop already reached is reported
-/// even when the deadline has passed.
+/// What the poll loop carries from one poll to the next.
+#[derive(Default)]
+struct Carried {
+    /// Consecutive polls whose state did not load.
+    failed_loads: u32,
+    /// The last load error.
+    load_error: Option<String>,
+    /// The last stage a state named.
+    last_stage: Option<Stage>,
+    /// Whether the last liveness read ran out of time.
+    slow: bool,
+    /// A terminal stop whose runner was still exiting.
+    exiting: Option<WaitOutcome>,
+}
+
+impl Carried {
+    /// What to report when the deadline has passed with no stop found: the terminal stop
+    /// still exiting, a state that did not load, or still running.
+    fn at_deadline(&self, phase: PhaseId) -> WaitOutcome {
+        if let Some(outcome) = &self.exiting {
+            return WaitOutcome {
+                line: format!("{}{STILL_EXITING}", outcome.line),
+                ..outcome.clone()
+            };
+        }
+        if let Some(error) = self.load_error.as_deref().filter(|_| self.failed_loads > 0) {
+            return unloadable(phase, error);
+        }
+        still_running(phase, self.last_stage, self.slow)
+    }
+}
+
+/// [`wait_with`] handing the user manager's note to `on_note`, at most once per wait.
+/// Every poll is classified before the deadline is looked at; the sleep between polls
+/// is clamped to the time left (R3-M4).
 fn wait_noting(
     project_root: &Path,
     phase: PhaseId,
     from: &WaitFrom,
     deadline: Instant,
     on_read: &mut dyn FnMut(ReadPhase),
-    _on_note: &mut dyn FnMut(&str),
+    on_note: &mut dyn FnMut(&str),
 ) -> WaitOutcome {
     let WaitFrom::Now = from;
-    let mut failed_loads = 0;
-    let mut stage = None;
+    let mut carried = Carried::default();
+    let mut noted = false;
+    let mut reads = Reads {
+        deadline,
+        first_poll: true,
+        on_read,
+    };
     loop {
-        on_read(ReadPhase::Liveness);
-        let liveness = commands::runner_liveness(project_root, phase);
-        on_read(ReadPhase::State);
-        let observation = observe(project_root, phase, &liveness);
+        let observation = match reads.begin(ReadPhase::Liveness) {
+            Err(Late) => Observation::Late,
+            Ok(()) => {
+                let (liveness, note) =
+                    commands::runner_liveness_within(project_root, phase, &mut || {
+                        call_bound(deadline, Instant::now())
+                    });
+                if let Some(note) = note.filter(|_| !noted) {
+                    on_note(&note);
+                    noted = true;
+                }
+                observe(project_root, phase, &liveness, &mut reads)
+            }
+        };
         let at_deadline = Instant::now() >= deadline;
         match observation {
             Observation::Stop(outcome) => return outcome,
-            Observation::Exiting(outcome) if at_deadline => {
-                return WaitOutcome {
-                    line: format!("{}{STILL_EXITING}", outcome.line),
-                    ..outcome
-                };
+            Observation::Late => return carried.at_deadline(phase),
+            Observation::Exiting(outcome) => {
+                carried.failed_loads = 0;
+                carried.exiting = Some(outcome);
             }
-            Observation::Exiting(_) => failed_loads = 0,
-            Observation::Running(seen) => {
-                failed_loads = 0;
-                stage = seen.or(stage);
-                if at_deadline {
-                    return still_running(phase, stage);
-                }
+            Observation::Running { stage, slow } => {
+                carried.failed_loads = 0;
+                carried.last_stage = stage.or(carried.last_stage);
+                carried.slow = slow;
             }
             Observation::Unloadable(error) => {
-                failed_loads += 1;
-                if failed_loads >= 2 || at_deadline {
-                    return WaitOutcome {
-                        code: 1,
-                        line: format!(
-                            "phase {phase}: its state file does not load ({error}); remove it \
-                             with `devflow discard --phase {phase}`"
-                        ),
-                    };
+                carried.failed_loads += 1;
+                if carried.failed_loads >= 2 {
+                    return unloadable(phase, &error);
                 }
+                carried.load_error = Some(error);
             }
         }
-        std::thread::sleep(WAIT_POLL);
+        if at_deadline {
+            return carried.at_deadline(phase);
+        }
+        reads.first_poll = false;
+        std::thread::sleep(WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
-/// One poll's observation from `liveness`, read first, and the state read after it.
+/// The line of a state file that does not load.
+fn unloadable(phase: PhaseId, error: &str) -> WaitOutcome {
+    WaitOutcome {
+        code: 1,
+        line: format!(
+            "phase {phase}: its state file does not load ({error}); remove it with \
+             `devflow discard --phase {phase}`"
+        ),
+    }
+}
+
+/// One poll's observation from `liveness`, read first, and the reads after it.
 fn observe(
     project_root: &Path,
     phase: PhaseId,
-    liveness: &Result<RunnerLiveness, String>,
+    liveness: &Result<RunnerLiveness, LivenessError>,
+    reads: &mut Reads<'_>,
 ) -> Observation {
+    observe_reads(project_root, phase, liveness, reads).unwrap_or(Observation::Late)
+}
+
+/// [`observe`], ended by [`Late`] between two reads.
+fn observe_reads(
+    project_root: &Path,
+    phase: PhaseId,
+    liveness: &Result<RunnerLiveness, LivenessError>,
+    reads: &mut Reads<'_>,
+) -> Result<Observation, Late> {
     let held = matches!(
         liveness,
         Ok(RunnerLiveness::Live { .. } | RunnerLiveness::Stopping { .. })
     );
+    let slow = matches!(liveness, Err(LivenessError::OutOfTime(_)));
+    reads.begin(ReadPhase::State)?;
     if !workflow::state_path(project_root, phase).exists() {
-        if let Some(outcome) = recorded_end(project_root, phase) {
-            return Observation::Stop(outcome);
+        reads.begin(ReadPhase::EventLog)?;
+        if let Some(outcome) = recorded_end(project_root, phase, reads)? {
+            return Ok(Observation::Stop(outcome));
         }
-        return match liveness {
-            Err(why) => Observation::Stop(liveness_error(phase, why)),
-            Ok(_) if held => Observation::Running(None),
-            Ok(_) => Observation::Stop(WaitOutcome {
+        return Ok(match liveness {
+            Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
+            _ if held || slow => Observation::Running { stage: None, slow },
+            _ => Observation::Stop(WaitOutcome {
                 code: 1,
                 line: format!("phase {phase}: no run and no record of one"),
             }),
-        };
+        });
     }
     let state = match workflow::load_state(project_root, phase) {
         Ok(state) => state,
-        Err(error) => return Observation::Unloadable(error.to_string()),
+        Err(error) => return Ok(Observation::Unloadable(error.to_string())),
     };
     if let Some(outcome) = terminal_stop(&state) {
-        return if held {
+        return Ok(if held {
             Observation::Exiting(outcome)
         } else {
             Observation::Stop(outcome)
-        };
+        });
     }
-    match liveness {
-        Err(why) => Observation::Stop(liveness_error(phase, why)),
-        Ok(RunnerLiveness::Stopping { .. }) => Observation::Running(Some(state.stage)),
+    let running = Observation::Running {
+        stage: Some(state.stage),
+        slow,
+    };
+    Ok(match liveness {
+        Err(LivenessError::OutOfTime(_)) | Ok(RunnerLiveness::Stopping { .. }) => running,
+        Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
         Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(&state)),
-        Ok(RunnerLiveness::Live { .. }) => live_stop(project_root, &state)
-            .map_or(Observation::Running(Some(state.stage)), Observation::Stop),
-    }
+        Ok(RunnerLiveness::Live { .. }) => {
+            live_stop(project_root, &state, reads)?.map_or(running, Observation::Stop)
+        }
+    })
 }
 
 /// The stop a finished or stopped state records, `None` for a run that is neither.
@@ -396,22 +507,29 @@ fn liveness_error(phase: PhaseId, why: &str) -> WaitOutcome {
 }
 
 /// The stop a live run waits at: its pending gate, or a question open at its stage;
-/// `None` while it waits at neither (C2b) or its gate is answered (R3-M3).
-fn live_stop(project_root: &Path, state: &State) -> Option<WaitOutcome> {
+/// `None` while it waits at neither (C2b) or its gate is answered (R3-M3). Only the
+/// phase's own gate paths are read, never a listing of the gates directory.
+fn live_stop(
+    project_root: &Path,
+    state: &State,
+    reads: &mut Reads<'_>,
+) -> Result<Option<WaitOutcome>, Late> {
     let phase = state.phase;
     if !state.gate_pending {
-        return open_question(project_root, state);
+        reads.begin(ReadPhase::Question)?;
+        return Ok(open_question(project_root, state));
     }
+    reads.begin(ReadPhase::Gate)?;
     let gate = commands::read_pending_gate(project_root, phase, Some(state.stage));
     let (stage, kind, gate_id) = match &gate {
-        PendingGate::NotWritten | PendingGate::StageUnknown => return None,
+        PendingGate::NotWritten | PendingGate::StageUnknown => return Ok(None),
         PendingGate::Unreadable => {
-            return Some(gate_outcome(
+            return Ok(Some(gate_outcome(
                 StopKind::UnknownGate,
                 phase,
                 state.stage,
                 &gate,
-            ));
+            )));
         }
         PendingGate::Read {
             stage,
@@ -420,9 +538,15 @@ fn live_stop(project_root: &Path, state: &State) -> Option<WaitOutcome> {
         } => (*stage, *kind, gate_id),
     };
     if answered(project_root, phase, stage, gate_id) {
-        return None;
+        return Ok(None);
     }
-    let kind = kind.or_else(|| fired_kind(project_root, phase, stage, gate_id));
+    let kind = match kind {
+        Some(kind) => Some(kind),
+        None => {
+            reads.begin(ReadPhase::EventLog)?;
+            fired_kind(project_root, phase, stage, gate_id, reads)?
+        }
+    };
     let stop = match kind {
         None => StopKind::UnknownGate,
         Some(GateKind::StageFailure) => StopKind::StageFailureGate,
@@ -434,7 +558,7 @@ fn live_stop(project_root: &Path, state: &State) -> Option<WaitOutcome> {
         kind,
         gate_id: gate_id.clone(),
     };
-    Some(gate_outcome(stop, phase, stage, &gate))
+    Ok(Some(gate_outcome(stop, phase, stage, &gate)))
 }
 
 /// The line of a gate stop: what the gate is, then the answers its kind accepts.
@@ -488,28 +612,38 @@ fn fired_kind(
     phase: PhaseId,
     stage: Stage,
     gate_id: &str,
-) -> Option<GateKind> {
+    reads: &Reads<'_>,
+) -> Result<Option<GateKind>, Late> {
     let stage = stage.to_string();
-    let fired = last_phase_event(project_root, phase, |event| {
+    let fired = last_phase_event(project_root, phase, reads, |event| {
         event["event"] == "gate_fired"
             && event["stage"] == stage.as_str()
             && event["gate_id"] == gate_id
     })?;
-    serde_json::from_value(fired["gate_kind"].clone()).ok()
+    Ok(fired.and_then(|fired| serde_json::from_value(fired["gate_kind"].clone()).ok()))
 }
 
 /// The end the event log records for a phase whose state is gone (D-06): its last
 /// terminal event, `None` when it records none.
-fn recorded_end(project_root: &Path, phase: PhaseId) -> Option<WaitOutcome> {
-    let event = last_phase_event(project_root, phase, |event| {
+fn recorded_end(
+    project_root: &Path,
+    phase: PhaseId,
+    reads: &Reads<'_>,
+) -> Result<Option<WaitOutcome>, Late> {
+    let event = last_phase_event(project_root, phase, reads, |event| {
         matches!(
             event["event"].as_str(),
             Some("workflow_finished" | "workflow_aborted" | "runner_stopped" | "advance_stopped")
         )
     })?;
+    Ok(event.map(|event| recorded_outcome(phase, &event)))
+}
+
+/// The stop a terminal event records for a phase whose state is gone.
+fn recorded_outcome(phase: PhaseId, event: &serde_json::Value) -> WaitOutcome {
     let start = format!("`devflow start --phase {phase}`");
     let gone = "its run state is gone";
-    Some(match event["event"].as_str() {
+    match event["event"].as_str() {
         Some("workflow_aborted") => {
             let reason = render_gate_context(
                 event["reason"].as_str().unwrap_or("no reason recorded"),
@@ -533,39 +667,69 @@ fn recorded_end(project_root: &Path, phase: PhaseId) -> Option<WaitOutcome> {
         _ => StopKind::Stopped.outcome(format!(
             "phase {phase}: stopped and {gone}; start it again with {start}"
         )),
-    })
+    }
 }
 
-/// The last event of `phase` in the project's event log for which `wanted` holds. A
-/// torn or unparsable line is skipped; a missing log has none.
+/// How much of the event log one read takes before the deadline is checked again.
+const EVENT_LOG_CHUNK: usize = 64 * 1024;
+
+/// The last event of `phase` in the project's event log for which `wanted` holds, read
+/// in [`EVENT_LOG_CHUNK`]s with the deadline checked between them after the first poll.
+/// A torn or unparsable line is skipped; a missing log has none.
 fn last_phase_event(
     project_root: &Path,
     phase: PhaseId,
+    reads: &Reads<'_>,
     wanted: impl Fn(&serde_json::Value) -> bool,
-) -> Option<serde_json::Value> {
-    let file = std::fs::File::open(events::events_path(project_root)).ok()?;
+) -> Result<Option<serde_json::Value>, Late> {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
+        return Ok(None);
+    };
     let mut last = None;
-    for line in std::io::BufReader::new(file).split(b'\n') {
-        let Ok(line) = line else { break };
-        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if phase.matches_json(event.get("phase")) && wanted(&event) {
-            last = Some(event);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = vec![0; EVENT_LOG_CHUNK];
+    let take = |line: &[u8], last: &mut Option<serde_json::Value>| {
+        if let Ok(event) = serde_json::from_slice::<serde_json::Value>(line)
+            && phase.matches_json(event.get("phase"))
+            && wanted(&event)
+        {
+            *last = Some(event);
         }
+    };
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        pending.extend_from_slice(&chunk[..read]);
+        if let Some(end) = pending.iter().rposition(|byte| *byte == b'\n') {
+            for line in pending[..end].split(|byte| *byte == b'\n') {
+                take(line, &mut last);
+            }
+            pending.drain(..=end);
+        }
+        reads.check()?;
     }
-    last
+    take(&pending, &mut last);
+    Ok(last)
 }
 
-/// The line and code of a run still running at the deadline (D-03, D-04).
-fn still_running(phase: PhaseId, stage: Option<Stage>) -> WaitOutcome {
+/// The line and code of a run still running at the deadline (D-03, D-04); `slow` when
+/// the user manager did not answer within the bound (C3).
+fn still_running(phase: PhaseId, stage: Option<Stage>, slow: bool) -> WaitOutcome {
     let at = stage
         .map(|stage| format!(" in {stage}"))
         .unwrap_or_default();
+    let why = if slow {
+        " — the user service manager did not answer within the bound;"
+    } else {
+        " —"
+    };
     WaitOutcome {
         code: STILL_RUNNING_EXIT_CODE,
         line: format!(
-            "phase {phase}: still running{at} — call `devflow wait --phase {phase}` again"
+            "phase {phase}: still running{at}{why} call `devflow wait --phase {phase}` again"
         ),
     }
 }

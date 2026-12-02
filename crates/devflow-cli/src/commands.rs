@@ -2629,7 +2629,8 @@ pub(crate) enum RunnerLiveness {
 /// the user manager answers ([`crate::service::manager_available`]), then the phase's
 /// unit. An Absent manager prints the runner-lock-only note and reads no unit;
 /// Unreachable and Failed are errors. Only [`RunnerLiveness::Live`] is a live-run refusal (D-12 as
-/// corrected): a stopping unit is waited on, never refused before the wait.
+/// corrected): a stopping unit is waited on, never refused before the wait. Each of the
+/// two systemctl calls gets its own [`crate::service::SYSTEMCTL_CALL_BOUND`] (R2-C5).
 ///
 /// # Errors
 /// The lock could not be probed, or the unit's state could not be read: text naming
@@ -2638,41 +2639,125 @@ pub(crate) fn runner_liveness(
     project_root: &Path,
     phase: PhaseId,
 ) -> Result<RunnerLiveness, String> {
+    let (liveness, note) = runner_liveness_within(project_root, phase, &mut || {
+        Some(crate::service::SYSTEMCTL_CALL_BOUND)
+    });
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    liveness.map_err(LivenessError::into_text)
+}
+
+/// Why [`runner_liveness_within`] gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LivenessError {
+    /// A systemctl call ran out of time, or no time was left to make it: the manager
+    /// did not answer, which is not an answer that it failed (R2-C5).
+    OutOfTime(String),
+    /// The lock could not be probed, or the manager or the unit answered with an error.
+    Failed(String),
+}
+
+impl LivenessError {
+    /// The description either way.
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            LivenessError::OutOfTime(text) | LivenessError::Failed(text) => text,
+        }
+    }
+}
+
+/// [`runner_liveness`]'s quiet core: `next_bound` answers the bound of each systemctl
+/// call before it is made (`None`: no time is left, [`LivenessError::OutOfTime`]), and
+/// the Absent-manager note is returned beside the answer instead of printed.
+pub(crate) fn runner_liveness_within(
+    project_root: &Path,
+    phase: PhaseId,
+    next_bound: &mut dyn FnMut() -> Option<std::time::Duration>,
+) -> (Result<RunnerLiveness, LivenessError>, Option<String>) {
+    use crate::service::{ManagerProbeError, UnitStateError};
     let lock = liveness::runner_lock_path(project_root, phase);
     match liveness::probe(&lock) {
         Err(error) => {
-            return Err(format!(
-                "its runner lock {} could not be probed ({error})",
-                lock.display()
-            ));
+            return (
+                Err(LivenessError::Failed(format!(
+                    "its runner lock {} could not be probed ({error})",
+                    lock.display()
+                ))),
+                None,
+            );
         }
         Ok(liveness::Held::Live) => {
             let pid = liveness::live_holder(&lock)
                 .ok()
                 .flatten()
                 .map(|(pid, _)| pid);
-            return Ok(RunnerLiveness::Live { pid });
+            return (Ok(RunnerLiveness::Live { pid }), None);
         }
         Ok(liveness::Held::Abandoned | liveness::Held::Missing) => {}
     }
+    let out_of_time =
+        || LivenessError::OutOfTime("no time was left to ask the systemd user manager".to_string());
     // D-03, agy-2: with no manager there is no unit to read; only positive evidence
     // of that (Absent) lets the lock answer alone, and the verb says so.
-    match crate::service::manager_available() {
+    let Some(bound) = next_bound() else {
+        return (Err(out_of_time()), None);
+    };
+    match crate::service::manager_available_within(bound) {
         Ok(_) => {}
-        Err(unavailable) if unavailable.kind == crate::service::ManagerUnavailableKind::Absent => {
-            eprintln!("{}", unavailable.describe(phase));
-            return Ok(RunnerLiveness::NotLive);
+        Err(ManagerProbeError::Unavailable(unavailable))
+            if unavailable.kind == crate::service::ManagerUnavailableKind::Absent =>
+        {
+            return (
+                Ok(RunnerLiveness::NotLive),
+                Some(unavailable.describe(phase)),
+            );
         }
-        Err(unavailable) => return Err(unavailable.describe(phase)),
+        Err(ManagerProbeError::Unavailable(unavailable)) => {
+            return (
+                Err(LivenessError::Failed(unavailable.describe(phase))),
+                None,
+            );
+        }
+        Err(ManagerProbeError::TimedOut(unavailable)) => {
+            return (
+                Err(LivenessError::OutOfTime(unavailable.describe(phase))),
+                None,
+            );
+        }
     }
-    let unit = crate::service::unit_name(project_root, phase)
-        .map_err(|error| format!("its unit name could not be derived ({error})"))?;
-    let state = crate::service::unit_active_state(&unit, crate::service::SYSTEMCTL_CALL_BOUND)
-        .map_err(|why| format!("the systemd user manager could not read unit {unit}: {why}"))?;
-    Ok(match state.as_str() {
-        "inactive" | "failed" => RunnerLiveness::NotLive,
-        _ => RunnerLiveness::Stopping { unit, state },
-    })
+    let unit = match crate::service::unit_name(project_root, phase) {
+        Ok(unit) => unit,
+        Err(error) => {
+            return (
+                Err(LivenessError::Failed(format!(
+                    "its unit name could not be derived ({error})"
+                ))),
+                None,
+            );
+        }
+    };
+    let Some(bound) = next_bound() else {
+        return (Err(out_of_time()), None);
+    };
+    let unread =
+        |why: String| format!("the systemd user manager could not read unit {unit}: {why}");
+    let state = match crate::service::unit_active_state_within(&unit, bound) {
+        Ok(state) => state,
+        Err(UnitStateError::TimedOut(why)) => {
+            return (Err(LivenessError::OutOfTime(unread(why))), None);
+        }
+        Err(UnitStateError::Failed(why)) => {
+            return (Err(LivenessError::Failed(unread(why))), None);
+        }
+    };
+    (
+        Ok(match state.as_str() {
+            "inactive" | "failed" => RunnerLiveness::NotLive,
+            _ => RunnerLiveness::Stopping { unit, state },
+        }),
+        None,
+    )
 }
 
 /// ` (pid N)` for a runner whose record reads, else nothing.
