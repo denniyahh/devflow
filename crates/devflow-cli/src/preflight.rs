@@ -1608,6 +1608,45 @@ mod tests {
         assert_ne!(last["event"], "stage_launched");
     }
 
+    /// 54.3 R3-C4: a preflight gate answered with abort, through the real gate wait,
+    /// writes one `abort_started` and one `workflow_aborted`: the gate records the abort
+    /// before its claim, and the arm that consumes it does not record it again.
+    #[test]
+    fn a_preflight_gate_abort_writes_one_abort_started() {
+        const NAME: &str = "preflight::tests::a_preflight_gate_abort_writes_one_abort_started";
+        enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5451);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        state.launch_id = Some("00000000000000fa".to_string());
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(
+            root,
+            phase,
+            Stage::Validate,
+            &serde_json::from_str(
+                r#"{"approved":false,"abort":true,"note":"abort: test cleanup","responded_by":"test"}"#,
+            )
+            .unwrap(),
+        );
+
+        let outcome = run_preflight(root, &mut state, &AlwaysFailAdapter).unwrap();
+
+        assert_eq!(outcome, PreflightOutcome::Stop);
+        let count = |name: &str| {
+            std::fs::read_to_string(devflow_core::events::events_path(root))
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|event| event["event"] == name)
+                .count()
+        };
+        assert_eq!(count("abort_started"), 1, "one abort, one abort_started");
+        assert_eq!(count("workflow_aborted"), 1);
+    }
+
     /// The adapter-specific hook (D-14 adapter) is actually consulted by
     /// `run_preflight` — a TEST-ONLY adapter that always rejects still routes
     /// through the same gate+abort path as a generic-check failure.

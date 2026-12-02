@@ -511,6 +511,10 @@ pub(crate) enum CliError {
     Gate(#[from] devflow_core::gates::GateError),
     #[error("{0}")]
     Message(String),
+    /// An abort whose `abort_started` record could not be appended to the event log;
+    /// nothing was consumed, closed or cleared (#376, 54.3 R2-M4, R3-C4).
+    #[error("{0}")]
+    AbortNotRecorded(String),
 }
 
 /// `--version`'s text after the binary name: the package version, then the

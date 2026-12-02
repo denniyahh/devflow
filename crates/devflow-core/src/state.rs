@@ -442,6 +442,9 @@ pub struct State {
     /// `None` also means "the state was written by a binary predating this field".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<String>,
+    /// The error of the last launch that failed to start.
+    #[serde(default)]
+    pub launch_failure: Option<String>,
 }
 
 /// Supported coding agents.
@@ -539,6 +542,7 @@ impl State {
             gap_closure_pass: false,
             reviews_pass: false,
             launch_id: None,
+            launch_failure: None,
         }
     }
 }
@@ -1160,6 +1164,29 @@ mod tests {
         let reloaded: State =
             serde_json::from_value(serde_json::to_value(&launched).unwrap()).unwrap();
         assert_eq!(reloaded.launch_id.as_deref(), Some("00000000000000ab"));
+    }
+
+    /// 54.3 R3-M1: a state file written before `launch_failure` existed loads with
+    /// `None`; a `None` is not written back, and a `Some` round-trips.
+    #[test]
+    fn a_state_file_without_a_launch_failure_loads_with_none() {
+        let old = r#"{ "stage": "plan", "phase": 50, "agent": "claude", "mode": "auto",
+            "started_at": "0", "project_root": "/repo" }"#;
+        let loaded: State = serde_json::from_str(old).expect("an old state file loads");
+        assert_eq!(loaded.launch_failure, None);
+        let written = serde_json::to_value(&loaded).unwrap();
+        assert!(
+            !written.as_object().unwrap().contains_key("launch_failure"),
+            "a None launch failure is not written: {written}"
+        );
+        let mut failed = loaded;
+        failed.launch_failure = Some("systemd-run could not start the unit".to_string());
+        let reloaded: State =
+            serde_json::from_value(serde_json::to_value(&failed).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.launch_failure.as_deref(),
+            Some("systemd-run could not start the unit")
+        );
     }
 
     /// `session_id` round-trips through serde as an exact `Option<String>`

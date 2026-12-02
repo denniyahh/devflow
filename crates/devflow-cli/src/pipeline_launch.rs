@@ -8018,6 +8018,254 @@ mod tests {
             .collect()
     }
 
+    /// A Supervise Codex run of `phase` waiting at an open Code stage_failure gate whose
+    /// abort answer is unclaimed in its slot, with no runner: the run an abort answer whose
+    /// record failed leaves. Returns the state and the gate's id.
+    fn planted_unrecorded_abort(root: &Path, phase: PhaseId, launch: &str) -> (State, String) {
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.gate_pending = true;
+        state.infra_failures = 1;
+        state.launch_id = Some(launch.to_string());
+        workflow::save_state(&state).unwrap();
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "g",
+        )
+        .unwrap();
+        let response = devflow_core::gates::GateResponse {
+            approved: false,
+            abort: true,
+            note: Some("operator ended it".to_string()),
+            responded_by: Some("test".to_string()),
+        };
+        answer_open_gate(root, phase, Stage::Code, &response).unwrap();
+        let gate_id = crate::pipeline_gate::read_gate_file(root, phase, Stage::Code)
+            .unwrap()
+            .gate_id;
+        (state, gate_id)
+    }
+
+    /// `settle_advance` of `result` on a fresh thread, `None` when it has not returned
+    /// within a bound (it recovered the error into a gate that waits).
+    fn settle_within(
+        root: &Path,
+        phase: PhaseId,
+        result: Result<Option<StageLaunch>, CliError>,
+    ) -> Option<Result<Settled, CliError>> {
+        const SETTLE_WITHIN: Duration = Duration::from_secs(10);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let settled = settle_advance(&root, phase, &StopToken::for_run(), result);
+            let _ = sender.send(settled);
+        });
+        receiver.recv_timeout(SETTLE_WITHIN).ok()
+    }
+
+    /// 54.3 R3-C4: an abort answer whose record failed ends the runner with that error:
+    /// no infra recovery, no stage_failure gate, the answer still unclaimed.
+    #[test]
+    fn an_abort_answer_record_failure_ends_the_runner_without_a_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5444);
+        let (_, gate_id) = planted_unrecorded_abort(root, phase, "00000000000000f5");
+        let err = CliError::AbortNotRecorded(format!(
+            "phase {phase}: the abort could not be recorded in the event log; nothing was consumed"
+        ));
+        let text = err.to_string();
+
+        let settled = settle_within(root, phase, Err(err))
+            .expect("settle_advance returned: it opened no gate to wait at");
+
+        let returned = match settled {
+            Err(returned) => returned,
+            Ok(Settled::Next(_)) => panic!("settle_advance recovered the error into a launch"),
+            Ok(Settled::Exit(code)) => panic!("settle_advance recovered the error: exit {code}"),
+        };
+        assert!(
+            matches!(returned, CliError::AbortNotRecorded(_)),
+            "{returned:?}"
+        );
+        assert_eq!(returned.to_string(), text);
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.infra_failures, 1, "the infra counter is unchanged");
+        assert_eq!(
+            crate::pipeline_gate::read_gate_file(root, phase, Stage::Code)
+                .map(|gate| gate.gate_id)
+                .as_deref(),
+            Some(gate_id.as_str()),
+            "the gate is still G"
+        );
+        let gate = devflow_core::gates::GateId::parse(&gate_id).unwrap();
+        assert!(!Gates::claim_path(root, phase, Stage::Code, &gate).exists());
+        assert!(matches!(
+            Gates::read_answer(root, phase, Stage::Code, &gate),
+            devflow_core::gates::AnswerRead::Bound(_)
+        ));
+    }
+
+    /// 54.3 R3-C4: a direct abort at the infra ceiling whose record failed ends the
+    /// runner with that error and leaves the state as it was, with no gate.
+    #[test]
+    fn a_direct_abort_record_failure_ends_the_runner_without_a_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5445);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES;
+        state.launch_id = Some("00000000000000f6".to_string());
+        workflow::save_state(&state).unwrap();
+        std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
+        let bytes = std::fs::read(workflow::state_path(root, phase)).unwrap();
+
+        let err =
+            crate::pipeline_outcomes::gate_or_abort_infra(root, &mut state, Stage::Code, None)
+                .expect_err("an abort it could not record is refused");
+        assert!(matches!(err, CliError::AbortNotRecorded(_)), "{err:?}");
+        let settled = settle_within(root, phase, Err(err))
+            .expect("settle_advance returned: it opened no gate to wait at");
+
+        assert!(
+            matches!(settled, Err(CliError::AbortNotRecorded(_))),
+            "settle_advance did not return the unrecorded abort"
+        );
+        assert!(
+            !Gates::gate_path(root, phase, Stage::Code).exists(),
+            "no gate"
+        );
+        assert_eq!(
+            std::fs::read(workflow::state_path(root, phase)).unwrap(),
+            bytes,
+            "the state is unchanged"
+        );
+    }
+
+    /// 54.3 R2-M2, R3-M1: both failed-launch branches that write a stop persist the
+    /// failure in that commit and record `resume_launch_failed` after it; the branch that
+    /// keeps the runner's own stop does neither.
+    #[test]
+    fn a_failed_resume_launch_records_resume_launch_failed() {
+        for reviews in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(5446);
+            let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+            state.stop_until = Some(Stage::Plan);
+            state.reviews_pass = reviews;
+            state.launch_id = Some("00000000000000f7".to_string());
+            workflow::save_state(&state).unwrap();
+            let written = serde_json::to_value(&state).ok();
+
+            re_mark_stopped_after_failed_launch(
+                &mut state,
+                phase,
+                "no unit",
+                reviews,
+                written.as_ref(),
+            );
+
+            let on_disk = workflow::load_state(root, phase).unwrap();
+            assert!(on_disk.stopped, "reviews {reviews}");
+            if reviews {
+                assert_eq!(
+                    on_disk.stop_reason,
+                    Some(crate::pipeline_gate::until_halt_reason(Stage::Plan))
+                );
+            } else {
+                assert!(
+                    on_disk
+                        .stop_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("resume launch failed")),
+                    "{:?}",
+                    on_disk.stop_reason
+                );
+            }
+            assert!(
+                on_disk
+                    .launch_failure
+                    .as_deref()
+                    .is_some_and(|f| f.contains("no unit")),
+                "reviews {reviews}: {:?}",
+                on_disk.launch_failure
+            );
+            let failed = events_named(root, "resume_launch_failed");
+            assert_eq!(failed.len(), 1, "reviews {reviews}: {failed:?}");
+            assert_eq!(failed[0]["launch_id"], "00000000000000f7", "{}", failed[0]);
+            assert_eq!(failed[0]["reviews"], reviews, "{}", failed[0]);
+            assert!(
+                failed[0]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("no unit")),
+                "{}",
+                failed[0]
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5447);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.launch_id = Some("00000000000000f8".to_string());
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.stopped = true;
+            on_disk.stop_reason = Some("the runner's own stop".to_string());
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", false, written.as_ref());
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.stop_reason.as_deref(),
+            Some("the runner's own stop")
+        );
+        assert_eq!(
+            on_disk.launch_failure, None,
+            "the runner's stop is kept as it is"
+        );
+        assert!(events_named(root, "resume_launch_failed").is_empty());
+    }
+
+    /// 54.3 R3-M1: a failed `resume --reviews` launch whose record is lost still leaves
+    /// its failure on disk, in the one state that also carries the restored Plan cap.
+    #[test]
+    fn a_failed_reviews_resume_launch_persists_its_failure_with_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5448);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stop_until = Some(Stage::Plan);
+        state.reviews_pass = true;
+        workflow::save_state(&state).unwrap();
+        std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
+        let written = serde_json::to_value(&state).ok();
+
+        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", true, written.as_ref());
+
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert!(
+            crate::pipeline_gate::until_cap_fired(&on_disk),
+            "{on_disk:?}"
+        );
+        assert!(
+            on_disk
+                .launch_failure
+                .as_deref()
+                .is_some_and(|f| f.contains("no unit")),
+            "{:?}",
+            on_disk.launch_failure
+        );
+    }
+
     /// 54.3 R2-C1: an advance stop and a runner stop each name the launch that stopped.
     #[test]
     fn runner_and_advance_stops_carry_the_launch_id() {
@@ -10603,6 +10851,79 @@ mod tests {
             "the committed state is the one returned"
         );
         assert!(!on_disk.stopped, "the same commit clears the stop");
+    }
+
+    /// 54.3 R3-M1: the commit `resume` makes before it launches clears a recorded launch
+    /// failure, so a later wait does not read the new launch as failed.
+    #[test]
+    fn resume_clears_a_recorded_launch_failure() {
+        const NAME: &str = "pipeline_launch::tests::resume_clears_a_recorded_launch_failure";
+        enter_agent_free_child!(NAME, "codex");
+        let _guard = env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5449);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some("resume launch failed: no unit".to_string());
+        state.launch_failure = Some("no unit".to_string());
+        workflow::save_state(&state).unwrap();
+
+        resume_loaded(root, phase, state, None, None, false, false).unwrap();
+
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().launch_failure,
+            None
+        );
+    }
+
+    /// 54.3 R2-M4: the retry for an abort answer whose record failed is `resume`: it sets
+    /// the unclaimed abort aside, closes the gate and reruns the stage under a new launch,
+    /// whose reopened gate takes the abort again; nothing records an abort.
+    #[test]
+    fn resume_reruns_the_stage_of_a_run_whose_abort_record_failed() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_reruns_the_stage_of_a_run_whose_abort_record_failed";
+        if run_resume_timeout_child(NAME).is_some() {
+            return;
+        }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5450);
+        planted_unrecorded_abort(root, phase, "00000000000000f9");
+
+        let resumed = resume_with_fallback(root, phase, None, None, false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        resumed.expect("resume reruns the stage");
+
+        assert_eq!(
+            Gates::quarantined(root).len(),
+            1,
+            "the abort answer is set aside"
+        );
+        assert!(
+            !Gates::gate_path(root, phase, Stage::Code).exists(),
+            "the gate is closed"
+        );
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.stage, Stage::Code);
+        assert!(!state.gate_pending);
+        assert!(
+            state
+                .launch_id
+                .as_deref()
+                .is_some_and(|id| id != "00000000000000f9"),
+            "{:?}",
+            state.launch_id
+        );
+        assert!(events_named(root, "workflow_aborted").is_empty());
+        assert!(events_named(root, "abort_started").is_empty());
     }
 
     /// `resume` clears the stop and keeps a field another writer changed after it
