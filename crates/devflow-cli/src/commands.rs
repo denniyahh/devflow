@@ -16418,13 +16418,19 @@ mod tests {
         );
     }
 
-    /// D-03: in `--mode auto` a fallback outside the unattended launch shape is refused
-    /// before anything is written, naming the fallback and the condition.
+    /// D-02, #393: in `--mode auto` an installed fallback without a `devflow_ask`
+    /// registration is refused before anything is written, naming the fallback and the
+    /// registration. The `opencode` stub on the PATH makes the refusal the registration's,
+    /// not a missing binary's.
     #[test]
-    fn start_in_auto_mode_refuses_a_fallback_outside_the_unattended_launch_shape() {
+    fn start_in_auto_mode_refuses_a_fallback_without_an_ask_registration() {
         const NAME: &str = "commands::tests::\
-                            start_in_auto_mode_refuses_a_fallback_outside_the_unattended_launch_shape";
-        if run_in_an_agent_free_child(NAME) {
+                            start_in_auto_mode_refuses_a_fallback_without_an_ask_registration";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_dir_with_agent_stub("opencode");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -16436,19 +16442,13 @@ mod tests {
             phase,
             AgentKind::Claude,
             Mode::Auto,
-            Some(AgentKind::Codex),
+            Some(AgentKind::OpenCode),
         )
-        .expect_err("codex cannot take over an unattended Code stage")
+        .expect_err("opencode has no devflow_ask registration")
         .to_string();
 
-        assert!(
-            err.contains("--fallback-agent codex"),
-            "names the fallback: {err}"
-        );
-        assert!(
-            err.contains("unattended launch shape"),
-            "names the condition: {err}"
-        );
+        assert!(err.contains("opencode"), "names the fallback: {err}");
+        assert!(err.contains("devflow_ask"), "names the registration: {err}");
         assert!(
             !workflow::state_path(root, phase).exists(),
             "no state was written"

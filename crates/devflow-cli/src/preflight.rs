@@ -3126,7 +3126,8 @@ mod tests {
     #[test]
     fn unattended_check_reports_every_condition_in_both_modes() {
         let (dir, mut state) = viable_unattended_fixture(PhaseId::new(81));
-        state.agent = AgentKind::Codex; // one condition failing, two holding
+        // One condition failing, one holding.
+        write_gsd_config(dir.path(), "{ this is not json");
 
         let mut auto_report = Vec::new();
         let auto = unattended_launch_check_reporting_to(dir.path(), &state, &mut auto_report);
@@ -3151,17 +3152,13 @@ mod tests {
                 "{report}"
             );
             assert!(
-                report.contains("Code would launch on the pipe-owning arm"),
-                "{report}"
-            );
-            assert!(
                 report.contains("no plan declares a human-only checkpoint"),
                 "{report}"
             );
             assert_eq!(
                 report.lines().count(),
-                4,
-                "one header plus exactly three condition lines: {report}"
+                3,
+                "one header plus exactly two condition lines: {report}"
             );
         }
         assert!(
@@ -3395,6 +3392,141 @@ mod tests {
         assert!(!err.contains("/home/"), "{err}");
         assert!(!err.contains("/Users/"), "{err}");
         assert!(!err.contains("/tmp/"), "{err}");
+    }
+
+    /// #393: an auto run by `agent` passes the unattended check, whose report
+    /// holds the header and exactly the two condition rows.
+    fn assert_unattended_check_admits(agent: AgentKind) {
+        let (dir, mut state) = viable_unattended_fixture(PhaseId::new(91));
+        state.agent = agent;
+        let mut report = Vec::new();
+        let checked = unattended_launch_check_reporting_to(dir.path(), &state, &mut report);
+        let report = String::from_utf8(report).unwrap();
+        assert!(
+            checked.is_ok(),
+            "an auto run by {agent} is refused: {checked:?}\n{report}"
+        );
+        assert_eq!(
+            report.lines().count(),
+            3,
+            "one header plus exactly two condition lines: {report}"
+        );
+    }
+
+    /// #393: pi runs a Code stage on the capture shape, which engages the
+    /// chain-flag guard, so an auto run by pi passes the unattended check.
+    #[test]
+    fn unattended_check_admits_pi_in_auto_mode() {
+        assert_unattended_check_admits(AgentKind::Pi);
+    }
+
+    /// #393: the same as [`unattended_check_admits_pi_in_auto_mode`] for codex.
+    #[test]
+    fn unattended_check_admits_codex_in_auto_mode() {
+        assert_unattended_check_admits(AgentKind::Codex);
+    }
+
+    /// A `pi` stub that answers `pi auth check` ready, as [`PiDriver::health`]
+    /// requires, and `pi list` empty.
+    ///
+    /// [`PiDriver::health`]: devflow_core::agents::pi::PiDriver
+    const PI_READY_STUB: &str = "#!/bin/sh\ncase \"$1\" in\n  auth) printf '%s\\n' '{\"status\":\"ready\"}'; exit 0 ;;\nesac\nexit 0\n";
+
+    /// A PATH dir holding git, sh and a ready `pi` stub.
+    fn path_dir_with_a_ready_pi() -> tempfile::TempDir {
+        let dir = agent_free_dir_with_agent_stub("pi");
+        devflow_core::test_support::write_executable(&dir.path().join("pi"), PI_READY_STUB);
+        dir
+    }
+
+    /// The fallback check for a claude auto run with `fallback`.
+    fn auto_fallback_check(fallback: AgentKind) -> Result<(), CliError> {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::new(
+            PhaseId::new(92),
+            AgentKind::Claude,
+            Mode::Auto,
+            dir.path().to_path_buf(),
+        );
+        validate_fallback_agent(&state, fallback)
+    }
+
+    /// #393: pi, installed and healthy, can stand behind an auto run.
+    #[test]
+    fn a_pi_fallback_is_accepted_for_an_auto_run() {
+        const NAME: &str = "preflight::tests::a_pi_fallback_is_accepted_for_an_auto_run";
+        enter_path_isolated_child!(NAME, path_dir_with_a_ready_pi());
+        let checked = auto_fallback_check(AgentKind::Pi);
+        assert!(checked.is_ok(), "pi is refused as a fallback: {checked:?}");
+    }
+
+    /// #393: codex, installed and healthy, can stand behind an auto run.
+    #[test]
+    fn a_codex_fallback_is_accepted_for_an_auto_run() {
+        const NAME: &str = "preflight::tests::a_codex_fallback_is_accepted_for_an_auto_run";
+        enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
+        let checked = auto_fallback_check(AgentKind::Codex);
+        assert!(
+            checked.is_ok(),
+            "codex is refused as a fallback: {checked:?}"
+        );
+    }
+
+    /// Control for the two above: an installed opencode is still refused for
+    /// an auto run, for its missing `devflow_ask` registration and not for a
+    /// missing binary (the stub is on the PATH, and the installed check runs
+    /// first).
+    #[test]
+    fn an_opencode_fallback_is_refused_for_its_missing_ask_registration() {
+        const NAME: &str =
+            "preflight::tests::an_opencode_fallback_is_refused_for_its_missing_ask_registration";
+        enter_path_isolated_child!(
+            NAME,
+            agent_free_dir_with_agent_stub(agent_program(AgentKind::OpenCode))
+        );
+        let refused = auto_fallback_check(AgentKind::OpenCode)
+            .expect_err("opencode has no devflow_ask registration")
+            .to_string();
+        assert!(refused.contains("opencode"), "{refused}");
+        assert!(refused.contains("devflow_ask"), "{refused}");
+        assert!(
+            !refused.contains("not found"),
+            "refused for the binary, not the registration: {refused}"
+        );
+    }
+
+    /// #393: the no-registration refusal suggests only agents an auto run
+    /// accepts: each `--agent X` it names has a registration and passes the
+    /// unattended check.
+    #[test]
+    fn the_ask_registration_refusal_suggests_only_agents_an_auto_run_accepts() {
+        let refusal = ensure_ask_registration(AgentKind::Antigravity)
+            .expect_err("antigravity has no devflow_ask registration")
+            .to_string();
+        let suggested: Vec<AgentKind> = refusal
+            .split("--agent ")
+            .skip(1)
+            .map(|rest| {
+                let name: String = rest
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect();
+                name.parse()
+                    .unwrap_or_else(|err| panic!("`{name}` in {refusal}: {err}"))
+            })
+            .collect();
+        assert!(
+            suggested.len() >= 3,
+            "the refusal suggests {suggested:?}: {refusal}"
+        );
+        for agent in suggested {
+            let registered = ensure_ask_registration(agent);
+            assert!(
+                registered.is_ok(),
+                "suggested {agent} is refused: {registered:?}"
+            );
+            assert_unattended_check_admits(agent);
+        }
     }
 
     // ------------------------------------------------------------------

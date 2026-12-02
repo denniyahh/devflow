@@ -1361,8 +1361,13 @@ const PREFLIGHT_CODEX: &str = r#"here=$(dirname "$0")
 printf '%s\n' "$PPID" >> "$here/ppids"
 printf 'DEVFLOW_RESULT: {"status":"success"}\n'"#;
 
+/// The malformed GSD config [`preflight_fixture`] commits: the one unattended-launch
+/// refusal a Plan launch over a checkpoint-free PLAN.md can produce.
+const MALFORMED_GSD_CONFIG: &str = "{ this is not json";
+
 /// A Codex run at Plan in `mode`, halting after Plan, whose recorded base branch
-/// (`develop`) holds the phase's CONTEXT.md only when `context_on_base`.
+/// (`develop`) holds the phase's CONTEXT.md only when `context_on_base`, and whose
+/// committed GSD config is [`MALFORMED_GSD_CONFIG`].
 fn preflight_fixture(
     phase: PhaseId,
     mode: devflow_core::mode::Mode,
@@ -1371,6 +1376,16 @@ fn preflight_fixture(
     let fixture = RunnerFixture::with_mode(phase, Some(Stage::Plan), mode, context_on_base, |_| {
         PREFLIGHT_CODEX.to_string()
     });
+    fs::write(
+        fixture.root.join(".planning/config.json"),
+        MALFORMED_GSD_CONFIG,
+    )
+    .unwrap();
+    git(&fixture.root, &["add", ".planning/config.json"]);
+    git(
+        &fixture.root,
+        &["commit", "-q", "-m", "malformed GSD config"],
+    );
     let mut state = fixture.state().expect("the fixture's state");
     state.base_branch = Some("develop".to_string());
     devflow_core::workflow::save_state(&state).unwrap();
@@ -1411,11 +1426,12 @@ fn run_approving_a_plan_gate(fixture: &RunnerFixture) -> (u32, Output, bool) {
     (runner_pid, output, approved)
 }
 
-/// D-02 (T-52.2-65): a Codex Plan in auto mode opens a preflight gate, because the
-/// unattended-launch check refuses any agent but claude or antigravity at Plan
-/// (`unattended_launch_shape_condition`); once a second process approves it, the same
-/// runner runs the Plan agent as its own child and records Plan's verdict. Since #330 a
-/// missing CONTEXT.md no longer refuses codex, so that refusal is the gate's reason.
+/// D-02 (T-52.2-65): a Codex Plan in auto mode over a malformed GSD config opens a
+/// preflight gate, because the unattended-launch check cannot tell whether the config
+/// can hold the chain flag; once a second process approves it, the same runner runs the
+/// Plan agent as its own child and records Plan's verdict. The fixture's PLAN.md declares
+/// no checkpoint, so the config is the one condition that can refuse at Plan (#393
+/// removed the launch-shape condition that refused codex).
 ///
 /// Control: the same run in supervise mode, every other field the same, opens no gate:
 /// supervise mode turns the refusal into a report.
@@ -1436,7 +1452,7 @@ fn an_approved_preflight_gate_runs_its_stage_in_the_same_runner() {
             && fired[0]["gate_kind"] == "preflight"
             && fired[0]["context"]
                 .as_str()
-                .is_some_and(|context| context.contains("Code would launch on the pipe-owning arm")),
+                .is_some_and(|context| context.contains("GSD config can hold the chain flag")),
         "no single Plan preflight gate naming the unattended-launch refusal: {fired:?}\n{}",
         shown(&output)
     );
