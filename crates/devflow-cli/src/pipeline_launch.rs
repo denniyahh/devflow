@@ -8005,6 +8005,41 @@ mod tests {
             .collect()
     }
 
+    /// 54.3 R2-C1: an advance stop and a runner stop each name the launch that stopped.
+    #[test]
+    fn runner_and_advance_stops_carry_the_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let advance_phase = PhaseId::new(5433);
+        let mut state = State::new(
+            advance_phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            root.into(),
+        );
+        state.launch_id = Some("00000000000000b1".to_string());
+        workflow::save_state(&state).unwrap();
+        record_advance_stop(&mut state, 2).unwrap();
+        let advance = events_named(root, "advance_stopped");
+        assert_eq!(advance.len(), 1, "{advance:?}");
+        assert_eq!(
+            advance[0]["launch_id"], "00000000000000b1",
+            "{}",
+            advance[0]
+        );
+        assert_eq!(advance[0]["safe_point"], 2, "{}", advance[0]);
+
+        let runner_phase = PhaseId::new(5434);
+        let mut state = State::new(runner_phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.launch_id = Some("00000000000000b2".to_string());
+        workflow::save_state(&state).unwrap();
+        record_runner_stop(root, runner_phase, None);
+        let runner = events_named(root, "runner_stopped");
+        assert_eq!(runner.len(), 1, "{runner:?}");
+        assert_eq!(runner[0]["launch_id"], "00000000000000b2", "{}", runner[0]);
+        assert!(runner[0]["reason"].is_string(), "{}", runner[0]);
+    }
+
     /// D-10 (#324): an advance stop's reason and its `advance_stopped` event name the
     /// runner, not the supervisor Phase 52.2 removed.
     #[test]
@@ -10516,6 +10551,45 @@ mod tests {
                 "no write happens when the command did not change"
             );
         }
+    }
+
+    /// 54.3 R2-C1: the commit `resume` makes before it launches carries a fresh launch
+    /// id, so the resumed launch's stops are not the stopped launch's.
+    #[test]
+    fn resume_records_a_new_launch_id_before_it_launches() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_records_a_new_launch_id_before_it_launches";
+        enter_agent_free_child!(NAME, "codex");
+        let _guard = env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5435);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some("stopped by the operator".to_string());
+        state.launch_id = Some("00000000000000c1".to_string());
+        workflow::save_state(&state).unwrap();
+
+        let resumed = resume_loaded(root, phase, state, None, None, false, false).unwrap();
+
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        let fresh = on_disk
+            .launch_id
+            .clone()
+            .expect("the resume commit carries a launch id");
+        assert_ne!(
+            fresh, "00000000000000c1",
+            "the resume keeps the stopped launch's id"
+        );
+        assert_eq!(
+            resumed.launch_id, on_disk.launch_id,
+            "the committed state is the one returned"
+        );
+        assert!(!on_disk.stopped, "the same commit clears the stop");
     }
 
     /// `resume` clears the stop and keeps a field another writer changed after it

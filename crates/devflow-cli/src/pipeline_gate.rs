@@ -3512,6 +3512,43 @@ mod tests {
         crate::pipeline_outcomes::can_finish(&evidence).expect("the evidence passes can_finish")
     }
 
+    /// 54.3 R2-C1: the `--until` halt's and the pause halt's `workflow_finished` name the
+    /// launch that halted, beside their existing fields.
+    #[test]
+    fn until_halt_and_pause_records_carry_the_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5436);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Plan;
+        state.stop_until = Some(Stage::Plan);
+        state.launch_id = Some("00000000000000d1".to_string());
+        workflow::save_state(&state).unwrap();
+        transition(root, &mut state, Stage::Code).unwrap();
+        let halted =
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_finished")
+                .expect("the --until halt ends the run");
+        assert_eq!(halted["reason"], "stopped_at", "{halted}");
+        assert_eq!(halted["launch_id"], "00000000000000d1", "{halted}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5437);
+        init_repo(root);
+        let mut launched = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        launched.stage = Stage::Plan;
+        launched.launch_id = Some("00000000000000d2".to_string());
+        launched.pause_requested = true;
+        workflow::save_state(&launched).unwrap();
+        transition(root, &mut launched, Stage::Code).unwrap();
+        let paused =
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_finished")
+                .expect("the pause halt ends the run");
+        assert_eq!(paused["reason"], "paused", "{paused}");
+        assert_eq!(paused["launch_id"], "00000000000000d2", "{paused}");
+    }
+
     /// 54.3 R2-C1: the finish record names the launch that finished, beside its existing
     /// fields.
     #[test]
