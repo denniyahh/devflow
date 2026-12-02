@@ -18428,6 +18428,178 @@ mod tests {
         registration.finish();
     }
 
+    /// #371 empty: a kindless gate file accepts neither approve nor reject, so its line
+    /// names only abort, with the gate's stage and id, and stop.
+    #[test]
+    fn an_unclassified_gate_line_names_no_approve_or_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5433), Stage::Code);
+        let (line, gate_id, _hold, registration) =
+            live_gate_line(root, phase, stage, None, "a hand-written gate");
+        assert!(
+            line.contains(&format!(
+                "`devflow gate abort {phase} --stage {stage} --gate-id {gate_id}`"
+            )) && line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("gate approve") && !line.contains("gate reject"),
+            "a kindless gate line names an answer the gate refuses: {line}"
+        );
+        registration.finish();
+    }
+
+    /// M3: a gate file that does not read refuses every answer, abort included, so its
+    /// line says so and names only stop.
+    #[test]
+    fn an_unreadable_gate_file_line_names_only_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5434), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let path = Gates::gate_path(root, phase, stage);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(
+            line.contains("could not be read")
+                && line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "an unreadable gate file line names a gate command: {line}"
+        );
+    }
+
+    /// C2(b): the state records the gate before its file is written; until then the
+    /// line names no answer.
+    #[test]
+    fn a_gate_whose_file_is_not_written_yet_names_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5435), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "a gate with no file yet names an answer: {line}"
+        );
+    }
+
+    /// D-15 second control: a rate-limit gate, status-less, accepts both answers.
+    #[test]
+    fn a_rate_limit_gate_line_names_approve_and_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5436), Stage::Plan);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::RateLimit),
+            "rate limited",
+        );
+        let target = format!("{phase} --stage {stage} --gate-id {gate_id}");
+        assert!(
+            line.contains(&format!("`devflow gate approve {target}`"))
+                && line.contains(&format!("`devflow gate reject {target} --note <reason>`")),
+            "a rate-limit gate line does not name both answers: {line}"
+        );
+        registration.finish();
+    }
+
+    /// D-11: the pause refusal at a gate renders the same kind-aware line as status, so
+    /// at a preflight gate it names approve and not reject.
+    #[test]
+    fn pause_at_a_preflight_gate_does_not_name_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5437), Stage::Code);
+        let (_, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        let refused = pause_report(root, phase).expect_err("a pause at a gate is refused");
+        let text = refused.to_string();
+        assert!(
+            text.contains(&format!(
+                "`devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "the pause refusal at a preflight gate does not name approve: {text}"
+        );
+        assert!(
+            !text.contains("gate reject"),
+            "the pause refusal at a preflight gate names reject: {text}"
+        );
+        registration.finish();
+    }
+
+    /// #371 encoding, T-54.3-03: the gate context is agent text; the line prints none
+    /// of it, so an escape or a newline in it never reaches the terminal.
+    #[test]
+    fn a_gate_line_prints_none_of_the_gate_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5438), Stage::Code);
+        let (line, _, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "\u{1b}[31mINJECTED red\nSECOND line",
+        );
+        assert!(
+            !line.contains('\u{1b}') && !line.contains('\n'),
+            "the line carries the context's control characters: {line:?}"
+        );
+        assert!(
+            !line.contains("INJECTED") && !line.contains("SECOND"),
+            "the line prints the gate context: {line:?}"
+        );
+        registration.finish();
+    }
+
+    /// A pending gate with no known stage cannot be looked up, so its line names only
+    /// stop, and the reader says the stage is unknown.
+    #[test]
+    fn a_pending_gate_with_no_known_stage_names_only_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5439);
+        assert_eq!(
+            read_pending_gate(dir.path(), phase, None),
+            PendingGate::StageUnknown
+        );
+        let line = RunStatus::Live {
+            pid: Some(42),
+            stage: None,
+            gate_pending: true,
+            gate: Some(PendingGate::StageUnknown),
+            question: None,
+        }
+        .line(phase);
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "a gate with no known stage names a gate command: {line}"
+        );
+    }
+
     /// F20, in a process of its own: a run branch whose recorded base is gone is still
     /// listed by name, with that base and `not compared`.
     #[test]
