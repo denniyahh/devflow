@@ -2864,17 +2864,18 @@ impl RunStatus {
                 stage = stage.map_or_else(|| "pending".to_string(), |stage| stage.to_string()),
                 clause = gate_answer_clause(gate, phase),
             ),
+            // `run_status` reads a question only at the state's stage, so a question is
+            // never carried without one.
             RunStatus::Live {
                 pid,
-                stage,
+                stage: Some(stage),
                 question: Some(gate_id),
                 ..
             } => format!(
                 "{word}{runner}, waiting at its {stage} question gate {gate_id} — answer it with \
                  `{answer}`; end it with {stop}",
                 runner = runner_note(*pid),
-                stage = stage.map_or_else(|| "pending".to_string(), |stage| stage.to_string()),
-                answer = question_answer_line(phase, gate_id),
+                answer = question_answer_line(phase, *stage, gate_id),
             ),
             RunStatus::Live { pid, stage, .. } => format!(
                 "{word}{runner}{at} — watch it with `devflow logs --phase {phase} -f`; end it \
@@ -3790,7 +3791,7 @@ fn status_state_lines(
     if let Some(gate_id) = &question {
         lines.push(format!(
             "  answer: {}",
-            question_answer_line(state.phase, gate_id)
+            question_answer_line(state.phase, state.stage, gate_id)
         ));
     }
     lines.push(format!(
@@ -3923,8 +3924,8 @@ fn banner_answer_lines(project_root: &Path, gate: &OpenGate) -> String {
             Ok(Some(question)) => {
                 let ids: Vec<&str> = question.options.iter().map(|o| o.id.as_str()).collect();
                 format!(
-                    "  answer:  devflow gate answer {phase} --gate-id {} (--option <{}> | --text \
-                     <answer>)\n",
+                    "  answer:  devflow gate answer {phase} --stage {stage} --gate-id {} \
+                     (--option <{}> | --text <answer>)\n",
                     gate.gate_id,
                     ids.join("|")
                 )
@@ -4264,8 +4265,8 @@ fn gate_respond_report_by(
         // A question gate's refusal names the exact line that answers it (D-10).
         let applies = if gate.gate_kind == Some(GateKind::Question) {
             format!(
-                "`{}` or `devflow gate abort {phase} --gate-id {observed}`",
-                question_answer_line(phase, &observed)
+                "`{}` or `devflow gate abort {phase} --stage {stage} --gate-id {observed}`",
+                question_answer_line(phase, stage, &observed)
             )
         } else {
             refusal.applies.to_string()
@@ -4330,9 +4331,14 @@ pub(crate) fn gate_answer(
     Ok(())
 }
 
-/// The command that answers the question gate `gate_id` at `phase`.
-fn question_answer_line(phase: PhaseId, gate_id: &GateId) -> String {
-    format!("devflow gate answer {phase} --gate-id {gate_id} (--option <id> | --text <answer>)")
+/// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
+/// the stage because the handler resolves the stage before it matches the id, and
+/// refuses a phase with several open gates and no `--stage` (R3-M5).
+fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateId) -> String {
+    format!(
+        "devflow gate answer {phase} --stage {stage} --gate-id {gate_id} (--option <id> | \
+         --text <answer>)"
+    )
 }
 
 /// [`gate_answer`]'s work, returning what it prints. The checks run in
@@ -5907,9 +5913,12 @@ fn overridable_answer(
              answer to override; nothing was written"
         )));
     }
-    let answer_with = match &entry.gate_id {
-        Some(gate_id) => format!("`devflow gate answer {phase} --gate-id {gate_id}`"),
-        None => format!("`devflow gate answer {phase}` (see `devflow gate list`)"),
+    let answer_with = match (&entry.gate_id, &entry.stage) {
+        (Some(gate_id), Some(stage)) => {
+            format!("`devflow gate answer {phase} --stage {stage} --gate-id {gate_id}`")
+        }
+        (Some(gate_id), None) => format!("`devflow gate answer {phase} --gate-id {gate_id}`"),
+        (None, _) => format!("`devflow gate answer {phase}` (see `devflow gate list`)"),
     };
     Err(CliError::Message(format!(
         "question {question_id} is still open, so there is no answer to override; nothing was \
@@ -7910,7 +7919,10 @@ mod tests {
         assert_refused_unwritten(
             |root| override_as_op(root, "q-escalated", &option("drop")),
             |_| {},
-            &["still open", "devflow gate answer 54 --gate-id g-2"],
+            &[
+                "still open",
+                "devflow gate answer 54 --stage code --gate-id g-2",
+            ],
         );
     }
 
@@ -9228,7 +9240,10 @@ mod tests {
         assert_eq!(open.len(), 1, "{open:?}");
 
         let banner = render_pending_gate_banner(root, &open, 10_000).unwrap();
-        let answer = format!("devflow gate answer {phase} --gate-id {}", opened.gate_id);
+        let answer = format!(
+            "devflow gate answer {phase} --stage {stage} --gate-id {}",
+            opened.gate_id
+        );
         assert!(
             banner.contains(&answer)
                 && banner.contains("budget-30")
@@ -10414,7 +10429,10 @@ mod tests {
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5345), Stage::Code);
         let (opened, registration) = open_budget_question(root, phase, stage);
-        let line = format!("devflow gate answer {phase} --gate-id {}", opened.gate_id);
+        let line = format!(
+            "devflow gate answer {phase} --stage {stage} --gate-id {}",
+            opened.gate_id
+        );
 
         for (kind, note) in [
             (GateAnswerKind::Approve, None),
@@ -10740,7 +10758,7 @@ mod tests {
         );
         assert!(
             lines.contains(&format!(
-                "answer: devflow gate answer {phase} --gate-id {}",
+                "answer: devflow gate answer {phase} --stage code --gate-id {}",
                 opened.gate_id
             )),
             "{lines}"
@@ -18367,7 +18385,7 @@ mod tests {
         };
         let line = live(Some(gate_id)).line(phase);
         assert!(
-            line.contains("devflow gate answer 5399 --gate-id 0123456789abcdef"),
+            line.contains("devflow gate answer 5399 --stage plan --gate-id 0123456789abcdef"),
             "a live run at a question gate does not name gate answer: {line}"
         );
         let plain = live(None).line(phase);

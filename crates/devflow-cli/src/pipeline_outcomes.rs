@@ -1595,8 +1595,11 @@ fn emit_verification_read(
 /// The route a `human_needed` gate names for sign-offs that can only run
 /// after the run ends (D-06, 999.254), the Phase 53 close-out route: run them
 /// with a build installed to a separate root while the gate waits, then answer
-/// with `devflow gate reject N --note "<sign-offs done and results>"`, which
-/// runs `/gsd-quick` with the note and Validate again. It names `gate reject`
+/// with `devflow gate reject N --stage validate --gate-id <this gate's id> --note
+/// "<sign-offs done and results>"`, which runs `/gsd-quick` with the note and
+/// Validate again. The context is written before the gate's id exists, so it
+/// holds a slot and names `devflow wait` and `devflow status`, which print the
+/// command with the id filled in (R2-M5). It names `gate reject`
 /// because `gate approve` also takes `--note` and would reopen the gate
 /// without it; that `reject` is its one answer word, a route these gates run
 /// (C2). Appended to the first `human_needed` gate and to its reopen.
@@ -1604,8 +1607,11 @@ fn post_run_sign_off_route(phase: PhaseId) -> String {
     format!(
         " A sign-off that can only run after this run ends: run it with a build installed to \
          a separate root while this gate waits (OPERATIONS.md, How Validate decides), then \
-         answer with `devflow gate reject {phase} --note \"<sign-offs done and results>\"`: \
-         `/gsd-quick` records them and Validate runs again."
+         answer with `devflow gate reject {phase} --stage {stage} --gate-id <this gate's id> \
+         --note \"<sign-offs done and results>\"`: `/gsd-quick` records them and Validate runs \
+         again.{filled}",
+        stage = Stage::Validate,
+        filled = filled_in_command_pointer(phase),
     )
 }
 
@@ -2644,7 +2650,8 @@ pub(crate) fn failure_gate_context(state: &State, stage: Stage, reason: Option<S
 
 /// The sentence a stage-failure gate ends with (D-05, 999.249): a stage agent
 /// that stopped for operator decisions is answered with `devflow gate reject
-/// N --note "<decisions>"`, and the note reaches the relaunched stage agent's
+/// N --stage <stage> --gate-id <this gate's id> --note "<decisions>"` (the id is
+/// printed filled in by `devflow wait` and `devflow status`), and the note reaches the relaunched stage agent's
 /// prompt. It names `gate reject`, never a bare `--note`, because `gate
 /// approve` also takes `--note` and a stage-failure approve retries the stage
 /// without it. Under a recorded delivery canary refusal (`canary_refusal`) the
@@ -2654,15 +2661,26 @@ pub(crate) fn failure_gate_context(state: &State, stage: Stage, reason: Option<S
 fn decisions_note_sentence(phase: PhaseId, stage: Stage, canary_refusal: Option<&str>) -> String {
     let answer = format!(
         " If the agent asks for operator decisions, answer with `devflow gate reject {phase} \
-         --note \"<decisions>\"`: the note "
+         --stage {stage} --gate-id <this gate's id> --note \"<decisions>\"`: the note "
     );
+    let filled = filled_in_command_pointer(phase);
     match canary_refusal {
-        None => format!("{answer}reaches the relaunched {stage} agent's prompt."),
+        None => format!("{answer}reaches the relaunched {stage} agent's prompt.{filled}"),
         Some(_) => format!(
             "{answer}is kept for the `devflow resume --phase {phase} --agent <other>` that \
-             relaunches the {stage} stage."
+             relaunches the {stage} stage.{filled}"
         ),
     }
+}
+
+/// Where a gate context's answer slot is filled in: the context is written before
+/// `Gates::open_registered` creates the gate's id, so it cannot hold the id, and a
+/// pasted slot is refused by `is_gate_id` before anything is written (R2-M5).
+fn filled_in_command_pointer(phase: PhaseId) -> String {
+    format!(
+        " `devflow wait --phase {phase}` and `devflow status` print the command with the id \
+         filled in."
+    )
 }
 
 /// Fire the never-silent failure gate with [`failure_gate_context`].
@@ -5903,7 +5921,10 @@ mod tests {
         );
         let reason = "Planning needs two operator decisions: the budget and the attempt cap";
         let context = failure_gate_context(&state, Stage::Plan, Some(reason.into()));
-        let answer = format!("answer with `devflow gate reject {phase} --note \"<decisions>\"`");
+        let answer = format!(
+            "answer with `devflow gate reject {phase} --stage plan --gate-id <this gate's id> \
+             --note \"<decisions>\"`"
+        );
         assert!(context.contains(&answer), "names the answer: {context}");
         assert!(
             context.contains("reaches the relaunched plan agent's prompt"),
@@ -7259,7 +7280,10 @@ mod tests {
                 let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
             },
         );
-        let answer = format!("answer with `devflow gate reject {phase} --note");
+        let answer = format!(
+            "answer with `devflow gate reject {phase} --stage validate --gate-id <this gate's id> \
+             --note"
+        );
         for (which, gate) in [("first", &gates[0]), ("reopened", &gates[1])] {
             assert_eq!(gate["gate_kind"], "human_needed", "{which}: {gate}");
             let context = gate["context"].as_str().unwrap();

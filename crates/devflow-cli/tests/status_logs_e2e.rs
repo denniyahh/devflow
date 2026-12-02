@@ -395,7 +395,8 @@ fn last_stderr_line(output: &std::process::Output) -> String {
 }
 
 /// D-10: `logs -f` on a run whose agent exits at a failed stage ends with the run's
-/// state line, naming the pending gate and the positional `devflow gate approve N`.
+/// state line, naming the pending gate and `devflow gate approve N` with the gate's
+/// stage and id.
 #[test]
 fn logs_follow_ends_with_the_runs_state_line() {
     let rig = Rig::launch(PhaseId::new(186), FAILS);
@@ -411,7 +412,9 @@ fn logs_follow_ends_with_the_runs_state_line() {
         describe(&output)
     );
     assert!(
-        last.contains("gate") && last.contains(&format!("devflow gate approve {phase}`")),
+        last.contains(&format!(
+            "`devflow gate approve {phase} --stage plan --gate-id "
+        )),
         "no state line after follow ended: {}",
         describe(&output)
     );
