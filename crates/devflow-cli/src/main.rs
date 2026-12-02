@@ -9,6 +9,8 @@ mod test_support;
 
 mod staleness;
 
+mod wait;
+
 mod preflight;
 
 mod pipeline_launch;
@@ -220,6 +222,16 @@ enum Command {
         /// Show the agent's stderr capture instead of stdout.
         #[arg(long)]
         stderr: bool,
+        /// Project root.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+    },
+    /// Wait up to 8 s for the run's next stop point; exit 0 at a stop, 1 at a failure,
+    /// 75 while still running.
+    Wait {
+        /// Phase to wait on.
+        #[arg(long)]
+        phase: PhaseId,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -723,6 +735,21 @@ fn run() -> Result<(), CliError> {
             stderr,
             project,
         } => logs(&project_root(project)?, phase, follow, stderr),
+        Command::Wait { phase, project } => {
+            let outcome = wait::wait(
+                &project_root(project)?,
+                phase,
+                &wait::WaitFrom::Now,
+                std::time::Instant::now() + wait::WAIT_BOUND,
+            );
+            println!("{}", outcome.line);
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            match outcome.code {
+                0 => Ok(()),
+                code => std::process::exit(code),
+            }
+        }
         Command::History { phase, project } => history_cmd(&project_root(project)?, phase),
         Command::Ledger {
             action:
