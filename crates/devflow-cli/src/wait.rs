@@ -2335,4 +2335,160 @@ mod tests {
         assert_eq!(found.stop, StopKind::Failed);
         assert_eq!(found.event, "gate_relaunch_refused");
     }
+
+    /// Append an `abort_started` of `phase` with `reason`.
+    fn abort_started(root: &Path, phase: PhaseId, reason: &str) {
+        events::emit(
+            root,
+            phase,
+            "abort_started",
+            serde_json::json!({ "reason": reason, "stage": "code", "launch_id": "L1" }),
+        );
+    }
+
+    #[test]
+    fn an_abort_in_progress_with_the_runner_lock_held_reports_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7680));
+        let _hold = liveness::claim_runner_lock(root, phase).expect("hold the runner lock");
+        abort_started(root, phase, "operator ended it");
+        let outcome = wait(
+            root,
+            phase,
+            &WaitFrom::Now,
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert!(
+            outcome.line.contains("aborted (operator ended it)"),
+            "{}",
+            outcome.line
+        );
+        assert!(outcome.line.ends_with(STILL_EXITING), "{}", outcome.line);
+    }
+
+    #[test]
+    fn an_abort_is_reported_once_its_runner_has_exited() {
+        const RELEASE_AT_POLL: u32 = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7681));
+        let mut hold = Some(liveness::claim_runner_lock(root, phase).expect("hold the lock"));
+        abort_started(root, phase, "operator ended it");
+        let mut polls = 0;
+        let started = Instant::now();
+        let outcome = wait_with(
+            root,
+            phase,
+            &WaitFrom::Now,
+            Instant::now() + Duration::from_secs(5),
+            &mut |read| {
+                if read == ReadPhase::Liveness {
+                    polls += 1;
+                    if polls == RELEASE_AT_POLL {
+                        hold.take();
+                    }
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert!(
+            outcome.line.contains("aborted (operator ended it)"),
+            "{}",
+            outcome.line
+        );
+        assert!(!outcome.line.contains(STILL_EXITING), "{}", outcome.line);
+        assert!(
+            elapsed >= 2 * WAIT_POLL,
+            "reported after {elapsed:?}, before the runner exited"
+        );
+    }
+
+    #[test]
+    fn an_abort_whose_final_record_is_missing_is_still_reported_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7682));
+        abort_started(root, phase, "operator ended it");
+        let outcome = wait_short(root, phase);
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert!(
+            outcome.line.contains("aborted (operator ended it)"),
+            "{}",
+            outcome.line
+        );
+        assert!(!outcome.line.contains("no run"), "{}", outcome.line);
+    }
+
+    #[test]
+    fn an_abort_started_with_the_run_state_still_present_is_not_aborted() {
+        let abort = GateResponse {
+            approved: false,
+            abort: true,
+            note: Some("operator ended it".to_string()),
+            responded_by: Some("test".to_string()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7683));
+        let hold = live_run(root, phase, Stage::Code, |s| s.gate_pending = true);
+        let id = gate_of(root, phase, Stage::Code, GateKind::StageFailure);
+        Gates::answer(root, phase, Stage::Code, &id, &abort).unwrap();
+        abort_started(root, phase, "operator ended it");
+        let held = wait_short(root, phase);
+        assert_eq!(held.code, STILL_RUNNING_EXIT_CODE, "{}", held.line);
+        assert!(held.line.contains("still running"), "{}", held.line);
+
+        drop(hold);
+        let free = wait_short(root, phase);
+        assert_eq!(free.code, 1, "{}", free.line);
+        assert!(free.line.contains("its runner is gone"), "{}", free.line);
+        assert!(
+            free.line
+                .contains(&format!("devflow resume --phase {phase}")),
+            "{}",
+            free.line
+        );
+    }
+
+    /// A Plan state stopped at its `--until plan` cap, with `launch_failure` as given.
+    fn save_cap_halt(root: &Path, phase: PhaseId, launch_failure: Option<&str>) {
+        save_run(root, phase, Stage::Plan, |s| {
+            s.stopped = true;
+            s.stop_until = Some(Stage::Plan);
+            s.stop_reason = Some(until_halt_reason(Stage::Plan));
+            s.launch_failure = launch_failure.map(str::to_string);
+        });
+    }
+
+    #[test]
+    fn a_failed_reviews_resume_launch_reads_as_failed_not_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7684));
+        save_cap_halt(root, phase, Some("systemd-run could not start the unit"));
+        let outcome = wait_short(root, phase);
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert!(
+            outcome
+                .line
+                .contains("systemd-run could not start the unit"),
+            "{}",
+            outcome.line
+        );
+        assert!(
+            outcome
+                .line
+                .contains(&format!("devflow resume --phase {phase} --reviews")),
+            "{}",
+            outcome.line
+        );
+    }
+
+    #[test]
+    fn a_cap_halt_of_the_current_launch_still_reads_as_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7685));
+        save_cap_halt(root, phase, None);
+        let outcome = wait_short(root, phase);
+        assert_eq!(outcome.code, 0, "{}", outcome.line);
+        assert!(outcome.line.contains("--until plan"), "{}", outcome.line);
+    }
 }

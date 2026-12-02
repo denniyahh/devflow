@@ -1481,6 +1481,209 @@ mod tests {
         );
     }
 
+    /// An operator's abort answer, as the gate tests write one.
+    fn abort_answer(note: &str) -> GateResponse {
+        GateResponse {
+            approved: false,
+            abort: true,
+            note: Some(note.to_string()),
+            responded_by: Some("test".to_string()),
+        }
+    }
+
+    /// A Supervise Code state of `phase` carrying launch id `launch`, saved.
+    fn saved_launch(root: &Path, phase: PhaseId, launch: &str) -> State {
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.launch_id = Some(launch.to_string());
+        workflow::save_state(&state).unwrap();
+        state
+    }
+
+    /// 54.3 M2, R2-M4: an abort answer is recorded before it is claimed, and the abort
+    /// that consumes it adds `workflow_aborted` after that one record.
+    #[test]
+    fn an_abort_answer_is_recorded_before_its_claim() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const CLAIM_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let phase = PhaseId::new(5440);
+        let state = saved_launch(&root, phase, "00000000000000f1");
+        preanswer_gate(
+            &root,
+            phase,
+            Stage::Code,
+            &abort_answer("operator ended it"),
+        );
+        let probe = std::sync::Arc::new(ClaimProbe::default());
+        let (gate_probe, gate_root) = (probe.clone(), root.clone());
+        let gate = std::thread::spawn(move || {
+            CLAIM_PROBE.set(Some(gate_probe));
+            let mut state = state;
+            let answer = run_gate(
+                &gate_root,
+                &mut state,
+                Stage::Code,
+                GateKind::StageFailure,
+                "c",
+            );
+            (answer, state)
+        });
+        let started = std::time::Instant::now();
+        while probe.claimed.load(SeqCst) == 0 && started.elapsed() < CLAIM_WITHIN {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let at_claim = events_named(&root, "abort_started");
+        probe.already_consumed.fetch_add(1, SeqCst);
+        let (answer, mut state) = gate.join().unwrap();
+        assert_eq!(
+            probe.claimed.load(SeqCst),
+            1,
+            "the abort answer was claimed"
+        );
+        assert_eq!(
+            at_claim.len(),
+            1,
+            "no abort_started at the claim: {at_claim:?}"
+        );
+        assert_eq!(
+            at_claim[0]["launch_id"], "00000000000000f1",
+            "{}",
+            at_claim[0]
+        );
+        assert_eq!(at_claim[0]["stage"], "code", "{}", at_claim[0]);
+        assert!(
+            at_claim[0]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("operator ended it")),
+            "{}",
+            at_claim[0]
+        );
+        let answer = answer.expect("the abort answer is routed");
+        crate::pipeline_outcomes::dispatch_answer(&root, &mut state, Stage::Code, answer, false)
+            .unwrap();
+        let names: Vec<String> = std::fs::read_to_string(devflow_core::events::events_path(&root))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|event| event["event"].as_str().map(str::to_string))
+            .filter(|name| name == "abort_started" || name == "workflow_aborted")
+            .collect();
+        assert_eq!(
+            names,
+            ["abort_started", "workflow_aborted"],
+            "one abort, one record each"
+        );
+        let aborted = events_named(&root, "workflow_aborted");
+        assert_eq!(
+            aborted[0]["launch_id"], "00000000000000f1",
+            "{}",
+            aborted[0]
+        );
+    }
+
+    /// 54.3 R2-M4: an abort answer whose record cannot be appended consumes nothing: the
+    /// answer stays unclaimed in its slot, the gate stays open and the state still waits at
+    /// it, and the error names the event log and the resume that reruns the stage.
+    #[test]
+    fn an_abort_answer_whose_record_cannot_be_appended_consumes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5441);
+        let mut state = saved_launch(root, phase, "00000000000000f2");
+        std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
+        preanswer_gate(root, phase, Stage::Code, &abort_answer("operator ended it"));
+
+        let err = run_gate(root, &mut state, Stage::Code, GateKind::StageFailure, "c")
+            .expect_err("an abort it could not record is not consumed");
+
+        assert!(matches!(err, CliError::AbortNotRecorded(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("event log"), "{text}");
+        assert!(text.contains("nothing was consumed"), "{text}");
+        assert!(
+            text.contains(&format!("devflow resume --phase {phase}")),
+            "{text}"
+        );
+        let gate_id = read_gate_file(root, phase, Stage::Code)
+            .expect("the gate is still open")
+            .gate_id;
+        let gate_id = devflow_core::gates::GateId::parse(&gate_id).unwrap();
+        assert!(
+            matches!(
+                Gates::read_answer(root, phase, Stage::Code, &gate_id),
+                devflow_core::gates::AnswerRead::Bound(_)
+            ),
+            "the abort answer is still in its slot"
+        );
+        assert!(
+            !Gates::claim_path(root, phase, Stage::Code, &gate_id).exists(),
+            "the answer was not claimed"
+        );
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert!(on_disk.gate_pending, "the state still waits at the gate");
+        assert_eq!(on_disk.stage, Stage::Code);
+    }
+
+    /// 54.3 M2: an abort outside a gate (the infra and preflight ceilings, an abort
+    /// request) records itself first, so a clear that fails leaves its record.
+    #[test]
+    fn an_abort_outside_a_gate_records_itself_before_it_clears_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5442);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.launch_id = Some("00000000000000f3".to_string());
+        std::fs::create_dir_all(workflow::state_path(root, phase).join("blocked")).unwrap();
+
+        abort(root, &state, "the ceiling").expect_err("the state is still there");
+
+        let started = events_named(root, "abort_started");
+        assert_eq!(started.len(), 1, "{started:?}");
+        assert_eq!(
+            started[0]["launch_id"], "00000000000000f3",
+            "{}",
+            started[0]
+        );
+        assert_eq!(started[0]["reason"], "the ceiling", "{}", started[0]);
+        assert_eq!(events_named(root, "workflow_aborted").len(), 0);
+    }
+
+    /// 54.3 R3-C4: an abort outside a gate whose record cannot be appended closes and
+    /// clears nothing.
+    #[test]
+    fn an_abort_outside_a_gate_whose_record_cannot_be_appended_leaves_the_run_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5443);
+        let state = saved_launch(root, phase, "00000000000000f4");
+        Gates::open_gate(root, phase, Stage::Code, GateKind::StageFailure, "g").unwrap();
+        std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
+        let state_bytes = std::fs::read(workflow::state_path(root, phase)).unwrap();
+        let gate_bytes = std::fs::read(Gates::gate_path(root, phase, Stage::Code)).unwrap();
+
+        let err = abort(root, &state, "the ceiling").expect_err("an unrecorded abort is refused");
+
+        assert!(matches!(err, CliError::AbortNotRecorded(_)), "{err:?}");
+        assert!(err.to_string().contains("could not be recorded"), "{err}");
+        assert_eq!(
+            std::fs::read(workflow::state_path(root, phase)).unwrap(),
+            state_bytes,
+            "the state is unchanged"
+        );
+        assert_eq!(
+            std::fs::read(Gates::gate_path(root, phase, Stage::Code)).unwrap(),
+            gate_bytes,
+            "the gate is unchanged"
+        );
+    }
+
     /// An `abort` whose state cannot be removed says so, on the event a supervisor's
     /// dead stderr cannot carry, and does not report the workflow aborted. The state path
     /// is a directory so the removal fails whichever process runs this.
