@@ -237,6 +237,8 @@ pub(crate) fn fresh_state_carrying_phase_failures(
     let loaded = workflow::load_state(project_root, phase);
     let (carried, warning) = carried_phase_failures(phase, loaded);
     state.phase_validate_failures = carried;
+    // 54.3 R2-C1: each start is its own launch.
+    state.launch_id = Some(devflow_core::liveness::new_launch_id());
     if let Some(warning) = warning {
         println!("{warning}");
     }

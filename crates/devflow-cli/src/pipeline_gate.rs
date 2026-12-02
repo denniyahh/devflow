@@ -392,7 +392,11 @@ pub(crate) fn finish_run(
         project_root,
         state.phase,
         "workflow_finished",
-        serde_json::json!({ "reason": "finished", "shipped": false }),
+        serde_json::json!({
+            "reason": "finished",
+            "shipped": false,
+            "launch_id": state.launch_id,
+        }),
     );
     crate::pipeline_outcomes::record_gsd_phase_complete(project_root, state);
     notify_run_end(
