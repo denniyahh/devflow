@@ -146,6 +146,19 @@ echo "==> image:  $IMAGE"
 echo "==> target: $TARGET"
 echo "==> cpus:   $CPUS"
 
+# Serialize concurrent container runs across worktrees on this host: both runs
+# pin to the same CPU list (scripts/lib/ci-cpus.sh), so overlapping runs contend
+# on those cores and cause timing-sensitive E2E flakes. The lock fd stays open
+# across `exec` and is released by the kernel when `docker run` exits.
+if command -v flock >/dev/null 2>&1; then
+    LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/devflow-check-in-container.lock"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "==> waiting for another check-in-container.sh run (${LOCK_FILE})..." >&2
+        flock 9
+    fi
+fi
+
 exec "${DOCKER[@]}" run --rm -t \
     "${GITDIR_MOUNT[@]}" \
     -v "$REPO_ROOT":/workspace \
