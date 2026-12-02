@@ -1815,6 +1815,60 @@ mod tests {
         );
     }
 
+    /// R3-M2: a gate opened through `open_and_await`'s publish path records `gate_fired`
+    /// with the gate file's id, so a kindless file's kind is matched by id, never by time.
+    #[test]
+    fn a_gate_fired_record_carries_its_gate_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(7640);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.gate_notify_cmd = Some("true".to_string());
+        workflow::save_state(&state).unwrap();
+
+        let root_owned = root.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let mut state = workflow::load_state(&root_owned, phase).unwrap();
+            run_gate_with_timeout(
+                &root_owned,
+                &mut state,
+                Stage::Code,
+                GateKind::StageFailure,
+                "ctx",
+                30,
+            )
+            .unwrap();
+        });
+        let fired = || events::last_event_of_kind_for_phase(root, phase, "gate_fired");
+        for _ in 0..500 {
+            if fired().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let gate_id = read_gate_file(root, phase, Stage::Code)
+            .expect("the gate is written")
+            .gate_id;
+        let event = fired().expect("gate_fired is recorded");
+        answer_open_gate(
+            root,
+            phase,
+            Stage::Code,
+            &GateResponse {
+                approved: true,
+                abort: false,
+                note: None,
+                responded_by: Some("test".into()),
+            },
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(event["gate_id"].as_str(), Some(gate_id.as_str()), "{event}");
+        assert_eq!(event["gate_kind"], "stage_failure", "{event}");
+    }
+
     /// WR-10 (49-REVIEW.md): an edit to the run's notify command made on disk
     /// while a gate waits survives the gate's resolution save.
     #[test]

@@ -937,6 +937,11 @@ impl Drop for AutoChainGuard {
 pub(crate) const ADVANCE_STOP_REASON: &str =
     "stopped during advance: the runner was ended by its unit stop";
 
+/// Whether `state`'s recorded stop reason is one the operator's stop paths write.
+pub(crate) fn operator_stop_recorded(_state: &State) -> bool {
+    false
+}
+
 /// What an advance reads on this thread (50-13): its stop token, for the advance's
 /// safe points. One runner per phase holds the runner lock for the whole run (D-07),
 /// so its state writes need no fence.
@@ -1378,7 +1383,7 @@ fn settled_by_finish_or_stop(
 }
 
 /// The stop reason the runner records for a stop from `source` (D-05).
-fn runner_stop_reason(source: Option<StopSource>) -> String {
+pub(crate) fn runner_stop_reason(source: Option<StopSource>) -> String {
     match source {
         Some(StopSource::Signal(signal)) if signal == libc::SIGTERM => {
             "stopped by SIGTERM to the runner".to_string()
@@ -1590,7 +1595,7 @@ fn failed_advance(
 /// halted by a pause (#342, a clean stop, read from its stop reason because the
 /// loop-back halt leaves `stage` at Code); 1 when the state is absent (an abort cleared
 /// it), stopped any other way, or anything else.
-fn runner_exit_code(state: Option<&State>) -> i32 {
+pub(crate) fn runner_exit_code(state: Option<&State>) -> i32 {
     match state {
         Some(state) if state.finished => 0,
         Some(state) if state.stopped && state.stop_until == Some(state.stage) => 0,
@@ -7897,6 +7902,57 @@ mod tests {
         );
         assert!(!error.contains("devflow resume"), "{error}");
         assert!(!error.contains("devflow stop"), "{error}");
+    }
+
+    /// D-03 (Q1 = A): only the reasons `record_advance_stop` and `record_runner_stop`
+    /// write read as an operator stop; a refused relaunch, a failed resume launch, the
+    /// finish, a pause, a cap and no reason do not.
+    #[test]
+    fn only_the_stop_paths_reasons_read_as_an_operator_stop() {
+        let with_reason = |reason: Option<String>| {
+            let mut state = State::new(
+                PhaseId::new(7641),
+                AgentKind::Claude,
+                Mode::Supervise,
+                std::path::PathBuf::from("/nonexistent"),
+            );
+            state.stopped = true;
+            state.stop_reason = reason;
+            state
+        };
+        for source in [
+            Some(StopSource::Signal(libc::SIGTERM)),
+            Some(StopSource::Signal(libc::SIGINT)),
+            Some(StopSource::Socket),
+            Some(StopSource::Ownership),
+            None,
+        ] {
+            assert!(
+                operator_stop_recorded(&with_reason(Some(runner_stop_reason(source)))),
+                "{source:?}"
+            );
+        }
+        assert!(operator_stop_recorded(&with_reason(Some(
+            ADVANCE_STOP_REASON.to_string()
+        ))));
+        for reason in [
+            Some(
+                "the code stage cannot relaunch under claude: the delivery canary recorded \
+                 for this run refuses it (x); run `devflow resume --phase 1 --agent <other>` \
+                 to continue on another agent"
+                    .to_string(),
+            ),
+            Some("resume launch failed: resume: phase 1 was not launched: x".to_string()),
+            Some(crate::pipeline_gate::FINISHED_STOP_REASON.to_string()),
+            Some(crate::pipeline_gate::pause_halt_reason(Stage::Code)),
+            Some(crate::pipeline_gate::until_halt_reason(Stage::Plan)),
+            None,
+        ] {
+            assert!(
+                !operator_stop_recorded(&with_reason(reason.clone())),
+                "{reason:?}"
+            );
+        }
     }
 
     /// D-17 (V-31): `resume` refuses while another process holds the phase, before it
