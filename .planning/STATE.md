@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Phase 54.3 context gathered
-last_updated: "2026-12-02T20:49:57.538Z"
-last_activity: 2026-12-01
-last_activity_desc: Phase 54.2 complete, transitioned to Phase 54.3
-state_head: 12d076a5470589adf16c72d6fcebde9a815c5c95
+stopped_at: Completed 54.3-01-PLAN.md
+last_updated: "2026-12-02T21:06:19.336Z"
+last_activity: 2026-12-02
+last_activity_desc: Phase 54.3 execution started
+state_head: 4ec89a68418c9759e7e6adfe04d147790e096775
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 135
+  completed_plans: 136
   percent: 8
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.2 — Per-class idle budgets
+**Current focus:** Phase 54.3 — Agent notification at every stop point
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.3 (Agent notification at every stop point) — READY TO EXECUTE
-Plan: Not started
+Phase: 54.3 (Agent notification at every stop point) — EXECUTING
+Plan: 2 of 13
 Status: Ready to execute
-Last activity: 2026-12-01 — Phase 54.2 complete, transitioned to Phase 54.3
+Last activity: 2026-12-02 — Phase 54.3 execution started
 
 
 ## Recently Shipped
@@ -1132,6 +1132,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.2]: 54.2-04: the denial, torn line and delta process test compares the verdict with the unfiltered stream's; the verdict half (Failed, not RateLimited) is the pre-existing monitor/verdict split filed as #384
 - [Phase 54.2]: 54.2-05: DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS is 120, the floor; every Rust replay survives at it and Plan 02's corpus max min_surviving_short_ms is 65,581 ms
 - [Phase 54.2]: 54.2-05: only Claude falls back to DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS; Antigravity, Codex and pi keep the 900 s single window
+- [Phase 54.3]: 54.3-01: the chain-flag guard is engaged for every launch shape; ensure_ask_registration is the one agent check for an unattended run (#393)
 
 ## Roadmap Evolution
 
@@ -1376,12 +1377,13 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.2 P03 | 20min | 3 tasks | 1 files |
 | Phase 54.2 P04 | 13min | 3 tasks | 3 files |
 | Phase 54.2 P05 | 16 min | 3 tasks | 5 files |
+| Phase 54.3 P01 | 11m | 2 tasks | 9 files |
 
 ## Session
 
-**Last session:** 2026-12-02T05:54:03.389Z
-**Stopped at:** Phase 54.3 context gathered
-**Resume file:** .planning/phases/54.3-agent-notification-at-every-stop-point/54.3-CONTEXT.md
+**Last session:** 2026-12-02T21:06:16.033Z
+**Stopped at:** Completed 54.3-01-PLAN.md
+**Resume file:** None
 
 ## Operator Next Steps
 
