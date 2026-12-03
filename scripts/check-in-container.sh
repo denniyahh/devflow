@@ -24,7 +24,8 @@ if ! command -v git >/dev/null 2>&1; then
         /app/github-desktop/resources/app/git/bin/git \
         /app/lib/desktop/resources/app/git/bin/git; do
         if [ -x "$git_candidate" ]; then
-            export PATH="$(dirname "$git_candidate"):$PATH"
+            git_bin_dir="$(dirname "$git_candidate")"
+            export PATH="$git_bin_dir:$PATH"
             break
         fi
     done
@@ -106,6 +107,7 @@ REGISTRY_VOLUME="devflow-ci-registry-${CACHE_SUFFIX}"
 # C-06). The helper sets an argv PREFIX rather than running the command,
 # because the value is needed inside the `docker run` below where a host-shell
 # function does not exist.
+# shellcheck source=scripts/lib/ci-cpus.sh disable=SC1091
 . scripts/lib/ci-cpus.sh
 cpu_pin_prefix
 
@@ -145,6 +147,27 @@ done
 echo "==> image:  $IMAGE"
 echo "==> target: $TARGET"
 echo "==> cpus:   $CPUS"
+
+# Serialize concurrent container runs across worktrees on this host: both runs
+# pin to the same CPU list (scripts/lib/ci-cpus.sh), so overlapping runs contend
+# on those cores and cause timing-sensitive E2E flakes. Open append-only before
+# acquiring so a waiting process never truncates the holder metadata; the lock
+# fd stays open across `exec` and is released by the kernel when `docker run` exits.
+if command -v flock >/dev/null 2>&1; then
+    LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/devflow-check-in-container.lock"
+    LOCK_TIMEOUT_SECS="${DEVFLOW_CONTAINER_LOCK_TIMEOUT:-900}"
+    exec 9>>"$LOCK_FILE"
+    if ! flock -n 9; then
+        holder="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+        echo "==> waiting up to ${LOCK_TIMEOUT_SECS}s for another check-in-container.sh run (${LOCK_FILE}${holder:+, held by: ${holder}})..." >&2
+        if ! flock -w "$LOCK_TIMEOUT_SECS" 9; then
+            holder="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+            echo "error: timed out after ${LOCK_TIMEOUT_SECS}s waiting for container lock ${LOCK_FILE}${holder:+ (held by: ${holder})}" >&2
+            exit 1
+        fi
+    fi
+    printf 'pid=%s repo=%s started=%s\n' "$$" "$REPO_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$LOCK_FILE"
+fi
 
 exec "${DOCKER[@]}" run --rm -t \
     "${GITDIR_MOUNT[@]}" \
