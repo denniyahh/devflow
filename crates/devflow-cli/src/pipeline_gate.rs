@@ -4142,6 +4142,69 @@ mod tests {
         assert_eq!(finished[0]["shipped"], false, "{}", finished[0]);
     }
 
+    /// Waits, with an engaged run token whose stop is requested when `stop`, on a
+    /// rate-limit gate at Code whose reset passed an hour ago, so its timer is due on
+    /// the first look. Returns how the wait ended, the state after it, and whether an
+    /// answer is in the gate's slot.
+    fn wait_on_a_due_rate_limit_gate(phase: PhaseId, stop: bool) -> (GateWaitEnd, State, bool) {
+        use devflow_core::stop::{StopSource, StopToken};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+        let reset = epoch_now() - 3600;
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            Stage::Code,
+            GateLabel::rate_limit(Some(reset)),
+            "rate limited",
+        )
+        .unwrap();
+        let token = StopToken::for_run();
+        if stop {
+            token.request_stop(StopSource::Socket);
+        }
+        let guard = crate::pipeline_launch::StopTokenGuard::engage_token(token);
+
+        let end =
+            wait_with_rate_limit_timer(root, &mut state, Stage::Code, &opened.gate_id, 30).unwrap();
+
+        drop(guard);
+        let answered = Gates::answer_path(root, phase, Stage::Code, &opened.gate_id).exists();
+        registration.finish();
+        (end, workflow::load_state(root, phase).unwrap(), answered)
+    }
+
+    /// Round-3 suspected item: a stop requested while a rate-limit gate's timer is due
+    /// is seen before the timer answers, so a stopped run keeps its one automatic
+    /// relaunch. Control: with no stop requested the same due timer spends it and
+    /// answers the gate.
+    #[test]
+    fn a_stop_requested_before_a_due_rate_limit_timer_spends_no_relaunch() {
+        let (end, state, answered) = wait_on_a_due_rate_limit_gate(PhaseId::new(5554), true);
+        assert!(matches!(end, GateWaitEnd::Stopped), "{end:?}");
+        assert!(
+            !state.rate_limit_auto_relaunch_used,
+            "the stop spent the relaunch"
+        );
+        assert!(!answered, "the timer answered a stopped run's gate");
+
+        let (end, state, answered) = wait_on_a_due_rate_limit_gate(PhaseId::new(5555), false);
+        assert!(matches!(end, GateWaitEnd::Answered(_)), "{end:?}");
+        assert!(
+            state.rate_limit_auto_relaunch_used,
+            "control: the timer spends it"
+        );
+        assert!(answered, "control: the timer answers the gate");
+    }
+
     /// A rate-limit gate file for phase 1's Code stage, recording `not_before`.
     fn rate_limit_gate(not_before: Option<i64>) -> GateFile {
         GateFile {

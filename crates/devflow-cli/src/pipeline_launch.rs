@@ -932,6 +932,19 @@ impl Drop for AutoChainGuard {
     }
 }
 
+/// How long the notify hook of a stop, or of a failed `devflow resume` launch, may run
+/// before it is cancelled (54.3 C4, R3-M8, R3-M9). The runner's stop path is the agent's
+/// [`devflow_core::agent::TERMINATE_VERIFY_WAIT`] (3 s), monitor's reader drain wait of
+/// the same length (3 s) and this bound: 8 s, which leaves [`STOP_HEADROOM`] of the
+/// unit's [`crate::service::TIMEOUT_STOP_SEC`] (10 s) before the manager's SIGKILL.
+pub(crate) const STOP_NOTIFY_BOUND: Duration = Duration::from_secs(2);
+
+/// What the unit's stop timeout keeps beyond the runner's stop path (see
+/// [`STOP_NOTIFY_BOUND`]): time for process start-up, the state commit and the event
+/// appends.
+#[cfg(test)]
+const STOP_HEADROOM: Duration = Duration::from_secs(2);
+
 /// The stop reason an advance records when it stops at a safe point
 /// (50-13, R-2).
 pub(crate) const ADVANCE_STOP_REASON: &str =
@@ -13189,5 +13202,147 @@ mod tests {
     fn a_handoff_report_goes_to_stdout_on_refusal_and_stderr_when_it_passes() {
         assert_eq!(handoff_report_stream(true), ReportStream::Stdout);
         assert_eq!(handoff_report_stream(false), ReportStream::Stderr);
+    }
+
+    /// Runs the test `name` in a child whose `DEVFLOW_GATE_NOTIFY_CMD` appends the
+    /// hook's context as one line to a fresh marker and then runs `tail`, and returns
+    /// the marker's lines once the child passed. The variable is set on the child's
+    /// `Command` only.
+    fn notify_lines_from_a_child(name: &str, tail: &str) -> Vec<String> {
+        let scratch = tempfile::tempdir().unwrap();
+        let marker = scratch.path().join("marker");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1"])
+            .env(devflow_core::test_support::CHILD_TEST_ENV, name)
+            .env(
+                devflow_core::gates::GATE_NOTIFY_CMD_ENV,
+                format!(
+                    "printf '%s\\n' \"$DEVFLOW_GATE_CONTEXT\" >> '{}'{tail}",
+                    marker.display()
+                ),
+            )
+            .output()
+            .unwrap();
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        std::fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A state of `phase` at Code, saved stopped with `reason` and finished as given.
+    fn save_a_stopped_code_run(root: &Path, phase: PhaseId, reason: &str, finished: bool) {
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some(reason.to_string());
+        state.finished = finished;
+        workflow::save_state(&state).unwrap();
+    }
+
+    /// A run token on which the operator's stop has been requested.
+    fn a_stopped_token() -> StopToken {
+        let token = StopToken::for_run();
+        token.request_stop(StopSource::Socket);
+        token
+    }
+
+    /// The `notify_fired` events naming stop `stopped`.
+    fn stop_notifications(root: &Path) -> Vec<serde_json::Value> {
+        events_named(root, "notify_fired")
+            .into_iter()
+            .filter(|event| event["stop"] == "stopped")
+            .collect()
+    }
+
+    /// C4: a stop the gate wait recorded (`record_advance_stop`), which
+    /// `record_runner_stop` leaves as it is, still notifies once at the runner's exit.
+    #[test]
+    fn a_stop_recorded_at_a_safe_point_notifies_once_at_exit() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_stop_recorded_at_a_safe_point_notifies_once_at_exit";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert_eq!(
+                lines,
+                vec![format!("phase 5551 stopped at code: {ADVANCE_STOP_REASON}")]
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5551);
+        save_a_stopped_code_run(root, phase, ADVANCE_STOP_REASON, false);
+
+        let settled = settled_by_finish_or_stop(root, phase, &a_stopped_token());
+
+        assert!(matches!(settled, Some(Settled::Exit(STOPPED_EXIT_CODE))));
+        let fired = stop_notifications(root);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0]["stage"], "code", "{fired:?}");
+    }
+
+    /// Control: a finished run with a stop requested exits 0 and sends no stop
+    /// notification, since the finish wins.
+    #[test]
+    fn a_finished_run_sends_no_stop_notification() {
+        const NAME: &str = "pipeline_launch::tests::a_finished_run_sends_no_stop_notification";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(notify_lines_from_a_child(NAME, ""), Vec::<String>::new());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5552);
+        save_a_stopped_code_run(root, phase, ADVANCE_STOP_REASON, true);
+
+        let settled = settled_by_finish_or_stop(root, phase, &a_stopped_token());
+
+        assert!(matches!(settled, Some(Settled::Exit(0))));
+        assert!(events_named(root, "notify_fired").is_empty());
+    }
+
+    /// The hook's process start, its 100 ms poll and its group's reap, over a bound.
+    const HOOK_CANCEL_SLACK: Duration = Duration::from_millis(500);
+
+    /// C4: a stop notification whose hook never exits is cancelled at
+    /// [`STOP_NOTIFY_BOUND`], so the runner's exit is not held by it, and the
+    /// notification is still recorded.
+    #[test]
+    fn a_stop_notification_is_cancelled_at_its_bound() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_notification_is_cancelled_at_its_bound";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "; sleep 600");
+            assert_eq!(lines.len(), 1, "the hook started: {lines:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5553);
+        save_a_stopped_code_run(root, phase, ADVANCE_STOP_REASON, false);
+
+        let started = std::time::Instant::now();
+        let settled = settled_by_finish_or_stop(root, phase, &a_stopped_token());
+        let took = started.elapsed();
+
+        assert!(matches!(settled, Some(Settled::Exit(STOPPED_EXIT_CODE))));
+        assert_eq!(stop_notifications(root).len(), 1);
+        assert!(
+            took < STOP_NOTIFY_BOUND + HOOK_CANCEL_SLACK,
+            "the stop notification held the exit for {took:?}"
+        );
+    }
+
+    /// R3-M9: the runner's stop path (the agent's terminate wait, monitor's reader
+    /// drain wait, the stop notification) leaves STOP_HEADROOM of the unit's stop
+    /// timeout.
+    #[test]
+    fn the_stop_notification_fits_inside_the_units_stop_timeout() {
+        assert_eq!(STOP_HEADROOM, Duration::from_secs(2));
+        assert!(
+            devflow_core::agent::TERMINATE_VERIFY_WAIT * 2 + STOP_NOTIFY_BOUND + STOP_HEADROOM
+                <= crate::service::TIMEOUT_STOP_SEC
+        );
     }
 }
