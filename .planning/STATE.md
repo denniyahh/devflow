@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-05-PLAN.md
-last_updated: "2026-12-03T01:37:48.187Z"
+stopped_at: Completed 54.3-06-PLAN.md
+last_updated: "2026-12-03T01:57:46.512Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: eef1cf8f6db773225bb4ab46e66811535bc4ea7a
+state_head: ab2cbff46fa29f80f4dcd56267068702ad6f4568
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 142
+  completed_plans: 143
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 8 of 13
+Plan: 9 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1148,6 +1148,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-04: a followed launch's record whose state names a later launch is reported in its own line and code; a launch with no record and a later launch's state is superseded (exit 1)
 - [Phase 54.3]: 54.3-05: every e2e call that expects a stop goes through common::follow_to_a_stop (returns at once when the first code is not 75), so no assertion depends on a stop arriving inside one 8 s follow
 - [Phase 54.3]: 54.3-05: Plan 12's launch_id on workflow_finished is asserted as a 16-digit hex id and left out of supervisor_e2e's payload comparisons
+- [Phase 54.3]: 54.3-06: an answer on AskFixture with a queued question stops at that question's gate (exit 0) and is asserted directly, not via follow_to_a_stop
+- [Phase 54.3]: 54.3-06: suites passing with a bare success() on a following answer were adapted anyway (the plan's first truth wins over 'unchanged stays unchanged')
 
 ## Roadmap Evolution
 
@@ -1399,11 +1401,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P13 | 16min | 2 tasks | 5 files |
 | Phase 54.3 P04 | 30m | 3 tasks | 10 files |
 | Phase 54.3 P05 | 34m | 3 tasks | 14 files |
+| Phase 54.3 P06 | 18m | 2 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-03T01:37:44.523Z
-**Stopped at:** Completed 54.3-05-PLAN.md
+**Last session:** 2026-12-03T01:57:43.193Z
+**Stopped at:** Completed 54.3-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
