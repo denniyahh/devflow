@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
-status: executing
-stopped_at: Completed 54.3-09-PLAN.md
-last_updated: "2026-12-03T03:51:35.815Z"
+status: verifying
+stopped_at: Completed 54.3-10-PLAN.md
+last_updated: "2026-12-03T04:37:45.032Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: d858f8768f2f56d89a0b0ce1945aec6a78f67529
+state_head: 4737a2d1fc9eceeb4bf242c1dc77a8e6eaefb8a4
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 147
+  completed_plans: 148
   percent: 8
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
 Plan: 13 of 13
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
 
@@ -1158,6 +1158,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-08: only the Stopped and failed-resume hooks are cut at STOP_NOTIFY_BOUND (2 s); abort, refused relaunch and run ends keep NOTIFY_HOOK_TIMEOUT
 - [Phase 54.3]: 54.3-09: RejectRoute::Verification carries the on-disk gate kind; run_step arms the #389 mark only for a reject at a human_needed Validate gate, in the loop-back's one commit
 - [Phase 54.3]: 54.3-09: route d (stale after the sign-off reject's quick pass) is evaluated ahead of the failure counter and the cap and ambiguous gates, in either mode; the re-verify loop-back commit consumes the mark
+- [Phase 54.3]: 54.3-10: a check.sh all failure on the #407 triage_e2e flake is rerun alone and the full suite rerun on the same head; both results recorded, flake not fixed here
 
 ## Roadmap Evolution
 
@@ -1414,11 +1415,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P11 | 25m | 2 tasks | 7 files |
 | Phase 54.3 P08 | 42m | 3 tasks | 11 files |
 | Phase 54.3 P09 | 25m | 2 tasks | 6 files |
+| Phase 54.3 P10 | 45min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-03T03:51:32.464Z
-**Stopped at:** Completed 54.3-09-PLAN.md
+**Last session:** 2026-12-03T04:37:41.639Z
+**Stopped at:** Completed 54.3-10-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
