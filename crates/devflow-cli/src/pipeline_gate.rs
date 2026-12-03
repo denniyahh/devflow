@@ -953,7 +953,8 @@ pub(crate) fn run_gate_with_timeout(
 /// emit `gate_fired` carrying the opened gate's `gate_id` (R3-M2), run the notify hook (`notify_cmd` unless
 /// `DEVFLOW_GATE_NOTIFY_CMD` overrides it), then emit `notify_fired`. The
 /// hook run is bounded by [`gates::NOTIFY_HOOK_TIMEOUT`] and killed as soon as
-/// `cancel` answers `true`. The runner and the `__ask` server both call it.
+/// `cancel` answers `true`. Only the runner calls it: the `__ask` server
+/// records a question gate's `gate_fired` alone (D-12, #321).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fire_gate_notify_events(
     project_root: &Path,

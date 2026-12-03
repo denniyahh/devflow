@@ -497,15 +497,8 @@ fn triage_off_for_the_run_sends_no_request() {
 }
 
 #[test]
-fn an_escalated_question_fires_the_notify_hook() {
-    let scratch = tempfile::tempdir().expect("scratch dir");
-    let marker = scratch.path().join("notified");
+fn an_escalated_question_opens_its_gate_with_the_question() {
     let fixture = triage_fixture(&TriageToml::at(1.0));
-    let hook = format!(
-        "printf '%s' \"$DEVFLOW_GATE_CONTEXT\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
-        marker.display()
-    );
-    fixture.edit_state(|state| state.gate_notify_cmd = Some(hook));
     let fake = FakeJev::serve(vec![scoring_a(0.5)]);
     let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
@@ -516,11 +509,21 @@ fn an_escalated_question_fires_the_notify_hook() {
     );
 
     assert_eq!(gated_triage(&fixture)["outcome"], "escalated");
-    common::wait_for(|| marker.exists(), REPLY_WAIT, "the notify marker");
-    let notified = std::fs::read_to_string(&marker).expect("read the notify marker");
-    assert!(
-        notified.contains("How long should the budget be?"),
-        "the marker holds the question: {notified:?}"
+    let gate_id = fixture.wait_for_gate_id();
+    common::wait_for(
+        || !fixture.events_named("gate_fired").is_empty(),
+        REPLY_WAIT,
+        "the gate_fired line",
+    );
+    let fired = fixture.events_named("gate_fired");
+    assert_eq!(fired.len(), 1, "one gate_fired: {fired:#?}");
+    assert_eq!(fired[0]["gate_kind"], "question", "{fired:#?}");
+    assert_eq!(fired[0]["gate_id"], gate_id.as_str(), "{fired:#?}");
+    let asked = fixture.events_named("question_asked");
+    assert_eq!(asked[0]["gate_id"], gate_id.as_str(), "{asked:#?}");
+    assert_eq!(
+        asked[0]["question"], "How long should the budget be?",
+        "{asked:#?}"
     );
 }
 
