@@ -30,6 +30,7 @@ use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
 use devflow_core::{agents, events, verify};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The sandbox writable roots a worktree-hosted agent needs to commit: the
 /// main repo's common `.git/` (objects, refs) and the linked worktree's
@@ -396,11 +397,29 @@ pub(crate) fn base_ref_currency(project_root: &Path, base: &str) -> BaseRefCurre
     base_ref_currency_to(&mut std::io::stdout(), project_root, base)
 }
 
+/// How long the base-ref `git fetch` may run before it is killed and treated as a
+/// failed fetch (CONTEXT D-09 as amended, operator decision 3 of 54.3-REVIEWS.md
+/// round 2): the follow's bound does not cover the launch work before it, but that
+/// work must still end. The bound is generous so a healthy fetch over a slow link
+/// still lands; on expiry the existing fail-soft path runs (the warning, then the
+/// comparison against whatever the remote-tracking ref holds).
+pub(crate) const BASE_REF_FETCH_BOUND: Duration = Duration::from_secs(10);
+
 /// [`base_ref_currency`] with its operator output sent to `out`.
 fn base_ref_currency_to(
     out: &mut dyn std::io::Write,
     project_root: &Path,
     base: &str,
+) -> BaseRefCurrency {
+    base_ref_currency_within(out, project_root, base, BASE_REF_FETCH_BOUND)
+}
+
+/// [`base_ref_currency_to`] with the fetch bounded by `bound`.
+fn base_ref_currency_within(
+    out: &mut dyn std::io::Write,
+    project_root: &Path,
+    base: &str,
+    _bound: Duration,
 ) -> BaseRefCurrency {
     let remote_ref = format!("{ORIGIN}/{base}");
 
@@ -2834,6 +2853,70 @@ mod tests {
             BaseRefCurrency::Current,
             "a branch with a matching origin ref must not be Undeterminable"
         );
+    }
+
+    /// A repo whose `origin` never answers: git runs `core.sshCommand` through the
+    /// shell with the host and the remote command appended, so `sh -c 'sleep 30'
+    /// sleeper` swallows them and sleeps, and no network is touched.
+    fn never_answering_remote_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["config", "user.email", "t@e.st"]);
+        run_git(root, &["config", "user.name", "t"]);
+        run_git(root, &["config", "commit.gpgsign", "false"]);
+        run_git(root, &["config", "core.hooksPath", "/dev/null"]);
+        run_git(root, &["checkout", "-q", "-b", "develop"]);
+        std::fs::write(root.join("f.txt"), "1").unwrap();
+        run_git(root, &["add", "-A"]);
+        run_git(root, &["commit", "-q", "-m", "c1"]);
+        run_git(
+            root,
+            &["remote", "add", "origin", "ssh://devflow.invalid/never.git"],
+        );
+        run_git(
+            root,
+            &["config", "core.sshCommand", "sh -c 'sleep 30' sleeper"],
+        );
+        dir
+    }
+
+    #[test]
+    fn a_fetch_from_a_remote_that_never_answers_takes_the_fetch_failed_path() {
+        let dir = never_answering_remote_fixture();
+        let mut out = Vec::new();
+        let started = std::time::Instant::now();
+        let currency =
+            base_ref_currency_within(&mut out, dir.path(), "develop", Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the fetch outlived its bound: {elapsed:?}"
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("could not fetch"),
+            "the fetch-failed warning is missing: {out:?}"
+        );
+        assert_eq!(currency, BaseRefCurrency::Undeterminable);
+    }
+
+    /// Control for the bound: a fetch that answers within it still sees a remote
+    /// that moved.
+    #[test]
+    fn a_fetch_within_the_bound_still_sees_a_remote_that_moved() {
+        let (remote, local) = currency_fixture();
+        advance_remote(remote.path(), "f2.txt");
+        let mut out = Vec::new();
+        assert_eq!(
+            base_ref_currency_within(&mut out, local.path(), "develop", BASE_REF_FETCH_BOUND),
+            BaseRefCurrency::Behind { count: 1 }
+        );
+    }
+
+    #[test]
+    fn the_base_ref_fetch_bound_is_ten_seconds() {
+        assert_eq!(BASE_REF_FETCH_BOUND, Duration::from_secs(10));
     }
 
     /// The disposition half of the same contract: `Undeterminable` returns
