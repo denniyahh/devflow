@@ -2287,8 +2287,8 @@ fn state_notify_reads(files: &[(PathBuf, String)]) -> Vec<String> {
 }
 
 /// Comment-free `code` with every item under `#[cfg(test)]` blanked, from
-/// the attribute to the item's closing `}` (or its `;` when no body comes
-/// first), newlines kept so line numbers still match.
+/// the attribute to the item's end (see [`test_cfg_item_end`]), newlines
+/// kept so line numbers still match.
 fn blank_test_cfg_items(code: &str) -> String {
     const TEST_CFG: &str = "#[cfg(test)]";
     let mask = strip_string_literal_contents(code);
@@ -2297,14 +2297,7 @@ fn blank_test_cfg_items(code: &str) -> String {
     let mut from = 0;
     while let Some(offset) = code[from..].find(TEST_CFG) {
         let start = from + offset;
-        let after = start + TEST_CFG.len();
-        let end = match mask[after..].iter().position(|&b| b == b'{' || b == b';') {
-            Some(stop) if mask[after + stop] == b'{' => {
-                matching_close(mask, after + stop).unwrap_or(mask.len() - 1)
-            }
-            Some(stop) => after + stop,
-            None => mask.len() - 1,
-        };
+        let end = test_cfg_item_end(mask, start + TEST_CFG.len());
         for byte in &mut out[start..=end] {
             if *byte != b'\n' {
                 *byte = b' ';
@@ -2313,6 +2306,25 @@ fn blank_test_cfg_items(code: &str) -> String {
         from = end + 1;
     }
     String::from_utf8(out).expect("blanking ASCII-bounded spans keeps UTF-8")
+}
+
+/// The last byte of the item that starts at `after` in `mask`: the `}`
+/// closing its body, its `;`, or, for a struct field or struct-literal
+/// entry, its `,` or the byte before the `}` that closes the enclosing
+/// braces. Only brackets outside the item's own nesting end it.
+fn test_cfg_item_end(mask: &[u8], after: usize) -> usize {
+    let mut depth = 0_usize;
+    for (index, &byte) in mask.iter().enumerate().skip(after) {
+        match byte {
+            b'{' if depth == 0 => return matching_close(mask, index).unwrap_or(mask.len() - 1),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => return index - 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' | b';' if depth == 0 => return index,
+            _ => {}
+        }
+    }
+    mask.len() - 1
 }
 
 /// Each of `files` whose `mod` line in `lib_rs` is not directly preceded by a
@@ -2386,6 +2398,18 @@ fn the_notify_command_scan_finds_a_planted_read() {
         "#[cfg(test)]\nmod tests {{\n}}\nfn run(state: &State) {{\n{PLANTED_NOTIFY_READ}}}\n"
     );
     assert_eq!(scan(after_test_module), ["planted.rs:5"]);
+}
+
+/// A `#[cfg(test)]` struct field hides only that field: a read in the `impl`
+/// after the struct is still reported.
+#[test]
+fn the_notify_command_scan_reads_past_a_test_only_field() {
+    let scan = |text: String| state_notify_reads(&[(PathBuf::from("planted.rs"), text)]);
+    let after_test_field = format!(
+        "struct Watch {{\n    stop: bool,\n    #[cfg(test)]\n    x: u8,\n}}\n\
+         impl Watch {{\n    fn engage(state: &State) {{\n{PLANTED_NOTIFY_READ}    }}\n}}\n"
+    );
+    assert_eq!(scan(after_test_field), ["planted.rs:8"]);
 }
 
 /// The scan skips exactly [`NOTIFY_SCAN_TEST_ONLY_FILES`], and each is
