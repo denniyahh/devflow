@@ -266,8 +266,10 @@ fn triage_answers(fixture: &AskFixture) -> Vec<Value> {
         .collect()
 }
 
-/// Answer the question gate `gate_id` with `option`, asserting the command
-/// exited 0.
+/// Answer the question gate `gate_id` with `option`. `AskFixture` holds the
+/// runner lock with no runner behind it, so the answering call follows for its
+/// whole bound and exits 75 with the still-running line as its one stdout line
+/// (rule case 2, #376); the line never names the question it answered.
 fn answer_gate(fixture: &AskFixture, gate_id: &str, option: &str) {
     let output = fixture
         .devflow()
@@ -282,10 +284,10 @@ fn answer_gate(fixture: &AskFixture, gate_id: &str, option: &str) {
         ])
         .output()
         .expect("run devflow gate answer");
+    let line = common::the_still_running_line(&output, "1");
     assert!(
-        output.status.success(),
-        "devflow gate answer failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !line.contains(gate_id),
+        "the answering call reported the question it answered ({gate_id}): {line}"
     );
 }
 
