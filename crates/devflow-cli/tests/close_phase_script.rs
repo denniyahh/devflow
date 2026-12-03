@@ -395,6 +395,20 @@ fn pr_runs_the_cutter_for_the_phase_when_verification_passed() {
 }
 
 #[test]
+fn pr_reads_a_passed_status_from_a_report_larger_than_a_pipe_buffer() {
+    const PIPE_BUFFER_OVERRUN_BYTES: usize = 256 * 1024;
+    let body = "evidence line\n".repeat(PIPE_BUFFER_OVERRUN_BYTES / "evidence line\n".len());
+    let fixture = Fixture::new(&format!("passed\n---\n{body}"));
+    let out = fixture.run("pr");
+    let cutter_log = fixture.ctl_log("cutter.log");
+    assert!(
+        cutter_log.contains("--phase 7.1"),
+        "a large passed report still reaches the cutter: {}",
+        describe(&out)
+    );
+}
+
+#[test]
 fn pr_stops_on_a_skipped_commit_line_and_pushes_nothing() {
     let fixture = Fixture::new("passed");
     fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");

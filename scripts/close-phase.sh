@@ -72,7 +72,7 @@ init_context() {
 }
 
 state_get() {
-    sed -n "s/^$2=//p" "$STATE_DIR/$1" | head -n 1
+    sed -n "/^$2=/{s/^$2=//p;q;}" "$STATE_DIR/$1"
 }
 
 # Runs a command with output shown and appended to the step log; returns its exit code.
@@ -116,7 +116,7 @@ verification_path() {
 verification_status() {
     git show "$PHASE_BRANCH:$1" | awk '
         /^---[[:space:]]*$/ { fences++; next }
-        fences == 1 && /^status:/ { sub(/^status:[[:space:]]*/, ""); gsub(/["'"'"' \r]/, ""); print; exit }'
+        fences == 1 && !done && /^status:/ { sub(/^status:[[:space:]]*/, ""); gsub(/["'"'"' \r]/, ""); print; done = 1 }'
 }
 
 preflight_pr() {
@@ -179,7 +179,7 @@ cut_step() {
 
 remove_push_worktree() {
     local path="$REPO_ROOT/$PUSH_WORKTREE_REL"
-    if git worktree list --porcelain | grep -qxF "worktree $path"; then
+    if git worktree list --porcelain | grep -xF "worktree $path" >/dev/null; then
         git worktree remove --force "$path"
     fi
 }
@@ -210,14 +210,15 @@ push_pr_branch() {
 
 roadmap_field() {
     git show "$PHASE_BRANCH:.planning/ROADMAP.md" | awk -v heading="### Phase $PHASE:" -v want="$1" '
+        stop { next }
         index($0, heading) == 1 {
             found = 1
-            if (want == "name") { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }
+            if (want == "name") { sub(/^[^:]*:[[:space:]]*/, ""); print; stop = 1 }
             next
         }
-        found && /^### / { exit }
+        found && /^### / { stop = 1; next }
         found && want == "goal" && /^\*\*Goal(\*\*:|:\*\*)/ {
-            sub(/^\*\*Goal(\*\*:|:\*\*)[[:space:]]*/, ""); print; exit
+            sub(/^\*\*Goal(\*\*:|:\*\*)[[:space:]]*/, ""); print; stop = 1
         }'
 }
 
@@ -331,7 +332,7 @@ require_clean_merge() {
     out="$(git merge-tree --write-tree --name-only HEAD "$1")" || rc=$?
     [ "$rc" -eq 0 ] && return
     echo "close-phase: error: merging $2 into $WORKSPACE_BRANCH conflicts in:" >&2
-    printf '%s\n' "$out" | awk 'NR > 1 && NF == 0 { exit } NR > 1 { print "  " $0 }' >&2
+    printf '%s\n' "$out" | awk 'stop { next } NR > 1 && NF == 0 { stop = 1; next } NR > 1 { print "  " $0 }' >&2
     die "resolve the conflict yourself; HEAD is unchanged"
 }
 
