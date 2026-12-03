@@ -989,15 +989,6 @@ pub(crate) fn wait_out_a_stopping_unit(
     }
 }
 
-/// What `resume` prints once systemd-run started the runner's unit (D-01), plus the
-/// logout warning when lingering is off (D-04c).
-pub(crate) fn print_runner_launched(phase: PhaseId, headline: &str, unit: &str) {
-    println!("{headline} as user service {unit}");
-    println!("  status:     devflow status");
-    println!("  watch live: devflow logs --phase {phase} -f");
-    warn_if_lingering_is_off();
-}
-
 /// The logout warning `start` and `resume` print on stderr once systemd-run started
 /// the runner's unit, when lingering is off (D-04c). The launch itself is reported by
 /// the follow's one stdout line (#376, D-04, operator decision 4).

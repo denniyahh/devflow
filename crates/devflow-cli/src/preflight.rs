@@ -1048,6 +1048,9 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
 /// The Plan-stage report therefore prints to the operator's TERMINAL — which
 /// is what makes D-08's rehearsal useful — and the Code-stage report prints to
 /// the MONITOR LOG. Nobody should later "fix" a report they could not find.
+/// A `resume --agent` handoff captures the report instead, through
+/// [`generic_preflight_checks_reporting_to`], and prints it on stdout when the
+/// handoff is refused and on stderr when the resume launches and follows (#376).
 ///
 /// The signature is exactly `(&Path, &State) -> Result<(), String>` and must
 /// stay that way (D-09, T-35.1-14): a parameter surface is where a future
@@ -1181,7 +1184,6 @@ pub(crate) fn generic_preflight_checks_with(
     state: &State,
     driver: &dyn agents::AgentDriver,
 ) -> Result<(), String> {
-    let mut reasons = Vec::new();
     // D-07 (35.1-03) sits FIRST, and the position was chosen rather than
     // defaulted to, so the display cut of the gate context cannot elide it.
     //
@@ -1193,12 +1195,39 @@ pub(crate) fn generic_preflight_checks_with(
     //
     // Aggregated with `if let Err`, never `?` — see this function's CR-01 doc
     // comment above.
-    if let Err(reason) = preflight_unattended_launch_check(project_root, state) {
-        reasons.push(reason);
-    }
-    if let Err(reason) = preflight_interactivity_check_with(project_root, state, driver) {
-        reasons.push(reason);
-    }
+    aggregated(
+        preflight_unattended_launch_check(project_root, state),
+        preflight_interactivity_check_with(project_root, state, driver),
+    )
+}
+
+/// [`generic_preflight_checks`] with the unattended report written to `report`
+/// instead of stdout, so a `resume --agent` handoff can choose its stream (#376,
+/// D-04). The checks and their order are [`generic_preflight_checks_with`]'s.
+pub(crate) fn generic_preflight_checks_reporting_to(
+    project_root: &Path,
+    state: &State,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    aggregated(
+        unattended_launch_check_reporting_to(project_root, state, report),
+        preflight_interactivity_check_with(
+            project_root,
+            state,
+            agents::driver_for(state.agent).as_ref(),
+        ),
+    )
+}
+
+/// The generic checks' results joined in consequence order, unattended first (CR-01).
+fn aggregated(
+    unattended: Result<(), String>,
+    interactivity: Result<(), String>,
+) -> Result<(), String> {
+    let reasons: Vec<String> = [unattended, interactivity]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
     if reasons.is_empty() {
         Ok(())
     } else {

@@ -685,14 +685,12 @@ fn run() -> Result<(), CliError> {
             reviews,
             no_triage,
             project,
-        } => resume_with_fallback(
-            &project_root(project)?,
-            phase,
-            agent,
-            fallback_agent,
-            reviews,
-            no_triage,
-        ),
+        } => {
+            let root = project_root(project)?;
+            let follow =
+                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_triage)?;
+            follow_and_exit(&root, phase, follow)
+        }
         Command::Gate { action } => match action {
             GateCmd::List { all_roots, project } => gate_list(&project_root(project)?, all_roots),
             GateCmd::Approve {
