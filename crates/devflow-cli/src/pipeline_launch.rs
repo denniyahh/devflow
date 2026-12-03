@@ -26,8 +26,8 @@ use crate::pipeline_outcomes::{
     handle_rate_limited_outcome, handle_stage_failure, handle_validate_outcome, truncate_reason,
 };
 use crate::preflight::{
-    PreflightOutcome, agent_program, ensure_agent_binary, generic_preflight_checks,
-    print_fallback_notice_to, run_preflight, validate_fallback_agent, worktree_writable_roots,
+    PreflightOutcome, agent_program, ensure_agent_binary, print_fallback_notice_to, run_preflight,
+    validate_fallback_agent, worktree_writable_roots,
 };
 use devflow_core::config::capture_retention;
 use devflow_core::gates::{AwaitOutcome, ClaimedAnswer, CloseReport, GateAnswer, GateId, Gates};
@@ -2045,9 +2045,10 @@ fn hand_off_agent(
     state: &mut State,
     to: AgentKind,
     reason: HandoffReason,
+    report: &mut dyn std::io::Write,
 ) -> Result<HandoffOutcome, CliError> {
     let from = state.agent;
-    if let Some(refusal) = handoff_refusal(project_root, state, to) {
+    if let Some(refusal) = handoff_refusal(project_root, state, to, report) {
         return Ok(HandoffOutcome::Refused(refusal));
     }
 
@@ -2094,10 +2095,18 @@ fn hand_off_agent(
 /// naming `to`: the full generic preflight bundle, the target's binary and ask
 /// registration, then its driver's health. `None` when all pass. Reads `state` only, so
 /// a resume can judge a handoff at the stage it is about to launch before any write.
-fn handoff_refusal(project_root: &Path, state: &State, to: AgentKind) -> Option<HandoffRefusal> {
+/// The unattended report goes to `report` (#376: a resume picks its stream).
+fn handoff_refusal(
+    project_root: &Path,
+    state: &State,
+    to: AgentKind,
+    report: &mut dyn std::io::Write,
+) -> Option<HandoffRefusal> {
     let mut candidate = state.clone();
     candidate.agent = to;
-    if let Err(why) = generic_preflight_checks(project_root, &candidate) {
+    if let Err(why) =
+        crate::preflight::generic_preflight_checks_reporting_to(project_root, &candidate, report)
+    {
         return Some(HandoffRefusal::Preflight(why));
     }
     if let Err(err) = ensure_agent_binary(agent_program(to))
@@ -2120,10 +2129,24 @@ pub(crate) enum ReportStream {
     Stderr,
 }
 
-/// Where a resume writes the unattended report of a handoff it judged.
-#[allow(dead_code, reason = "RED stub")]
-fn handoff_report_stream(_refused: bool) -> ReportStream {
-    ReportStream::Stdout
+/// Where a resume writes the unattended report of a handoff it judged (R3-C5, D-04):
+/// stdout when the handoff is refused, as before #376, since the resume then follows
+/// nothing; stderr when it passes, so the follow's line is the only one on stdout.
+fn handoff_report_stream(refused: bool) -> ReportStream {
+    if refused {
+        ReportStream::Stdout
+    } else {
+        ReportStream::Stderr
+    }
+}
+
+/// Write a handoff's captured unattended `report` to [`handoff_report_stream`]'s pick.
+fn write_handoff_report(report: &[u8], refused: bool) {
+    use std::io::Write as _;
+    let _ = match handoff_report_stream(refused) {
+        ReportStream::Stdout => std::io::stdout().write_all(report),
+        ReportStream::Stderr => std::io::stderr().write_all(report),
+    };
 }
 
 /// The error a resume reports for a handoff to `requested` refused at `stage`, the
@@ -2167,7 +2190,13 @@ fn fail_over_on_rate_limit(
     to: AgentKind,
     reason: Option<String>,
 ) -> Result<Option<StageLaunch>, CliError> {
-    match hand_off_agent(project_root, state, to, HandoffReason::RateLimited)? {
+    match hand_off_agent(
+        project_root,
+        state,
+        to,
+        HandoffReason::RateLimited,
+        &mut std::io::stdout(),
+    )? {
         HandoffOutcome::HandedOff { from } => {
             #[cfg(test)]
             test_hold("after_failover_commit");
@@ -2217,7 +2246,7 @@ pub(crate) fn resume(
     phase: PhaseId,
     agent: Option<AgentKind>,
 ) -> Result<(), CliError> {
-    resume_with_fallback(project_root, phase, agent, None, false, false)
+    resume_with_fallback(project_root, phase, agent, None, false, false).map(|_| ())
 }
 
 /// Resume a rate-limited or infra-paused phase from its saved stage (review
@@ -2270,7 +2299,7 @@ pub(crate) fn resume_with_fallback(
     fallback_agent: Option<AgentKind>,
     reviews: bool,
     no_triage: bool,
-) -> Result<(), CliError> {
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, so it prints even when the resume then refuses.
     if let Some(warning) = devflow_core::config::external_verify_env_warning_now() {
         eprintln!("{warning}");
@@ -2323,18 +2352,24 @@ pub(crate) fn resume_with_fallback(
     // The stopped stage's capture is archived here, under the holder, as the runner's
     // stage start would: until then `logs -f` would read its exit file as the resumed
     // stage's.
+    // D-05, R2-C1: the follow watches the fresh launch `resume_loaded` committed, from
+    // a cursor taken before the launch.
+    let follow = crate::wait::WaitFrom::After {
+        cursor: crate::wait::LogCursor::at_end(project_root),
+        launch: state.launch_id.clone(),
+        answered: None,
+    };
     let launched =
         crate::preflight::ensure_agent_binary(crate::preflight::agent_program(state.agent))
             .and_then(|()| crate::preflight::ensure_ask_registration(state.agent))
             .and_then(|()| archive_prior_capture(&state, archived_stage))
             .map_err(|err| crate::service::LaunchError::Failed(err.to_string()))
             .and_then(|()| crate::service::launch_runner_unit(project_root, phase));
-    let headline = format!("resumed phase {phase} at its {} stage", state.stage);
     match launched {
-        Ok(unit) => {
+        Ok(_unit) => {
             drop(phase_holder);
-            crate::commands::print_runner_launched(phase, &headline, &unit);
-            Ok(())
+            crate::commands::warn_if_lingering_is_off();
+            Ok(Some(follow))
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(re_mark_stopped_after_failed_launch(
             &mut state,
@@ -2345,13 +2380,13 @@ pub(crate) fn resume_with_fallback(
         )),
         // 999.244: systemd-run was killed at its bound, so the manager may have accepted
         // the unit; the runner is read once under the holder, which it never takes.
-        Err(crate::service::LaunchError::Unknown { unit, why }) => {
+        Err(crate::service::LaunchError::Unknown { unit: _, why }) => {
             match crate::commands::read_timed_out_launch(project_root, phase) {
                 crate::commands::TimedOutLaunch::Live => {
                     drop(phase_holder);
-                    crate::commands::print_runner_launched(phase, &headline, &unit);
+                    crate::commands::warn_if_lingering_is_off();
                     crate::commands::print_timed_out_live_note(&why);
-                    Ok(())
+                    Ok(Some(follow))
                 }
                 crate::commands::TimedOutLaunch::NotLive => {
                     Err(re_mark_stopped_after_failed_launch(
@@ -2751,10 +2786,13 @@ fn resume_loaded(
     refuse_fallback_for_resume(&judged, agent, fallback_agent)?;
     refuse_recorded_canary_for_resume(&judged, agent)?;
     let handoff_to = agent.filter(|requested| *requested != state.agent);
-    if let Some(requested) = handoff_to
-        && let Some(refusal) = handoff_refusal(project_root, &judged, requested)
-    {
-        return Err(resume_handoff_refused(requested, judged.stage, refusal));
+    if let Some(requested) = handoff_to {
+        let mut report = Vec::new();
+        let refusal = handoff_refusal(project_root, &judged, requested, &mut report);
+        write_handoff_report(&report, refusal.is_some());
+        if let Some(refusal) = refusal {
+            return Err(resume_handoff_refused(requested, judged.stage, refusal));
+        }
     }
     // CR-03 (49-REVIEW.md): an exported (or emptied) notify command reaches
     // the chain this resume launches through the state file.
@@ -2784,13 +2822,20 @@ fn resume_loaded(
     if let Some(requested) = handoff_to {
         // The shared substitution (D-04): every check runs before anything is
         // mutated, so a refusal leaves the state byte-identical.
-        match hand_off_agent(
+        let mut report = Vec::new();
+        let handed = hand_off_agent(
             project_root,
             &mut state,
             requested,
             HandoffReason::ResumeAgent,
-        )? {
-            HandoffOutcome::HandedOff { from } => println!("handoff: {from} → {requested}"),
+            &mut report,
+        );
+        write_handoff_report(
+            &report,
+            !matches!(handed, Ok(HandoffOutcome::HandedOff { .. })),
+        );
+        match handed? {
+            HandoffOutcome::HandedOff { from } => eprintln!("handoff: {from} → {requested}"),
             HandoffOutcome::Refused(refusal) => {
                 return Err(resume_handoff_refused(requested, state.stage, refusal));
             }
@@ -2823,7 +2868,7 @@ fn resume_loaded(
     // resume leaves the gate as it found it.
     // The gate it closes is the halted stage's, so it reads the saved stage.
     for line in close_gates_for_resume(project_root, phase, saved_stage) {
-        println!("{line}");
+        eprintln!("{line}");
     }
     let mut cleared_pause = false;
     commit(&mut state, |s| {
@@ -2869,10 +2914,10 @@ fn resume_loaded(
             "pause_cleared",
             serde_json::json!({ "stage": state.stage.to_string(), "reason": "resume" }),
         );
-        println!("resume: phase {phase}'s pending pause was cleared");
+        eprintln!("resume: phase {phase}'s pending pause was cleared");
     }
     if reviews {
-        println!(
+        eprintln!(
             "resume: Plan reruns as a reviews pass (/gsd-plan-phase {phase} --reviews); the \
              --until plan cap still holds, so the run halts again after Plan"
         );
@@ -8641,6 +8686,7 @@ mod tests {
             &mut state,
             AgentKind::Claude,
             HandoffReason::RateLimited,
+            &mut std::io::stdout(),
         )
         .unwrap();
         assert_eq!(
@@ -8709,6 +8755,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
+            &mut std::io::stdout(),
         )
         .unwrap();
         assert_eq!(
