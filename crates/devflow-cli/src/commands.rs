@@ -4675,7 +4675,9 @@ fn answer_route_lines(
         GateAnswerKind::Reject => {
             let note = note.unwrap_or_default();
             let route = match reject_route(gate, canary_refusal, note) {
-                RejectRoute::Verification(step) => route_line(step.name(), step_phrase(&step)),
+                RejectRoute::Verification { step, .. } => {
+                    route_line(step.name(), step_phrase(&step))
+                }
                 RejectRoute::StatusLess(step) => status_less(&step),
                 RejectRoute::Refused(refusal) => refused(refusal.why),
             };

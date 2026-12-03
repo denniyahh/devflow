@@ -9171,6 +9171,7 @@ mod tests {
                 note.map(str::to_string),
                 None,
                 crate::pipeline_gate::LoopBackReason::GateResponse,
+                false,
             )
             .unwrap();
         }
@@ -9601,9 +9602,10 @@ mod tests {
             &mut copy,
             Stage::Validate,
             crate::pipeline_outcomes::Answer::Reject(
-                crate::pipeline_outcomes::RejectRoute::Verification(
-                    crate::pipeline_outcomes::Step::Quick("fix the gap".into()),
-                ),
+                crate::pipeline_outcomes::RejectRoute::Verification {
+                    step: crate::pipeline_outcomes::Step::Quick("fix the gap".into()),
+                    kind: Some(devflow_core::gates::GateKind::GapsFound),
+                },
             ),
             false,
         );
@@ -9721,9 +9723,10 @@ mod tests {
     /// A reject at a gaps Plan gate: run the gaps Plan pass again.
     fn gap_loop_reject() -> crate::pipeline_outcomes::Answer {
         crate::pipeline_outcomes::Answer::Reject(
-            crate::pipeline_outcomes::RejectRoute::Verification(
-                crate::pipeline_outcomes::Step::GapLoop,
-            ),
+            crate::pipeline_outcomes::RejectRoute::Verification {
+                step: crate::pipeline_outcomes::Step::GapLoop,
+                kind: Some(devflow_core::gates::GateKind::NoGapClosurePlan),
+            },
         )
     }
 

@@ -329,6 +329,12 @@ pub(crate) fn enter_stage(state: &mut State, from: Stage, to: Stage) {
     state.relaunch_note = None;
     // D-04: a reviews pass lives exactly as long as its Plan stage.
     state.reviews_pass = false;
+    // #389: the mark a human_needed Validate-gate reject's quick pass carries
+    // survives its move to Validate (and a resume's), and ends with any entry
+    // into Plan or into Code from elsewhere.
+    if to == Stage::Plan || (to == Stage::Code && from != Stage::Validate) {
+        state.validate_reject_quick_pass = false;
+    }
 }
 
 /// The stop reason a run records when its Validate passes (D-35).
@@ -531,10 +537,18 @@ pub(crate) fn loop_back_to_code(
     note: Option<String>,
     reverify_report: Option<ReverifyReport>,
     reason: LoopBackReason,
+    validate_reject_quick_pass: bool,
 ) -> Result<Option<StageLaunch>, CliError> {
     let from = state.stage;
-    let prompt =
-        prepare_loop_back_to_code(project_root, state, fix, note, reverify_report, reason)?;
+    let prompt = prepare_loop_back_to_code(
+        project_root,
+        state,
+        fix,
+        note,
+        reverify_report,
+        reason,
+        validate_reject_quick_pass,
+    )?;
     if pause_fired(state) {
         end_paused_run(project_root, state, from);
         return Ok(None);
@@ -555,6 +569,11 @@ pub(crate) fn loop_back_to_code(
 /// completed and clears the request, keeping the move to Code and the fix, so
 /// [`loop_back_to_code`] launches nothing and a resume relaunches the fix pass (see
 /// there for who meets this halt).
+///
+/// The same commit writes `validate_reject_quick_pass` (#389): `true` only for the
+/// quick pass of a reject at a `human_needed` Validate gate, `false` for every other
+/// loop-back, so the re-verify route consumes the mark in the commit that persists
+/// its move to Code.
 pub(crate) fn prepare_loop_back_to_code(
     project_root: &Path,
     state: &mut State,
@@ -562,6 +581,7 @@ pub(crate) fn prepare_loop_back_to_code(
     note: Option<String>,
     reverify_report: Option<ReverifyReport>,
     reason: LoopBackReason,
+    validate_reject_quick_pass: bool,
 ) -> Result<String, CliError> {
     // Only the re-verify pass quotes GSD, so only it keeps the report.
     let reverify_report = reverify_report.filter(|_| fix == FixType::StaleReverify);
@@ -578,6 +598,8 @@ pub(crate) fn prepare_loop_back_to_code(
         s.code_fix_note = note.clone();
         // D-32 part 1: GSD's words for the re-verify pass, in the same commit.
         s.code_fix_report = reverify_report.clone();
+        // #389: armed or consumed in the same commit.
+        s.validate_reject_quick_pass = validate_reject_quick_pass;
         // GATE-03: another fix route replaces a gap-closure pass, in the same
         // commit; a gaps-only loop-back continues it.
         if fix != FixType::GapsOnly {
@@ -3536,6 +3558,7 @@ mod tests {
             None,
             Some(stale_report()),
             LoopBackReason::ValidateFailure,
+            false,
         );
         let probe = crate::pipeline_launch::LAUNCH_PROBE
             .take()
@@ -3607,6 +3630,7 @@ mod tests {
             None,
             Some(stale_report()),
             LoopBackReason::ValidateFailure,
+            false,
         );
         let probe = crate::pipeline_launch::LAUNCH_PROBE
             .take()
@@ -3718,6 +3742,7 @@ mod tests {
             None,
             None,
             LoopBackReason::GateResponse,
+            false,
         )
         .unwrap();
 
@@ -3835,6 +3860,7 @@ mod tests {
             None,
             None,
             LoopBackReason::GateResponse,
+            false,
         )
         .unwrap();
         let looped = workflow::load_state(dir.path(), phase).unwrap();
