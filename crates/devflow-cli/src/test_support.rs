@@ -780,6 +780,33 @@ pub(crate) fn every_gate_kind() -> Vec<Option<devflow_core::gates::GateKind>> {
     all.into_iter().map(Some).chain([None]).collect()
 }
 
+/// Runs the test `name` in a child whose `DEVFLOW_GATE_NOTIFY_CMD` appends the
+/// hook's context as one line to a fresh marker and then runs `tail`, and returns
+/// the marker's lines once the child passed. The variable is set on the child's
+/// `Command` only.
+pub(crate) fn notify_lines_from_a_child(name: &str, tail: &str) -> Vec<String> {
+    let scratch = tempfile::tempdir().unwrap();
+    let marker = scratch.path().join("marker");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--test-threads=1"])
+        .env(devflow_core::test_support::CHILD_TEST_ENV, name)
+        .env(
+            devflow_core::gates::GATE_NOTIFY_CMD_ENV,
+            format!(
+                "printf '%s\\n' \"$DEVFLOW_GATE_CONTEXT\" >> '{}'{tail}",
+                marker.display()
+            ),
+        )
+        .output()
+        .unwrap();
+    devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+    std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

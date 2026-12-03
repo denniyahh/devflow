@@ -722,10 +722,17 @@ fn a_dry_run_writes_nothing() {
     assert_eq!(after.1, before.1, "dry run wrote a ref: {}", combined(&dry));
 
     let (real, _reaper) = start_phase(&home, root, &[]);
+    // Rule case 3 (#376): the real start follows its run to the Validate gate the
+    // succeeding fake agent reaches (exit 0, the gate line as its one stdout line).
+    let shown_real = combined(&real);
+    let (code, line) = common::follow_to_a_stop(&home, root, &PHASE.to_string(), real, None);
+    assert_eq!(
+        code, 0,
+        "control: a real start launches: {line}\n{shown_real}"
+    );
     assert!(
-        real.status.success(),
-        "control: a real start launches: {}",
-        combined(&real)
+        line.starts_with(&format!("phase {PHASE}: waiting at its validate gate — ")),
+        "control: a real start launches: {line}\n{shown_real}"
     );
     wait_for_settled(root);
     let started = repo_snapshot(root);

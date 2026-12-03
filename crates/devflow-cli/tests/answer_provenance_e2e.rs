@@ -42,11 +42,13 @@ fn answer_with(fixture: &AskFixture, configure: impl FnOnce(&mut Command)) -> (V
     ]);
     configure(&mut answer);
     let output = answer.output().expect("run devflow gate answer");
+    // AskFixture holds the runner lock with no runner, so the answering call
+    // follows for its whole bound and exits 75 (rule case 2, #376); its one
+    // line never names the question it answered.
+    let line = common::the_still_running_line(&output, "1");
     assert!(
-        output.status.success(),
-        "devflow gate answer failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        !line.contains(&gate_id),
+        "the answering call reported the question it answered ({gate_id}): {line}"
     );
 
     let reply = client

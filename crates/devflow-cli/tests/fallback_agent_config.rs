@@ -244,11 +244,21 @@ fn config_key_alone_is_persisted_in_the_run_state() {
     let path = format!("{}:{}", fake.path.display(), host_path.to_string_lossy());
     let output = run_start(&home, &root, phase, &path, &["--until", "plan"]);
 
-    assert_success(&output, "a key-only start");
+    // Rule case 2 (#376): the agent waits, so start follows its run to 75 with the
+    // still-running line as its only stdout line.
+    assert_eq!(
+        output.status.code(),
+        Some(common::STILL_RUNNING),
+        "a key-only start must launch and follow its run\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    common::the_still_running_line(&output, &phase.to_string());
+    // Plan 13: a real start writes the fallback note on stderr.
     assert!(
-        stdout(&output).contains("note: fallback agent codex set by devflow.toml (fallback_agent)"),
-        "the real start names the key as the source\nstdout: {}",
-        stdout(&output)
+        stderr(&output).contains("note: fallback agent codex set by devflow.toml (fallback_agent)"),
+        "the real start names the key as the source\nstderr: {}",
+        stderr(&output)
     );
     let saved: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&fs::read_to_string(&state_path).expect("start saved the state"))
