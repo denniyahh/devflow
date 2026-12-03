@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-12-PLAN.md
-last_updated: "2026-12-03T00:06:28.885Z"
+stopped_at: Completed 54.3-13-PLAN.md
+last_updated: "2026-12-03T00:27:13.247Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: 502313580b1124c4b5fbf3aea361b9db82d8118c
+state_head: 7a640601858d2fa2a11ab0c270ed9e10769ba248
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 139
+  completed_plans: 140
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 5 of 13
+Plan: 6 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1142,6 +1142,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-12: the no-record abort variant is a second function, abort_recorded; abort records abort_started then calls it
 - [Phase 54.3]: 54.3-12: wait's no-state branch holds every recorded end (not only an abort) while the runner still holds its lock
 - [Phase 54.3]: 54.3-12: launch_failure stores the launch error (why) through render_gate_context at 300 chars
+- [Phase 54.3]: 54.3-13: base-ref fetch bounded by BASE_REF_FETCH_BOUND (10 s), killed with its process group, expiry takes the fetch-failed path
+- [Phase 54.3]: 54.3-13: start's pre-follow lines go to stderr; pre_follow_out keeps a dry run's carried-failures warning, fallback notice and devflow.toml note on stdout
 
 ## Roadmap Evolution
 
@@ -1390,11 +1392,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P02 | 100m | 3 tasks | 4 files |
 | Phase 54.3 P03 | 37m | 3 tasks | 11 files |
 | Phase 54.3 P12 | 31m | 3 tasks | 8 files |
+| Phase 54.3 P13 | 16min | 2 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-03T00:06:25.441Z
-**Stopped at:** Completed 54.3-12-PLAN.md
+**Last session:** 2026-12-03T00:27:09.314Z
+**Stopped at:** Completed 54.3-13-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
