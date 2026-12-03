@@ -9,6 +9,8 @@ mod test_support;
 
 mod staleness;
 
+mod wait;
+
 mod preflight;
 
 mod pipeline_launch;
@@ -51,6 +53,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Begin the workflow for a phase: Plan → Code → Validate.
+    ///
+    /// It launches the run, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the launch) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line.
     Start {
         /// Phase number to work on.
         #[arg(long)]
@@ -86,10 +92,10 @@ enum Command {
         ///
         /// Persisted in the run state (`state-NN.json`) before the first
         /// runner launches, and checked here as far as launch can tell: it
-        /// must differ from `--agent`, its binary must be installed and its
-        /// driver healthy, and in `--mode auto` it must be `claude` or
-        /// `antigravity` (the unattended launch shape). The full preflight runs
-        /// again at the handoff itself.
+        /// must differ from `--agent`, its binary must be installed, it must
+        /// have a `devflow_ask` registration (claude, codex or pi) and its
+        /// driver must be healthy. The full preflight runs again at the handoff
+        /// itself.
         ///
         /// Overrides a `fallback_agent` key in `devflow.toml` when both are
         /// given. No environment variable selects it.
@@ -167,6 +173,10 @@ enum Command {
     /// relaunches its saved stage — it does NOT create a new branch/worktree
     /// or reset the workflow to Plan (review consensus #5); agent and mode
     /// come from the saved state.
+    ///
+    /// It relaunches the run, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the launch) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line.
     Resume {
         /// Phase to resume.
         #[arg(long)]
@@ -220,6 +230,16 @@ enum Command {
         /// Show the agent's stderr capture instead of stdout.
         #[arg(long)]
         stderr: bool,
+        /// Project root.
+        #[arg(default_value = ".")]
+        project: PathBuf,
+    },
+    /// Wait up to 8 s for the run's next stop point; exit 0 at a stop, 1 at a failure,
+    /// 75 while still running.
+    Wait {
+        /// Phase to wait on.
+        #[arg(long)]
+        phase: PhaseId,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -366,6 +386,10 @@ enum GateCmd {
         project: PathBuf,
     },
     /// Approve an open gate — the workflow advances.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line; the gate it answered is never reported back as the stop.
     Approve {
         /// Phase whose gate to approve.
         phase: PhaseId,
@@ -386,6 +410,10 @@ enum GateCmd {
     },
     /// Reject an open gate — the stage is fixed and relaunched. A rejection
     /// never ends the run, whatever its note says: use `gate abort` for that.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line; the gate it answered is never reported back as the stop.
     Reject {
         /// Phase whose gate to reject.
         phase: PhaseId,
@@ -426,6 +454,10 @@ enum GateCmd {
     /// Answer a question gate with one of the options it offers, or with free
     /// text. Approve and reject are refused on a question gate; abort still
     /// ends the run.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line; the gate it answered is never reported back as the stop.
     #[command(group(
         clap::ArgGroup::new("choice")
             .required(true)
@@ -499,6 +531,10 @@ pub(crate) enum CliError {
     Gate(#[from] devflow_core::gates::GateError),
     #[error("{0}")]
     Message(String),
+    /// An abort whose `abort_started` record could not be appended to the event log;
+    /// nothing was consumed, closed or cleared (#376, 54.3 R2-M4, R3-C4).
+    #[error("{0}")]
+    AbortNotRecorded(String),
 }
 
 /// `--version`'s text after the binary name: the package version, then the
@@ -564,6 +600,33 @@ fn main() {
     }
 }
 
+/// Follow `phase` from `from` with one `wait` and exit with its code, its line the last
+/// one on stdout (#376, D-09, D-03, D-04); `None` (a dry run, an abort) returns at once.
+/// The deadline is taken here, when the follow starts: [`wait::WAIT_BOUND`] covers the
+/// follow, not the launch or answer before it (CONTEXT D-09 as amended).
+fn follow_and_exit(
+    root: &std::path::Path,
+    phase: PhaseId,
+    from: Option<wait::WaitFrom>,
+) -> Result<(), CliError> {
+    let Some(from) = from else {
+        return Ok(());
+    };
+    let outcome = wait::wait(
+        root,
+        phase,
+        &from,
+        std::time::Instant::now() + wait::WAIT_BOUND,
+    );
+    println!("{}", outcome.line);
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    match outcome.code {
+        0 => Ok(()),
+        code => std::process::exit(code),
+    }
+}
+
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
     match cli.command {
@@ -581,8 +644,9 @@ fn run() -> Result<(), CliError> {
         } => {
             // Worktree is the default; `--no-worktree` is the only switch.
             let worktree = !no_worktree;
-            start(
-                &project_root(project)?,
+            let root = project_root(project)?;
+            let follow = start(
+                &root,
                 phase,
                 agent,
                 mode,
@@ -592,7 +656,8 @@ fn run() -> Result<(), CliError> {
                 reviews,
                 commands::FallbackSource::FlagOrConfig(fallback_agent),
                 no_triage,
-            )
+            )?;
+            follow_and_exit(&root, phase, follow)
         }
         Command::Runner { project, phase } => {
             match pipeline_launch::run_runner(&project_root(project)?, phase)? {
@@ -640,14 +705,12 @@ fn run() -> Result<(), CliError> {
             reviews,
             no_triage,
             project,
-        } => resume_with_fallback(
-            &project_root(project)?,
-            phase,
-            agent,
-            fallback_agent,
-            reviews,
-            no_triage,
-        ),
+        } => {
+            let root = project_root(project)?;
+            let follow =
+                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_triage)?;
+            follow_and_exit(&root, phase, follow)
+        }
         Command::Gate { action } => match action {
             GateCmd::List { all_roots, project } => gate_list(&project_root(project)?, all_roots),
             GateCmd::Approve {
@@ -656,28 +719,30 @@ fn run() -> Result<(), CliError> {
                 note,
                 gate_id,
                 project,
-            } => gate_respond(
-                &project_root(project)?,
-                phase,
-                stage,
-                GateAnswerKind::Approve,
-                note,
-                gate_id,
-            ),
+            } => {
+                let root = project_root(project)?;
+                let follow =
+                    gate_respond(&root, phase, stage, GateAnswerKind::Approve, note, gate_id)?;
+                follow_and_exit(&root, phase, follow)
+            }
             GateCmd::Reject {
                 phase,
                 stage,
                 note,
                 gate_id,
                 project,
-            } => gate_respond(
-                &project_root(project)?,
-                phase,
-                stage,
-                GateAnswerKind::Reject,
-                Some(note),
-                gate_id,
-            ),
+            } => {
+                let root = project_root(project)?;
+                let follow = gate_respond(
+                    &root,
+                    phase,
+                    stage,
+                    GateAnswerKind::Reject,
+                    Some(note),
+                    gate_id,
+                )?;
+                follow_and_exit(&root, phase, follow)
+            }
             GateCmd::Abort {
                 phase,
                 stage,
@@ -691,7 +756,8 @@ fn run() -> Result<(), CliError> {
                 GateAnswerKind::Abort,
                 note,
                 gate_id,
-            ),
+            )
+            .map(|_| ()),
             GateCmd::Answer {
                 phase,
                 stage,
@@ -699,13 +765,17 @@ fn run() -> Result<(), CliError> {
                 option,
                 text,
                 project,
-            } => commands::gate_answer(
-                &project_root(project)?,
-                phase,
-                stage,
-                &gate_id,
-                &answer_choice(option, text)?,
-            ),
+            } => {
+                let root = project_root(project)?;
+                let follow = commands::gate_answer(
+                    &root,
+                    phase,
+                    stage,
+                    &gate_id,
+                    &answer_choice(option, text)?,
+                )?;
+                follow_and_exit(&root, phase, follow)
+            }
             GateCmd::Show {
                 phase,
                 stage,
@@ -723,6 +793,9 @@ fn run() -> Result<(), CliError> {
             stderr,
             project,
         } => logs(&project_root(project)?, phase, follow, stderr),
+        Command::Wait { phase, project } => {
+            follow_and_exit(&project_root(project)?, phase, Some(wait::WaitFrom::Now))
+        }
         Command::History { phase, project } => history_cmd(&project_root(project)?, phase),
         Command::Ledger {
             action:

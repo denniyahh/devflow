@@ -86,7 +86,7 @@ environment variables, not config file fields:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DEVFLOW_GATE_NOTIFY_CMD` | unset | Shell command fired when a gate is written (e.g. an `ntfy.sh`/desktop-notification call). Saved per run by `start`/`resume`/`advance`; empty turns it off for the run (see OPERATIONS.md) |
+| `DEVFLOW_GATE_NOTIFY_CMD` | unset | Shell command fired once at every stop point `devflow wait` reports: a gate or question, a run's end, a stop, a failure stop or an abort (e.g. an `ntfy.sh`/desktop-notification call). Read only from the environment of the runner that `start`/`resume` launch, never from a file: a resume without it runs without notification, and a state file's `gate_notify_cmd` is ignored; empty turns it off (see OPERATIONS.md) |
 | `DEVFLOW_GATE_TIMEOUT_SECS` | 259200 (3 days) | How long a supervisor waits at a gate, registered as its waiter and holding no lock. Not a deadline for answering — the gate file never expires. Past the timeout the run ends at that gate, and `devflow resume` reruns the stage and asks again, setting any unused answer aside |
 | `DEVFLOW_GATE_MAX_UNATTENDED_AGE_SECS` | 259200 (3 days) | Age threshold `devflow gate sweep` uses to call a gate abandoned. Held equal to `DEVFLOW_GATE_TIMEOUT_SECS`, never shorter |
 | `DEVFLOW_CAPTURE_RETENTION` | 5 | Override capture generations retained per phase |

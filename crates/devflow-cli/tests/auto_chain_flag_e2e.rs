@@ -4,8 +4,10 @@
 //! `checkpoint_handling` only auto-approves an ordinary `gate="blocking"`
 //! checkpoint when `.planning/config.json` reads
 //! `workflow._auto_chain_active: true`. This suite proves the whole mechanism
-//! on one real path: a `Stage::Code`, `Mode::Auto`, pipe-owning (stream) launch
-//! by the real `devflow __runner` binary, started directly over a saved state.
+//! on real paths: a `Stage::Code`, `Mode::Auto` launch by the real
+//! `devflow __runner` binary, started directly over a saved state, on the
+//! pipe-owning (stream) shape for claude and on the capture shape for pi and
+//! codex (54.3, #393): every launch shape engages the guard.
 //!
 //! **The load-bearing measurement is the CHILD's own reading of the config
 //! file while it runs**, written to a file outside the repository. Reading the
@@ -127,16 +129,63 @@ fn observer_body(obs_path: &Path) -> String {
     format!(
         "if [ \"$1\" = \"--version\" ]; then echo \"2.1.220 (Claude Code)\"; exit 0; fi\n\
          IFS= read -r turn\n\
-         line=$(grep '\"_auto_chain_active\"' .planning/config.json 2>/dev/null | head -n1)\n\
+         {observe}\
+         printf '%s\\n' '{SUCCESS_RESULT_LINE}'\n\
+         exit 0",
+        observe = observation_lines(obs_path)
+    )
+}
+
+/// The shell lines that record, in `obs_path`, the value of
+/// `workflow._auto_chain_active` in the config file the calling process sees.
+fn observation_lines(obs_path: &Path) -> String {
+    format!(
+        "line=$(grep '\"_auto_chain_active\"' .planning/config.json 2>/dev/null | head -n1)\n\
          if [ -z \"$line\" ]; then\n\
          \x20 printf 'MISSING' > '{obs}'\n\
          else\n\
          \x20 printf '%s' \"$line\" | sed 's/.*: *//; s/[,[:space:]]*$//' > '{obs}'\n\
-         fi\n\
-         printf '%s\\n' '{SUCCESS_RESULT_LINE}'\n\
-         exit 0",
+         fi\n",
         obs = obs_path.display()
     )
+}
+
+/// The body of a fake capture-shape agent (pi or codex): it answers
+/// `--version`, answers pi's health probe (`pi auth check` reads `ready`, as
+/// `PiDriver::health` requires) and `pi list`, then records its observation
+/// like [`observer_body`] and prints `result`. It reads no stdin: a capture
+/// launch passes the prompt as argv.
+fn capture_observer_body(obs_path: &Path, result: &str) -> String {
+    format!(
+        "case \"$1\" in\n\
+         \x20 --version) echo \"0.0.0-fake\"; exit 0 ;;\n\
+         \x20 auth) printf '%s\\n' '{{\"status\":\"ready\"}}'; exit 0 ;;\n\
+         \x20 list) exit 0 ;;\n\
+         esac\n\
+         {observe}\
+         {result}\n\
+         exit 0",
+        observe = observation_lines(obs_path)
+    )
+}
+
+/// pi's result: a `DEVFLOW_RESULT` line on stdout.
+const PI_RESULT: &str = r#"printf '%s\n' 'DEVFLOW_RESULT: {"status":"success"}'"#;
+
+/// The fake agent directory for `agent`: the stream-shape claude observer, or
+/// a capture-shape observer named for pi or codex.
+fn observer_bin(agent: AgentKind, obs_path: &Path) -> common::FakeBin {
+    match agent {
+        AgentKind::Claude => common::fake_bin_dir(&observer_body(obs_path)),
+        AgentKind::Pi => {
+            common::fake_bin_dir_for("pi", &capture_observer_body(obs_path, PI_RESULT))
+        }
+        AgentKind::Codex => common::fake_bin_dir_for(
+            "codex",
+            &capture_observer_body(obs_path, common::CODEX_SUCCESS_EVENTS),
+        ),
+        other => panic!("no observer fake for {other}"),
+    }
 }
 
 /// A fake `claude` the runner finds on its PATH but cannot execute: its
@@ -161,6 +210,7 @@ struct Fixture {
     _aux: tempfile::TempDir,
     root: PathBuf,
     phase: PhaseId,
+    agent: AgentKind,
     config: PathBuf,
     observation: PathBuf,
     /// Every `devflow` child's `HOME` and cache. Declared last so it drops
@@ -170,9 +220,9 @@ struct Fixture {
 
 impl Fixture {
     /// Build a Code-stage repo whose persisted state is ready for a
-    /// `__runner` run in `mode`, with the config flag seeded to
+    /// `__runner` run by `agent` in `mode`, with the config flag seeded to
     /// `flag_before`.
-    fn new(mode: Mode, flag_before: bool) -> Self {
+    fn new(mode: Mode, flag_before: bool, agent: AgentKind) -> Self {
         let repo = tempfile::tempdir().unwrap();
         let aux = tempfile::tempdir().unwrap();
         // The binary canonicalizes `--project`, so the fixture must too or the
@@ -201,7 +251,7 @@ impl Fixture {
         git(&root, &["add", &plan]);
         git(&root, &["commit", "-q", "-m", "plan"]);
 
-        let mut state = State::new(phase, AgentKind::Claude, mode, root.clone());
+        let mut state = State::new(phase, agent, mode, root.clone());
         state.stage = Stage::Code;
         // Halt at the Code→Validate boundary instead of launching another
         // agent: `transition`'s `stop_until == Some(from)` branch stops
@@ -220,6 +270,7 @@ impl Fixture {
             _aux: aux,
             root,
             phase,
+            agent,
             config,
             observation,
             home: common::HermeticHome::new(),
@@ -228,7 +279,7 @@ impl Fixture {
 
     /// The REAL binary's hidden `__runner` subcommand over the saved state, with
     /// `agent_bin` first on its PATH so the Code agent it launches is that dir's
-    /// fake `claude`.
+    /// fake agent.
     fn runner_command(&self, agent_bin: &common::FakeBin) -> Command {
         let existing = std::env::var_os("PATH").unwrap_or_default();
         let mut command = common::hermetic_devflow(&self.home);
@@ -253,7 +304,7 @@ impl Fixture {
     /// [`RUNNER_EXIT_WAIT`], for the runner to exit. A runner still running then
     /// fails the test with its stderr and the run's events.
     fn run_observer(&self) -> std::process::ExitStatus {
-        let agent_bin = common::fake_bin_dir(&observer_body(&self.observation));
+        let agent_bin = observer_bin(self.agent, &self.observation);
         let stderr = self._aux.path().join("runner.stderr");
         let mut runner = RunnerChild(
             self.runner_command(&agent_bin)
@@ -312,7 +363,7 @@ impl Fixture {
 /// the flag is clear again once that runner returns.
 #[test]
 fn auto_mode_code_stage_child_observes_the_flag_set() {
-    let fixture = Fixture::new(Mode::Auto, false);
+    let fixture = Fixture::new(Mode::Auto, false, AgentKind::Claude);
     let _run_reaper =
         common::LaunchedRunReaper::for_home(&fixture.home, &fixture.root, fixture.phase);
 
@@ -348,7 +399,7 @@ fn auto_mode_code_stage_child_observes_the_flag_set() {
 /// tracked file.
 #[test]
 fn supervise_mode_code_stage_child_observes_the_flag_clear() {
-    let fixture = Fixture::new(Mode::Supervise, false);
+    let fixture = Fixture::new(Mode::Supervise, false, AgentKind::Claude);
     let _run_reaper =
         common::LaunchedRunReaper::for_home(&fixture.home, &fixture.root, fixture.phase);
     let before = fs::read(&fixture.config).unwrap();
@@ -383,7 +434,7 @@ fn supervise_mode_code_stage_child_observes_the_flag_clear() {
 /// never ran at all.
 #[test]
 fn guard_clears_the_flag_when_the_supervised_child_fails() {
-    let fixture = Fixture::new(Mode::Auto, true);
+    let fixture = Fixture::new(Mode::Auto, true, AgentKind::Claude);
     let _run_reaper =
         common::LaunchedRunReaper::for_home(&fixture.home, &fixture.root, fixture.phase);
     let agent_bin = common::fake_bin_dir("");
@@ -428,5 +479,63 @@ fn guard_clears_the_flag_when_the_supervised_child_fails() {
         "false",
         "the guard's Drop must clear the flag on the error exit path too, not \
          only on the path that reaches advance()"
+    );
+}
+
+/// The capture shape's positive arm (54.3, #393): a pi Code stage, launched on
+/// the capture shape, sees the chain flag SET while it runs, and the flag is
+/// clear once the runner returns.
+#[test]
+fn auto_mode_capture_code_stage_child_observes_the_flag_set() {
+    assert_capture_stage_observes_the_flag_set(AgentKind::Pi);
+}
+
+/// The same as [`auto_mode_capture_code_stage_child_observes_the_flag_set`]
+/// with codex, the other capture-shape agent an unattended run accepts.
+#[test]
+fn auto_mode_codex_capture_code_stage_child_observes_the_flag_set() {
+    assert_capture_stage_observes_the_flag_set(AgentKind::Codex);
+}
+
+/// An auto-mode Code stage by `agent` (a capture-shape agent) runs with the
+/// flag set and leaves it clear.
+fn assert_capture_stage_observes_the_flag_set(agent: AgentKind) {
+    let fixture = Fixture::new(Mode::Auto, false, agent);
+    let _run_reaper =
+        common::LaunchedRunReaper::for_home(&fixture.home, &fixture.root, fixture.phase);
+
+    let status = fixture.run_observer();
+    assert!(status.success(), "runner exited {status:?}");
+
+    assert_eq!(
+        fixture.child_observed(),
+        "true",
+        "a {agent} Code stage on the capture shape must see \
+         workflow._auto_chain_active set WHILE it runs"
+    );
+    assert_eq!(
+        fixture.flag_now(),
+        "false",
+        "the guard must clear the flag when the {agent} stage returns"
+    );
+}
+
+/// NEGATIVE CONTROL for the capture arm: the pi fixture in `Mode::Supervise`.
+/// It must observe the flag clear, disagreeing with
+/// [`auto_mode_capture_code_stage_child_observes_the_flag_set`], or neither
+/// observation means anything.
+#[test]
+fn supervise_mode_capture_code_stage_child_observes_the_flag_clear() {
+    let fixture = Fixture::new(Mode::Supervise, false, AgentKind::Pi);
+    let _run_reaper =
+        common::LaunchedRunReaper::for_home(&fixture.home, &fixture.root, fixture.phase);
+
+    let status = fixture.run_observer();
+    assert!(status.success(), "runner exited {status:?}");
+
+    assert_eq!(
+        fixture.child_observed(),
+        "false",
+        "a supervised pi Code stage must see the flag clear while it runs"
     );
 }

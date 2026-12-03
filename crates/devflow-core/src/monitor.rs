@@ -307,12 +307,8 @@ pub fn idle_timeout_setting_for(agent: AgentKind) -> IdleTimeoutSetting {
 ///
 /// `spawn_stage_agent` (the runner's agent, either shape) and
 /// `run_stream_canary` (the delivery canary) strip it from the agent they
-/// spawn directly. The runner itself keeps the variable for the gates it
-/// fires; a gate's entry write reloads the run's state file, so an on-disk edit
-/// of `gate_notify_cmd` made after the advance loaded its copy is the command
-/// the gate fires (`gate_entry_fires_a_notify_cmd_edited_after_the_advance_loaded`),
-/// and an edit made while the gate waits survives its resolution
-/// (`gate_resolution_keeps_a_notify_cmd_edited_during_the_wait`).
+/// spawn directly. The runner itself keeps the variable for the hooks it
+/// runs; no hook command is read from the state file (#321, D-12).
 pub(crate) fn strip_notify_env(child_cmd: &mut std::process::Command) {
     child_cmd.env_remove(crate::gates::GATE_NOTIFY_CMD_ENV);
     // A runner unit's notify socket is systemd's (D-04a): no child is meant to report

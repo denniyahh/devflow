@@ -19,7 +19,7 @@ use crate::pipeline_launch::single_active_phase;
 use crate::pipeline_outcomes::render_gate_context;
 use crate::preflight::{
     agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
-    print_fallback_notice, validate_fallback_agent,
+    print_fallback_notice_to, validate_fallback_agent,
 };
 use crate::staleness::{enforce_build_staleness, run_git_stdout};
 use devflow_core::agent;
@@ -228,6 +228,7 @@ pub(crate) fn ensure_base_is_a_local_branch(
 ///    Validate (operator decision, 2026-11-11). A stopped run that did not
 ///    finish still carries its total.
 pub(crate) fn fresh_state_carrying_phase_failures(
+    out: &mut dyn std::io::Write,
     project_root: &Path,
     phase: PhaseId,
     agent: AgentKind,
@@ -237,10 +238,25 @@ pub(crate) fn fresh_state_carrying_phase_failures(
     let loaded = workflow::load_state(project_root, phase);
     let (carried, warning) = carried_phase_failures(phase, loaded);
     state.phase_validate_failures = carried;
+    // 54.3 R2-C1: each start is its own launch.
+    state.launch_id = Some(devflow_core::liveness::new_launch_id());
     if let Some(warning) = warning {
-        println!("{warning}");
+        let _ = writeln!(out, "{warning}");
     }
     state
+}
+
+/// The stream for the lines `start` writes before its dry-run branch (the
+/// carried-failures warning, the fallback notice and its devflow.toml note), chosen
+/// once (D-04 as confirmed by operator decision 4, R3-C5): stdout for a dry run, whose
+/// output is unchanged because it does not follow, and stderr for a start that
+/// launches, whose stdout is left to the follow's one line.
+fn pre_follow_out(dry_run: bool) -> Box<dyn std::io::Write> {
+    if dry_run {
+        Box::new(std::io::stdout())
+    } else {
+        Box::new(std::io::stderr())
+    }
 }
 
 /// The three-way carry-forward decision, split from its I/O so each case can
@@ -333,7 +349,7 @@ pub(crate) fn start(
     reviews: bool,
     fallback: FallbackSource,
     no_triage: bool,
-) -> Result<(), CliError> {
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, before any other output, a refusal or the dry-run
     // return. The detached supervisor that reads the value has no foreground.
     if let Some(warning) = config::external_verify_env_warning_now() {
@@ -343,15 +359,11 @@ pub(crate) fn start(
     // 999.78/A-11: NOT a bare `State::new`. See
     // `fresh_state_carrying_phase_failures` for why one field survives a
     // forced restart and every other counter does not.
-    let mut state = fresh_state_carrying_phase_failures(project_root, phase, agent, mode);
+    let mut out = pre_follow_out(dry_run);
+    let mut state =
+        fresh_state_carrying_phase_failures(&mut *out, project_root, phase, agent, mode);
     state.stop_until = until;
     state.reviews_pass = reviews;
-    // Persist the operator's gate notify hook for the processes that outlive
-    // this one (monitor chain, rate-limit resume), on the same "before
-    // `create_run_state`" idiom. Captured here rather than in `State::new`
-    // so constructing a state never reads the environment (49-REVIEW.md
-    // WR-01); `resume` and `advance` apply the same rule (CR-03).
-    state.gate_notify_cmd = devflow_core::gates::apply_notify_env(state.gate_notify_cmd.take());
 
     // R-3: `devflow.toml`'s `fallback_agent` key, combined with the flag: the
     // flag wins when given, the key applies when it is absent. Resolved
@@ -388,11 +400,12 @@ pub(crate) fn start(
             }
         })?;
         state.fallback_agent = Some(fallback);
-        print_fallback_notice(fallback, state.agent);
+        print_fallback_notice_to(&mut *out, fallback, state.agent);
         // A standing default is never a silent one: name the key when it alone
         // supplied the fallback.
         if from_config {
-            println!(
+            let _ = writeln!(
+                out,
                 "note: fallback agent {fallback} set by devflow.toml (fallback_agent) — pass \
                  --fallback-agent to choose another"
             );
@@ -407,7 +420,7 @@ pub(crate) fn start(
     state.triage_off = no_triage;
 
     if dry_run {
-        return start_dry_run(project_root, &state);
+        return start_dry_run(project_root, &state).map(|()| None);
     }
 
     // D-03: no launch without an answering user manager, and no fallback launch.
@@ -426,9 +439,11 @@ pub(crate) fn start(
     let mut created = reserved.created;
     #[cfg(test)]
     crate::pipeline_launch::launch_test_hold("holder_claimed");
+    // D-05, R2-C1: the follow watches this launch, by the id the fresh state carries.
+    let launch = state.launch_id.clone();
     let result = start_reserved(project_root, state, worktree, &mut created);
     crate::pipeline_launch::abandon_reservation(project_root, phase, created);
-    let mode = result?;
+    result?;
     // #258 (D-11): the state as `create_run_state` wrote it, read back from disk, so a
     // timed-out launch can tell a run that progressed from one that never ran.
     let written = workflow::load_state(project_root, phase)
@@ -438,15 +453,18 @@ pub(crate) fn start(
     // logged a launch and wrote no state is not read as one that never ran.
     let launched_before =
         devflow_core::events::last_event_of_kind_for_phase(project_root, phase, "stage_launched");
+    // D-05, M2: the follow reads from here, before the launch, so a stop the runner
+    // reaches before the follow starts is still reported.
+    let follow = crate::wait::WaitFrom::After {
+        cursor: crate::wait::LogCursor::at_end(project_root),
+        launch,
+        answered: None,
+    };
     match crate::service::launch_runner_unit(project_root, phase) {
-        Ok(unit) => {
+        Ok(_unit) => {
             drop(phase_holder);
-            print_runner_launched(
-                phase,
-                &format!("started phase {phase} in {mode} mode"),
-                &unit,
-            );
-            Ok(())
+            warn_if_lingering_is_off();
+            Ok(Some(follow))
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(clear_after_failed_launch(
             project_root,
@@ -457,17 +475,13 @@ pub(crate) fn start(
         // 999.244: systemd-run was killed at its bound, so the manager may have accepted
         // the unit. The runner takes only its runner lock, never the phase holder, so it
         // is read once under the holder, as the guards read it (D-07a).
-        Err(crate::service::LaunchError::Unknown { unit, why }) => {
+        Err(crate::service::LaunchError::Unknown { unit: _, why }) => {
             match read_timed_out_launch(project_root, phase) {
                 TimedOutLaunch::Live => {
                     drop(phase_holder);
-                    print_runner_launched(
-                        phase,
-                        &format!("started phase {phase} in {mode} mode"),
-                        &unit,
-                    );
+                    warn_if_lingering_is_off();
                     print_timed_out_live_note(&why);
-                    Ok(())
+                    Ok(Some(follow))
                 }
                 TimedOutLaunch::NotLive => Err(not_live_after_timed_out_launch(
                     project_root,
@@ -695,7 +709,7 @@ pub(crate) fn read_timed_out_launch(project_root: &Path, phase: PhaseId) -> Time
 
 /// The note `start` and `resume` print on stderr when the launch timed out but the
 /// runner is live. Written to the stream, not through `eprintln!`, as
-/// [`crate::preflight::print_fallback_notice`] is, so a test's child shows it.
+/// [`crate::preflight::print_fallback_notice_to`] is, so a test's child shows it.
 pub(crate) fn print_timed_out_live_note(why: &str) {
     use std::io::Write as _;
     let _ = writeln!(
@@ -969,12 +983,10 @@ pub(crate) fn wait_out_a_stopping_unit(
     }
 }
 
-/// What `start` and `resume` print once systemd-run started the runner's unit (D-01),
-/// plus the logout warning when lingering is off (D-04c).
-pub(crate) fn print_runner_launched(phase: PhaseId, headline: &str, unit: &str) {
-    println!("{headline} as user service {unit}");
-    println!("  status:     devflow status");
-    println!("  watch live: devflow logs --phase {phase} -f");
+/// The logout warning `start` and `resume` print on stderr once systemd-run started
+/// the runner's unit, when lingering is off (D-04c). The launch itself is reported by
+/// the follow's one stdout line (#376, D-04, operator decision 4).
+pub(crate) fn warn_if_lingering_is_off() {
     match crate::service::lingering_enabled() {
         Ok(true) => {}
         Ok(false) => eprintln!(
@@ -999,8 +1011,8 @@ fn start_reserved(
     mut state: State,
     worktree: bool,
     created: &mut bool,
-) -> Result<Mode, CliError> {
-    let (phase, agent, mode) = (state.phase, state.agent, state.mode);
+) -> Result<(), CliError> {
+    let (phase, agent) = (state.phase, state.agent);
     set_aside_leftover_gates(project_root, phase, &mut std::io::stderr());
 
     // 14-CR-05: fail on a missing agent binary BEFORE any branch/worktree is
@@ -1031,7 +1043,7 @@ fn start_reserved(
             config::BaseBranchSource::ConfigFile => "devflow.toml (base_branch)",
             config::BaseBranchSource::Default => "built-in default",
         };
-        println!(
+        eprintln!(
             "note: base branch is `{base}` (from {source}) — phase worktrees fork from it \
              and phase work merges back into it (D-01, 45-CONTEXT.md)"
         );
@@ -1097,7 +1109,7 @@ fn start_reserved(
     if driver.interactivity_mode(Stage::Plan) == agents::InteractivityMode::RequiresExistingArtifact
         && !phase_artifact_on_base(project_root, phase, "-PLAN.md", base)
     {
-        println!(
+        eprintln!(
             "warning: phase {phase} has no PLAN.md on `{base}` — headless {} \
              planning is untested and may need input; pre-writing plans is safer",
             driver.name()
@@ -1116,7 +1128,7 @@ fn start_reserved(
 
     if worktree {
         let wt = ensure_phase_worktree(project_root, phase, base)?;
-        println!(
+        eprintln!(
             "created worktree: {} (branch {FEATURE_PREFIX}phase-{padded})",
             wt.display(),
             padded = phase.padded(),
@@ -1137,7 +1149,7 @@ fn start_reserved(
             return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
         }
         let branch = git.feature_start(phase)?;
-        println!("created feature branch: {branch}");
+        eprintln!("created feature branch: {branch}");
     }
     // #285 (D-13): a warning, never a refusal, after every refusal above so a refused start
     // prints none, and read from the tree the run forks from the base: its worktree, or the
@@ -1245,7 +1257,7 @@ fn start_reserved(
     crate::pipeline_outcomes::record_gsd_runtime(project_root, phase);
     // 52-27 (pi S3): `--until validate` halts nothing in v4, so say so once.
     if state.stop_until == Some(Stage::Validate) {
-        println!("{UNTIL_VALIDATE_NOTICE}");
+        eprintln!("{UNTIL_VALIDATE_NOTICE}");
         events::emit(
             project_root,
             phase,
@@ -1253,7 +1265,7 @@ fn start_reserved(
             serde_json::json!({ "until": Stage::Validate.to_string() }),
         );
     }
-    Ok(mode)
+    Ok(())
 }
 
 /// Whether `start` must find the phase's CONTEXT.md on the base before launching `driver`:
@@ -2629,7 +2641,8 @@ pub(crate) enum RunnerLiveness {
 /// the user manager answers ([`crate::service::manager_available`]), then the phase's
 /// unit. An Absent manager prints the runner-lock-only note and reads no unit;
 /// Unreachable and Failed are errors. Only [`RunnerLiveness::Live`] is a live-run refusal (D-12 as
-/// corrected): a stopping unit is waited on, never refused before the wait.
+/// corrected): a stopping unit is waited on, never refused before the wait. Each of the
+/// two systemctl calls gets its own [`crate::service::SYSTEMCTL_CALL_BOUND`] (R2-C5).
 ///
 /// # Errors
 /// The lock could not be probed, or the unit's state could not be read: text naming
@@ -2638,46 +2651,224 @@ pub(crate) fn runner_liveness(
     project_root: &Path,
     phase: PhaseId,
 ) -> Result<RunnerLiveness, String> {
+    let (liveness, note) = runner_liveness_within(project_root, phase, &mut || {
+        Some(crate::service::SYSTEMCTL_CALL_BOUND)
+    });
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    liveness.map_err(LivenessError::into_text)
+}
+
+/// Why [`runner_liveness_within`] gave no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LivenessError {
+    /// A systemctl call ran out of time, or no time was left to make it: the manager
+    /// did not answer, which is not an answer that it failed (R2-C5).
+    OutOfTime(String),
+    /// The lock could not be probed, or the manager or the unit answered with an error.
+    Failed(String),
+}
+
+impl LivenessError {
+    /// The description either way.
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            LivenessError::OutOfTime(text) | LivenessError::Failed(text) => text,
+        }
+    }
+}
+
+/// [`runner_liveness`]'s quiet core: `next_bound` answers the bound of each systemctl
+/// call before it is made (`None`: no time is left, [`LivenessError::OutOfTime`]), and
+/// the Absent-manager note is returned beside the answer instead of printed.
+pub(crate) fn runner_liveness_within(
+    project_root: &Path,
+    phase: PhaseId,
+    next_bound: &mut dyn FnMut() -> Option<std::time::Duration>,
+) -> (Result<RunnerLiveness, LivenessError>, Option<String>) {
+    use crate::service::{ManagerProbeError, UnitStateError};
     let lock = liveness::runner_lock_path(project_root, phase);
     match liveness::probe(&lock) {
         Err(error) => {
-            return Err(format!(
-                "its runner lock {} could not be probed ({error})",
-                lock.display()
-            ));
+            return (
+                Err(LivenessError::Failed(format!(
+                    "its runner lock {} could not be probed ({error})",
+                    lock.display()
+                ))),
+                None,
+            );
         }
         Ok(liveness::Held::Live) => {
             let pid = liveness::live_holder(&lock)
                 .ok()
                 .flatten()
                 .map(|(pid, _)| pid);
-            return Ok(RunnerLiveness::Live { pid });
+            return (Ok(RunnerLiveness::Live { pid }), None);
         }
         Ok(liveness::Held::Abandoned | liveness::Held::Missing) => {}
     }
+    let out_of_time =
+        || LivenessError::OutOfTime("no time was left to ask the systemd user manager".to_string());
     // D-03, agy-2: with no manager there is no unit to read; only positive evidence
     // of that (Absent) lets the lock answer alone, and the verb says so.
-    match crate::service::manager_available() {
+    let Some(bound) = next_bound() else {
+        return (Err(out_of_time()), None);
+    };
+    match crate::service::manager_available_within(bound) {
         Ok(_) => {}
-        Err(unavailable) if unavailable.kind == crate::service::ManagerUnavailableKind::Absent => {
-            eprintln!("{}", unavailable.describe(phase));
-            return Ok(RunnerLiveness::NotLive);
+        Err(ManagerProbeError::Unavailable(unavailable))
+            if unavailable.kind == crate::service::ManagerUnavailableKind::Absent =>
+        {
+            return (
+                Ok(RunnerLiveness::NotLive),
+                Some(unavailable.describe(phase)),
+            );
         }
-        Err(unavailable) => return Err(unavailable.describe(phase)),
+        Err(ManagerProbeError::Unavailable(unavailable)) => {
+            return (
+                Err(LivenessError::Failed(unavailable.describe(phase))),
+                None,
+            );
+        }
+        Err(ManagerProbeError::TimedOut(unavailable)) => {
+            return (
+                Err(LivenessError::OutOfTime(unavailable.describe(phase))),
+                None,
+            );
+        }
     }
-    let unit = crate::service::unit_name(project_root, phase)
-        .map_err(|error| format!("its unit name could not be derived ({error})"))?;
-    let state = crate::service::unit_active_state(&unit, crate::service::SYSTEMCTL_CALL_BOUND)
-        .map_err(|why| format!("the systemd user manager could not read unit {unit}: {why}"))?;
-    Ok(match state.as_str() {
-        "inactive" | "failed" => RunnerLiveness::NotLive,
-        _ => RunnerLiveness::Stopping { unit, state },
-    })
+    let unit = match crate::service::unit_name(project_root, phase) {
+        Ok(unit) => unit,
+        Err(error) => {
+            return (
+                Err(LivenessError::Failed(format!(
+                    "its unit name could not be derived ({error})"
+                ))),
+                None,
+            );
+        }
+    };
+    let Some(bound) = next_bound() else {
+        return (Err(out_of_time()), None);
+    };
+    let unread =
+        |why: String| format!("the systemd user manager could not read unit {unit}: {why}");
+    let state = match crate::service::unit_active_state_within(&unit, bound) {
+        Ok(state) => state,
+        Err(UnitStateError::TimedOut(why)) => {
+            return (Err(LivenessError::OutOfTime(unread(why))), None);
+        }
+        Err(UnitStateError::Failed(why)) => {
+            return (Err(LivenessError::Failed(unread(why))), None);
+        }
+    };
+    (
+        Ok(match state.as_str() {
+            "inactive" | "failed" => RunnerLiveness::NotLive,
+            _ => RunnerLiveness::Stopping { unit, state },
+        }),
+        None,
+    )
 }
 
 /// ` (pid N)` for a runner whose record reads, else nothing.
 fn runner_pid_note(pid: Option<u32>) -> String {
     pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default()
+}
+
+/// The gate a live run with `gate_pending` waits at, as its gate file reads (D-11).
+/// Named apart from [`OpenGate`], the gate directory's listing entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingGate {
+    /// The gate file reads: its stage, its recorded kind and its id.
+    Read {
+        /// The stage whose gate file this is.
+        stage: Stage,
+        /// The gate's recorded kind; `None` for a kindless file.
+        kind: Option<GateKind>,
+        /// The gate's id as its file records it.
+        gate_id: String,
+    },
+    /// A gate file exists and does not read, so no answer can be written to it.
+    Unreadable,
+    /// The state records the gate and its file is not written yet.
+    NotWritten,
+    /// No stage is known, so no gate file can be looked up.
+    StageUnknown,
+}
+
+/// The gate `phase` waits at, read from its gate file at `stage` (D-11).
+pub(crate) fn read_pending_gate(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+) -> PendingGate {
+    let Some(stage) = stage else {
+        return PendingGate::StageUnknown;
+    };
+    match crate::pipeline_gate::read_gate_file(project_root, phase, stage) {
+        Some(gate) => PendingGate::Read {
+            stage,
+            kind: gate.gate_kind,
+            gate_id: gate.gate_id,
+        },
+        None if Gates::gate_path(project_root, phase, stage).exists() => PendingGate::Unreadable,
+        None => PendingGate::NotWritten,
+    }
+}
+
+/// D-11, D-15: the answers `gate` accepts and the ways to end the run, each a command
+/// that names the gate's stage and id, so it answers that gate and no other. The verbs
+/// come from the routers the answer verbs enforce; the gate's context is never printed.
+pub(crate) fn gate_answer_clause(gate: &PendingGate, phase: PhaseId) -> String {
+    use crate::pipeline_outcomes::{
+        ApproveRoute, RejectRoute, approve_route_by_kind, reject_route_by_kind, unread_evidence,
+    };
+    let stop = format!("`devflow stop --phase {phase}`");
+    let (stage, kind, gate_id) = match gate {
+        PendingGate::Read {
+            stage,
+            kind,
+            gate_id,
+        } => (stage, *kind, gate_id),
+        PendingGate::Unreadable => {
+            return format!(
+                "its gate file could not be read, so no answer can be written to it; end it \
+                 with {stop}"
+            );
+        }
+        PendingGate::NotWritten => {
+            return format!(
+                "its gate is still opening and takes no answer yet; end it with {stop}"
+            );
+        }
+        PendingGate::StageUnknown => {
+            return format!(
+                "its stage could not be read, so its gate cannot be named; end it with {stop}"
+            );
+        }
+    };
+    let target = format!("{phase} --stage {stage} --gate-id {gate_id}");
+    let mut answers = Vec::new();
+    if !matches!(
+        approve_route_by_kind(kind, None, unread_evidence),
+        ApproveRoute::Refused(_)
+    ) {
+        answers.push(format!("`devflow gate approve {target}`"));
+    }
+    if !matches!(
+        reject_route_by_kind(kind, None, "<reason>"),
+        RejectRoute::Refused(_)
+    ) {
+        answers.push(format!("`devflow gate reject {target} --note <reason>`"));
+    }
+    let end = format!("end it with `devflow gate abort {target}` or {stop}");
+    if answers.is_empty() {
+        end
+    } else {
+        format!("answer it with {}; {end}", answers.join(" or "))
+    }
 }
 
 /// D-09: a phase's run as `status` and `logs -f` name it, one word and the verb that
@@ -2693,6 +2884,9 @@ pub(crate) enum RunStatus {
         stage: Option<Stage>,
         /// Whether the state records a gate the runner is waiting on.
         gate_pending: bool,
+        /// The gate the runner waits at, read from its file (D-11); `None` when no gate
+        /// is pending.
+        gate: Option<PendingGate>,
         /// The question gate open at the state's stage, which the `__ask` server opens
         /// with `gate_pending` false (F12); `None` with no state or no question.
         question: Option<GateId>,
@@ -2759,26 +2953,26 @@ impl RunStatus {
             RunStatus::Live {
                 pid,
                 stage,
-                gate_pending: true,
+                gate: Some(gate),
                 ..
             } => format!(
-                "{word}{runner}, waiting at its {stage} gate — answer it with `devflow gate \
-                 approve {phase}` or `devflow gate reject {phase} --note <reason>`; end it with \
-                 {stop}",
+                "{word}{runner}, waiting at its {stage} gate — {clause}",
                 runner = runner_note(*pid),
                 stage = stage.map_or_else(|| "pending".to_string(), |stage| stage.to_string()),
+                clause = gate_answer_clause(gate, phase),
             ),
+            // `run_status` reads a question only at the state's stage, so a question is
+            // never carried without one.
             RunStatus::Live {
                 pid,
-                stage,
+                stage: Some(stage),
                 question: Some(gate_id),
                 ..
             } => format!(
                 "{word}{runner}, waiting at its {stage} question gate {gate_id} — answer it with \
                  `{answer}`; end it with {stop}",
                 runner = runner_note(*pid),
-                stage = stage.map_or_else(|| "pending".to_string(), |stage| stage.to_string()),
-                answer = question_answer_line(phase, gate_id),
+                answer = question_answer_line(phase, *stage, gate_id),
             ),
             RunStatus::Live { pid, stage, .. } => format!(
                 "{word}{runner}{at} — watch it with `devflow logs --phase {phase} -f`; end it \
@@ -2840,7 +3034,7 @@ fn runner_note(pid: Option<u32>) -> String {
 /// its recorded delivery canary refuses the agent, as `resume` judges it
 /// ([`recorded_canary_refusal`](crate::pipeline_launch::recorded_canary_refusal)), since
 /// only a handoff clears that canary.
-fn resume_verb(state: &State) -> String {
+pub(crate) fn resume_verb(state: &State) -> String {
     let phase = state.phase;
     if crate::pipeline_launch::recorded_canary_refusal(state).is_some() {
         format!("devflow resume --phase {phase} --agent <other>")
@@ -2864,10 +3058,13 @@ pub(crate) fn run_status(
     match runner_liveness(project_root, phase) {
         Err(why) => return Some(RunStatus::Error(why)),
         Ok(RunnerLiveness::Live { pid }) => {
+            let gate_pending = loaded.is_some_and(|state| state.gate_pending);
+            let stage = loaded.map(|state| state.stage);
             return Some(RunStatus::Live {
                 pid,
-                stage: loaded.map(|state| state.stage),
-                gate_pending: loaded.is_some_and(|state| state.gate_pending),
+                stage,
+                gate_pending,
+                gate: gate_pending.then(|| read_pending_gate(project_root, phase, stage)),
                 question: loaded.and_then(|state| open_question_of(project_root, state)),
             });
         }
@@ -3691,7 +3888,7 @@ fn status_state_lines(
     if let Some(gate_id) = &question {
         lines.push(format!(
             "  answer: {}",
-            question_answer_line(state.phase, gate_id)
+            question_answer_line(state.phase, state.stage, gate_id)
         ));
     }
     lines.push(format!(
@@ -3824,8 +4021,8 @@ fn banner_answer_lines(project_root: &Path, gate: &OpenGate) -> String {
             Ok(Some(question)) => {
                 let ids: Vec<&str> = question.options.iter().map(|o| o.id.as_str()).collect();
                 format!(
-                    "  answer:  devflow gate answer {phase} --gate-id {} (--option <{}> | --text \
-                     <answer>)\n",
+                    "  answer:  devflow gate answer {phase} --stage {stage} --gate-id {} \
+                     (--option <{}> | --text <answer>)\n",
                     gate.gate_id,
                     ids.join("|")
                 )
@@ -4084,6 +4281,11 @@ impl GateAnswerKind {
 /// stage's open gate in this command's one [`Gates::list_open`] read. The id is
 /// fixed here and only re-checked afterwards, so a decision about one gate cannot
 /// land on the next (D-04).
+///
+/// #376 (D-09, D-04): an approval or rejection prints nothing and returns the follow of
+/// the run's launch from a cursor taken before the answer, naming the gate it answered,
+/// so that gate is never reported back as the stop. An abort prints its report and
+/// follows nothing.
 pub(crate) fn gate_respond(
     project_root: &Path,
     phase: PhaseId,
@@ -4091,16 +4293,43 @@ pub(crate) fn gate_respond(
     kind: GateAnswerKind,
     note: Option<String>,
     observed_gate_id: Option<String>,
-) -> Result<(), CliError> {
-    let report = gate_respond_report(project_root, phase, stage, kind, note, observed_gate_id)?;
-    print!("{report}");
-    Ok(())
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+    let (cursor, launch) = follow_start(project_root, phase);
+    let (report, answered) = gate_respond_answered_by(
+        project_root,
+        phase,
+        stage,
+        kind,
+        note,
+        observed_gate_id,
+        answerer(),
+    )?;
+    if kind == GateAnswerKind::Abort {
+        print!("{report}");
+        return Ok(None);
+    }
+    Ok(Some(crate::wait::WaitFrom::After {
+        cursor,
+        launch,
+        answered: Some(answered),
+    }))
 }
 
-/// [`gate_respond`]'s work, returning what it prints. An answer the supervisor's
-/// own answer screen would refuse is refused here, before anything is written
-/// (D-10, one refusal predicate); a written answer's report names the route
-/// it runs, from the routers (D-45 rule 2).
+/// Where an answer verb's follow starts (D-05, M2): the event log's end and the run's
+/// current launch, read before the answer is written.
+fn follow_start(project_root: &Path, phase: PhaseId) -> (crate::wait::LogCursor, Option<String>) {
+    let cursor = crate::wait::LogCursor::at_end(project_root);
+    let launch = workflow::load_state(project_root, phase)
+        .ok()
+        .and_then(|state| state.launch_id);
+    (cursor, launch)
+}
+
+/// [`gate_respond`]'s work, returning its report: an abort prints it; an approval or a
+/// rejection follows instead (#376). An answer the supervisor's own answer screen would
+/// refuse is refused here, before anything is written (D-10, one refusal predicate); a
+/// written answer's report names the route it runs, from the routers (D-45 rule 2).
+#[cfg(test)]
 pub(crate) fn gate_respond_report(
     project_root: &Path,
     phase: PhaseId,
@@ -4122,6 +4351,7 @@ pub(crate) fn gate_respond_report(
 
 /// [`gate_respond_report`] answering as `answerer`, the resolver's result: a
 /// refused answerer is returned before anything is written.
+#[cfg(test)]
 fn gate_respond_report_by(
     project_root: &Path,
     phase: PhaseId,
@@ -4131,6 +4361,31 @@ fn gate_respond_report_by(
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
 ) -> Result<String, CliError> {
+    gate_respond_answered_by(
+        project_root,
+        phase,
+        stage,
+        kind,
+        note,
+        observed_gate_id,
+        answerer,
+    )
+    .map(|(report, _)| report)
+}
+
+/// [`gate_respond`]'s work as `answerer`, returning its report and the id of the gate
+/// it answered. An answer the supervisor's own answer screen would refuse is refused
+/// here, before anything is written (D-10); a refused answerer is returned before
+/// anything is written.
+fn gate_respond_answered_by(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+    kind: GateAnswerKind,
+    note: Option<String>,
+    observed_gate_id: Option<String>,
+    answerer: Result<String, CliError>,
+) -> Result<(String, GateId), CliError> {
     // A malformed id is refused before anything is read, so it can never name a
     // path (T-50.1-42).
     let given_gate_id = observed_gate_id.as_deref().map(GateId::parse).transpose()?;
@@ -4165,8 +4420,8 @@ fn gate_respond_report_by(
         // A question gate's refusal names the exact line that answers it (D-10).
         let applies = if gate.gate_kind == Some(GateKind::Question) {
             format!(
-                "`{}` or `devflow gate abort {phase} --gate-id {observed}`",
-                question_answer_line(phase, &observed)
+                "`{}` or `devflow gate abort {phase} --stage {stage} --gate-id {observed}`",
+                question_answer_line(phase, stage, &observed)
             )
         } else {
             refusal.applies.to_string()
@@ -4214,26 +4469,37 @@ fn gate_respond_report_by(
         report.push_str(&line);
         report.push('\n');
     }
-    Ok(report)
+    Ok((report, observed))
 }
 
 /// Answer the question gate `gate_id` names with `choice`: an offered option or
-/// free text (D-10).
+/// free text (D-10). #376 (D-09, D-04): prints nothing and returns the follow of the
+/// run's launch from a cursor taken before the answer, naming the question's gate.
 pub(crate) fn gate_answer(
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
     gate_id: &str,
     choice: &QuestionChoice,
-) -> Result<(), CliError> {
-    let report = gate_answer_report(project_root, phase, stage, gate_id, choice)?;
-    print!("{report}");
-    Ok(())
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+    let answered = GateId::parse(gate_id)?;
+    let (cursor, launch) = follow_start(project_root, phase);
+    gate_answer_report(project_root, phase, stage, gate_id, choice)?;
+    Ok(Some(crate::wait::WaitFrom::After {
+        cursor,
+        launch,
+        answered: Some(answered),
+    }))
 }
 
-/// The command that answers the question gate `gate_id` at `phase`.
-fn question_answer_line(phase: PhaseId, gate_id: &GateId) -> String {
-    format!("devflow gate answer {phase} --gate-id {gate_id} (--option <id> | --text <answer>)")
+/// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
+/// the stage because the handler resolves the stage before it matches the id, and
+/// refuses a phase with several open gates and no `--stage` (R3-M5).
+pub(crate) fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateId) -> String {
+    format!(
+        "devflow gate answer {phase} --stage {stage} --gate-id {gate_id} (--option <id> | \
+         --text <answer>)"
+    )
 }
 
 /// [`gate_answer`]'s work, returning what it prints. The checks run in
@@ -4409,7 +4675,9 @@ fn answer_route_lines(
         GateAnswerKind::Reject => {
             let note = note.unwrap_or_default();
             let route = match reject_route(gate, canary_refusal, note) {
-                RejectRoute::Verification(step) => route_line(step.name(), step_phrase(&step)),
+                RejectRoute::Verification { step, .. } => {
+                    route_line(step.name(), step_phrase(&step))
+                }
                 RejectRoute::StatusLess(step) => status_less(&step),
                 RejectRoute::Refused(refusal) => refused(refusal.why),
             };
@@ -4997,12 +5265,14 @@ pub(crate) fn pause_report(project_root: &Path, phase: PhaseId) -> Result<String
                 }
             }
             // D-05 (OQ3): no boundary sits between a gate and the stage it leads to, so a
-            // run waiting at one is refused naming approve, reject and stop.
+            // run waiting at one is refused naming the answers its gate accepts and stop
+            // (D-11: the same clause `status` renders).
             if s.gate_pending {
                 let line = RunStatus::Live {
                     pid,
                     stage: Some(s.stage),
                     gate_pending: true,
+                    gate: Some(read_pending_gate(project_root, phase, Some(s.stage))),
                     question: None,
                 }
                 .line(phase);
@@ -5806,9 +6076,12 @@ fn overridable_answer(
              answer to override; nothing was written"
         )));
     }
-    let answer_with = match &entry.gate_id {
-        Some(gate_id) => format!("`devflow gate answer {phase} --gate-id {gate_id}`"),
-        None => format!("`devflow gate answer {phase}` (see `devflow gate list`)"),
+    let answer_with = match (&entry.gate_id, &entry.stage) {
+        (Some(gate_id), Some(stage)) => {
+            format!("`devflow gate answer {phase} --stage {stage} --gate-id {gate_id}`")
+        }
+        (Some(gate_id), None) => format!("`devflow gate answer {phase} --gate-id {gate_id}`"),
+        (None, _) => format!("`devflow gate answer {phase}` (see `devflow gate list`)"),
     };
     Err(CliError::Message(format!(
         "question {question_id} is still open, so there is no answer to override; nothing was \
@@ -7580,6 +7853,43 @@ mod tests {
     use devflow_core::gates::WaiterRegistration;
     use devflow_core::test_support::{gate_answer_files, with_answer_before_publish};
 
+    /// 54.3 R2-C1: each `start` state is its own launch: two fresh states for one phase,
+    /// built back to back (whole-second `started_at` cannot tell them apart), carry
+    /// different 16-hex-digit launch ids.
+    #[test]
+    fn each_fresh_state_carries_a_new_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5431));
+        let first = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
+        let second = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
+        let (first_id, second_id) = (
+            first.launch_id.expect("a fresh state carries a launch id"),
+            second.launch_id.expect("a fresh state carries a launch id"),
+        );
+        assert_ne!(first_id, second_id, "two starts share no launch id");
+        for id in [&first_id, &second_id] {
+            assert!(
+                id.len() == 16
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{id}"
+            );
+        }
+    }
+
     /// A phase-54 log with one question triage decided and one it escalated
     /// that the operator has not answered.
     fn write_triaged_and_escalated_questions(root: &Path) {
@@ -7809,7 +8119,10 @@ mod tests {
         assert_refused_unwritten(
             |root| override_as_op(root, "q-escalated", &option("drop")),
             |_| {},
-            &["still open", "devflow gate answer 54 --gate-id g-2"],
+            &[
+                "still open",
+                "devflow gate answer 54 --stage code --gate-id g-2",
+            ],
         );
     }
 
@@ -8978,9 +9291,18 @@ mod tests {
 
         let hold = liveness::claim_runner_lock(root, phase).expect("hold the runner lock");
         row("held", &loaded(&|_| {}), "live", &[&stop, &logs]);
-        let gate = format!("`devflow gate approve {phase}`");
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Code,
+            GateKind::StageFailure,
+            "code failed",
+        )
+        .unwrap();
+        let gate = format!("`devflow gate approve {phase} --stage code --gate-id ");
         let at_gate = loaded(&|state| state.gate_pending = true);
         row("held at a gate", &at_gate, "live", &[&gate, &stop]);
+        Gates::close(root, phase, Stage::Code).unwrap();
         row(
             "held, no state",
             &workflow::Existing::Missing,
@@ -9118,7 +9440,10 @@ mod tests {
         assert_eq!(open.len(), 1, "{open:?}");
 
         let banner = render_pending_gate_banner(root, &open, 10_000).unwrap();
-        let answer = format!("devflow gate answer {phase} --gate-id {}", opened.gate_id);
+        let answer = format!(
+            "devflow gate answer {phase} --stage {stage} --gate-id {}",
+            opened.gate_id
+        );
         assert!(
             banner.contains(&answer)
                 && banner.contains("budget-30")
@@ -9343,6 +9668,14 @@ mod tests {
             waiting.try_recv().is_err(),
             "follow ended on the exit file before the advance"
         );
+        Gates::open_gate(
+            &root,
+            phase,
+            Stage::Plan,
+            GateKind::StageFailure,
+            "plan failed",
+        )
+        .unwrap();
         let mut advanced = state.clone();
         advanced.gate_pending = true;
         workflow::save_state(&advanced).unwrap();
@@ -9351,7 +9684,10 @@ mod tests {
             .expect("no gate line after the advance")
             .unwrap();
         assert!(
-            line.contains(&format!("`devflow gate approve {phase}`")),
+            line.contains(&format!(
+                "`devflow gate approve {phase} --stage {stage} --gate-id ",
+                stage = Stage::Plan
+            )),
             "no gate line after the advance: {line}"
         );
 
@@ -10293,7 +10629,10 @@ mod tests {
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5345), Stage::Code);
         let (opened, registration) = open_budget_question(root, phase, stage);
-        let line = format!("devflow gate answer {phase} --gate-id {}", opened.gate_id);
+        let line = format!(
+            "devflow gate answer {phase} --stage {stage} --gate-id {}",
+            opened.gate_id
+        );
 
         for (kind, note) in [
             (GateAnswerKind::Approve, None),
@@ -10619,7 +10958,7 @@ mod tests {
         );
         assert!(
             lines.contains(&format!(
-                "answer: devflow gate answer {phase} --gate-id {}",
+                "answer: devflow gate answer {phase} --stage code --gate-id {}",
                 opened.gate_id
             )),
             "{lines}"
@@ -11502,6 +11841,7 @@ mod tests {
                 None,
                 None,
             )
+            .map(|_| ())
         });
         check(PhaseId::new(5010), &|root| {
             gate_sweep(Some(0), false, Some(root.to_path_buf()))
@@ -11763,7 +12103,13 @@ mod tests {
         persisted.stop_until = Some(Stage::Code);
         workflow::save_state(&persisted).unwrap();
 
-        let fresh = fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto);
+        let fresh = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
 
         assert_eq!(
             fresh.phase_validate_failures, 6,
@@ -11803,8 +12149,14 @@ mod tests {
         persisted.phase_validate_failures = 8;
         workflow::save_state(&persisted).unwrap();
         assert_eq!(
-            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto)
-                .phase_validate_failures,
+            fresh_state_carrying_phase_failures(
+                &mut std::io::stdout(),
+                root,
+                phase,
+                AgentKind::Claude,
+                Mode::Auto
+            )
+            .phase_validate_failures,
             8,
             "premise: while the state file exists, the total IS carried — otherwise the \
              assertion below proves nothing about completion"
@@ -11814,8 +12166,14 @@ mod tests {
         workflow::clear_state(root, phase).unwrap();
 
         assert_eq!(
-            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto)
-                .phase_validate_failures,
+            fresh_state_carrying_phase_failures(
+                &mut std::io::stdout(),
+                root,
+                phase,
+                AgentKind::Claude,
+                Mode::Auto
+            )
+            .phase_validate_failures,
             0,
             "phase completion cleared the state, so the next start begins with a full budget"
         );
@@ -12418,6 +12776,89 @@ mod tests {
         let event = devflow_core::events::last_event_for_phase(root, PhaseId::new(15)).unwrap();
         assert_eq!(event["event"], "gate_response_written");
         assert_eq!(event["stage"], "validate");
+        registration.finish();
+    }
+
+    /// D-09: `gate abort` keeps its output and follows nothing.
+    #[test]
+    fn gate_abort_does_not_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(18);
+        let (_, registration) = Gates::open_registered(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "relaunch Code?",
+        )
+        .unwrap();
+        let follow = gate_respond(
+            root,
+            phase,
+            Some(Stage::Code),
+            GateAnswerKind::Abort,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(follow, None, "an abort follows nothing");
+        registration.finish();
+    }
+
+    /// D-09, D-05, Pitfall 1: `gate approve` follows the run's launch from a cursor taken
+    /// before the answer was written, naming the gate it answered.
+    #[test]
+    fn gate_approve_returns_a_follow_naming_the_answered_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(19);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.gate_pending = true;
+        state.launch_id = Some("L1".to_string());
+        workflow::save_state(&state).unwrap();
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "relaunch Code?",
+        )
+        .unwrap();
+        let before = crate::wait::LogCursor::at_end(root);
+        let follow = gate_respond(
+            root,
+            phase,
+            Some(Stage::Code),
+            GateAnswerKind::Approve,
+            None,
+            None,
+        )
+        .unwrap();
+        let Some(crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered,
+        }) = follow
+        else {
+            panic!("an approval follows the run: {follow:?}");
+        };
+        assert_eq!(answered, Some(opened.gate_id), "the answered gate is named");
+        assert_eq!(
+            launch.as_deref(),
+            Some("L1"),
+            "the state's launch is followed"
+        );
+        assert_eq!(
+            cursor, before,
+            "the cursor was taken before the answer was written"
+        );
         registration.finish();
     }
 
@@ -15601,6 +16042,7 @@ mod tests {
             FallbackSource::FlagOrConfig(None),
             false,
         )
+        .map(|_| ())
         .map_err(|err| err.to_string())
     }
 
@@ -15638,6 +16080,7 @@ mod tests {
             FallbackSource::FlagOrConfig(fallback),
             false,
         )
+        .map(|_| ())
     }
 
     /// The lock a holder child of `every_verb_follows_the_lock_and_state_table` takes:
@@ -16097,12 +16540,19 @@ mod tests {
             let output =
                 crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
-            let printed = String::from_utf8_lossy(&output.stdout);
+            // D-04: a start that launches writes its pre-follow lines to stderr, so its
+            // stdout is left to the follow's one line.
+            let line = "fallback agent: claude takes over the Code stage once if codex is \
+                        rate-limited";
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                printed.contains(
-                    "fallback agent: claude takes over the Code stage once if codex is rate-limited"
-                ),
-                "start names the fallback and the primary: {printed}"
+                stderr.contains(line),
+                "start names the fallback and the primary on stderr: {stderr}"
+            );
+            assert!(
+                !stdout.contains(line),
+                "a start that launches keeps the fallback line off stdout: {stdout}"
             );
             return;
         }
@@ -16129,6 +16579,251 @@ mod tests {
             crate::service::double::launched_units().len(),
             1,
             "the run launched"
+        );
+    }
+
+    /// D-04 as confirmed by operator decision 4, R3-C5: a dry run does not follow, so the
+    /// fallback line and the devflow.toml note stay on stdout beside the dry-run report,
+    /// and stderr holds neither. Runs in a child with libtest's capture off, so the
+    /// report's `println!` lines reach the child's stdout.
+    /// D-09: a dry run launches nothing, so it has nothing to follow.
+    #[test]
+    fn a_dry_run_start_returns_no_follow() {
+        const NAME: &str = "commands::tests::a_dry_run_start_returns_no_follow";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5144);
+        init_start_repo(root, phase);
+        let follow = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(None),
+            false,
+        )
+        .expect("the dry run succeeds");
+        assert_eq!(follow, None, "a dry run follows nothing");
+    }
+
+    #[test]
+    fn a_fallback_dry_run_keeps_its_notices_on_stdout() {
+        const NAME: &str = "commands::tests::a_fallback_dry_run_keeps_its_notices_on_stdout";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            crate::test_support::add_agent_stub(path_dir.path(), "claude");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+            // The capture is off, so the test's output sits between `test NAME ...` and
+            // its `ok`: assert the run piecewise instead of on one `... ok` line.
+            assert!(output.status.success(), "the child failed{context}");
+            assert!(
+                stdout.contains(&format!("test {NAME} ...")),
+                "the child did not run {NAME}{context}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "not exactly one test passed{context}"
+            );
+            assert!(
+                stdout.contains("filtered out"),
+                "no test was filtered out{context}"
+            );
+            let fallback_line =
+                "fallback agent: claude takes over the Code stage once if codex is rate-limited";
+            let note = "note: fallback agent claude set by devflow.toml (fallback_agent)";
+            let report = "not checked by the dry run:";
+            for line in [fallback_line, note, report] {
+                assert!(stdout.contains(line), "`{line}` is not on stdout{context}");
+            }
+            for line in [fallback_line, note] {
+                assert!(!stderr.contains(line), "`{line}` is on stderr{context}");
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5143);
+        init_start_repo(root, phase);
+        std::fs::write(root.join("devflow.toml"), "fallback_agent = \"claude\"\n").unwrap();
+
+        start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(None),
+            false,
+        )
+        .expect("the dry run succeeds");
+        assert!(
+            workflow::load_state(root, phase).is_err(),
+            "a dry run writes no run state"
+        );
+    }
+
+    /// The `//` comments of `source` removed, line by line. A `//` inside a string
+    /// literal (an even count of unescaped quotes before it on the line ends one) stays.
+    fn strip_line_comments(source: &str) -> String {
+        let mut stripped = String::with_capacity(source.len());
+        for line in source.lines() {
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut cut = line.len();
+            let bytes = line.as_bytes();
+            for (index, &byte) in bytes.iter().enumerate() {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = in_string;
+                } else if byte == b'"' {
+                    in_string = !in_string;
+                } else if !in_string && byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+                    cut = index;
+                    break;
+                }
+            }
+            stripped.push_str(&line[..cut]);
+            stripped.push('\n');
+        }
+        stripped
+    }
+
+    /// The body of the first function whose definition contains `signature` (for
+    /// example `fn start(`) in comment-stripped `source`, from its opening brace to the
+    /// matching close, or `None` when no such function exists.
+    fn function_body<'a>(source: &'a str, signature: &str) -> Option<&'a str> {
+        let at = source.find(signature)?;
+        let open = at + source[at..].find('{')?;
+        let mut depth = 0usize;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&source[open..=open + offset]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether `body` names `pattern` where the character before it cannot extend an
+    /// identifier, so `println!(` is not found inside `eprintln!(`.
+    fn names_writer(body: &str, pattern: &str) -> bool {
+        body.match_indices(pattern).any(|(at, _)| {
+            body[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !(before.is_alphanumeric() || before == '_'))
+        })
+    }
+
+    /// The stdout writers `patterns` names in the body of `signature` in `source`, one
+    /// finding each, or a finding that the function is missing.
+    fn stdout_writer_findings(source: &str, signature: &str, patterns: &[&str]) -> Vec<String> {
+        let stripped = strip_line_comments(source);
+        let Some(body) = function_body(&stripped, signature) else {
+            return vec![format!("`{signature}` was not found")];
+        };
+        patterns
+            .iter()
+            .filter(|pattern| names_writer(body, pattern))
+            .map(|pattern| format!("`{signature}` writes to stdout through `{pattern}`"))
+            .collect()
+    }
+
+    /// D-04 as confirmed by operator decision 4, R3-C5: nothing `start` writes before
+    /// its follow reaches stdout. `start` names stdout only through `pre_follow_out`,
+    /// which a dry run uses; the stream tests above pin both of its directions.
+    #[test]
+    fn start_writes_no_stdout_line_before_its_follow() {
+        const PRINTLN: &str = "println!(";
+        const STDOUT: &str = "stdout()";
+        let commands = include_str!("commands.rs");
+        let preflight = include_str!("preflight.rs");
+        let pipeline_launch = include_str!("pipeline_launch.rs");
+        let staleness = include_str!("staleness.rs");
+        let scans: [(&str, &str, &[&str]); 7] = [
+            (commands, "fn start(", &[PRINTLN]),
+            (commands, "fn start_reserved(", &[PRINTLN, STDOUT]),
+            (
+                commands,
+                "fn fresh_state_carrying_phase_failures(",
+                &[PRINTLN, STDOUT],
+            ),
+            (
+                pipeline_launch,
+                "fn repair_leaked_auto_chain_flag(",
+                &[PRINTLN, STDOUT],
+            ),
+            (preflight, "fn print_fallback_notice_to(", &[STDOUT]),
+            (preflight, "fn ensure_base_ref_current(", &[STDOUT]),
+            (staleness, "fn enforce_build_staleness(", &[STDOUT]),
+        ];
+        let findings: Vec<String> = scans
+            .iter()
+            .flat_map(|(source, signature, patterns)| {
+                stdout_writer_findings(source, signature, patterns)
+            })
+            .collect();
+        assert!(
+            findings.is_empty(),
+            "start writes to stdout before its follow:\n{}",
+            findings.join("\n")
+        );
+    }
+
+    /// Negative controls for the scan above: a planted `println!(` and a planted
+    /// `std::io::stdout()` are reported; both in `//` comments, beside an `eprintln!(`,
+    /// are not.
+    #[test]
+    fn the_stdout_scan_reports_a_planted_writer() {
+        let patterns: &[&str] = &["println!(", "stdout()"];
+        let planted_println = "fn planted() {\n    println!(\"x\");\n}\n";
+        assert_eq!(
+            stdout_writer_findings(planted_println, "fn planted(", patterns),
+            vec!["`fn planted(` writes to stdout through `println!(`".to_string()]
+        );
+        let planted_stdout = "fn planted() {\n    let _ = writeln!(std::io::stdout(), \"x\");\n}\n";
+        assert_eq!(
+            stdout_writer_findings(planted_stdout, "fn planted(", patterns),
+            vec!["`fn planted(` writes to stdout through `stdout()`".to_string()]
+        );
+        let commented = "fn planted() {\n    // println!(\"x\");\n    eprintln!(\"y\"); \
+                         // std::io::stdout()\n}\n";
+        assert_eq!(
+            stdout_writer_findings(commented, "fn planted(", patterns),
+            Vec::<String>::new()
         );
     }
 
@@ -16418,13 +17113,19 @@ mod tests {
         );
     }
 
-    /// D-03: in `--mode auto` a fallback outside the unattended launch shape is refused
-    /// before anything is written, naming the fallback and the condition.
+    /// D-02, #393: in `--mode auto` an installed fallback without a `devflow_ask`
+    /// registration is refused before anything is written, naming the fallback and the
+    /// registration. The `opencode` stub on the PATH makes the refusal the registration's,
+    /// not a missing binary's.
     #[test]
-    fn start_in_auto_mode_refuses_a_fallback_outside_the_unattended_launch_shape() {
+    fn start_in_auto_mode_refuses_a_fallback_without_an_ask_registration() {
         const NAME: &str = "commands::tests::\
-                            start_in_auto_mode_refuses_a_fallback_outside_the_unattended_launch_shape";
-        if run_in_an_agent_free_child(NAME) {
+                            start_in_auto_mode_refuses_a_fallback_without_an_ask_registration";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::agent_free_dir_with_agent_stub("opencode");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -16436,19 +17137,13 @@ mod tests {
             phase,
             AgentKind::Claude,
             Mode::Auto,
-            Some(AgentKind::Codex),
+            Some(AgentKind::OpenCode),
         )
-        .expect_err("codex cannot take over an unattended Code stage")
+        .expect_err("opencode has no devflow_ask registration")
         .to_string();
 
-        assert!(
-            err.contains("--fallback-agent codex"),
-            "names the fallback: {err}"
-        );
-        assert!(
-            err.contains("unattended launch shape"),
-            "names the condition: {err}"
-        );
+        assert!(err.contains("opencode"), "names the fallback: {err}");
+        assert!(err.contains("devflow_ask"), "names the registration: {err}");
         assert!(
             !workflow::state_path(root, phase).exists(),
             "no state was written"
@@ -16662,6 +17357,7 @@ mod tests {
             FallbackSource::FlagOrConfig(None),
             false,
         )
+        .map(|_| ())
         .map_err(|err| err.to_string())
     }
 
@@ -17349,6 +18045,23 @@ mod tests {
         workflow::save_state(&state).unwrap();
     }
 
+    /// R2-C5: outside `wait`, each of `runner_liveness`'s two systemctl calls keeps its
+    /// own SYSTEMCTL_CALL_BOUND.
+    #[test]
+    fn runner_liveness_gives_each_systemctl_call_its_own_call_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7655));
+        assert_eq!(
+            runner_liveness(root, phase),
+            Ok(RunnerLiveness::NotLive),
+            "premise: the lock is free and the double's unit reads inactive"
+        );
+        assert_eq!(
+            crate::service::double::bounds_given(),
+            vec![crate::service::SYSTEMCTL_CALL_BOUND; 2]
+        );
+    }
+
     /// [`save_run`] with its runner lock claimed in this process, so the run reads live.
     fn live_run(
         root: &Path,
@@ -17656,6 +18369,14 @@ mod tests {
         let _runner = live_run(root, phase, Stage::Validate, |state| {
             state.gate_pending = true
         });
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Validate,
+            GateKind::HumanNeeded,
+            "sign-off",
+        )
+        .unwrap();
         let before = state_bytes(root, phase);
         let result = pause_report(root, phase);
         let Err(err) = result else {
@@ -17664,8 +18385,9 @@ mod tests {
         let text = err.to_string();
         for want in [
             "waiting at its validate gate".to_string(),
-            format!("devflow gate approve {phase}"),
-            format!("devflow gate reject {phase} --note <reason>"),
+            format!("devflow gate approve {phase} --stage validate --gate-id "),
+            format!("devflow gate reject {phase} --stage validate --gate-id "),
+            "--note <reason>".to_string(),
             format!("devflow stop --phase {phase}"),
         ] {
             assert!(text.contains(&want), "{want:?} missing from {text:?}");
@@ -18232,11 +18954,12 @@ mod tests {
             pid: Some(42),
             stage: Some(Stage::Plan),
             gate_pending: false,
+            gate: None,
             question,
         };
         let line = live(Some(gate_id)).line(phase);
         assert!(
-            line.contains("devflow gate answer 5399 --gate-id 0123456789abcdef"),
+            line.contains("devflow gate answer 5399 --stage plan --gate-id 0123456789abcdef"),
             "a live run at a question gate does not name gate answer: {line}"
         );
         let plain = live(None).line(phase);
@@ -18244,6 +18967,516 @@ mod tests {
             plain.contains("watch it with") && !plain.contains("gate answer"),
             "{plain}"
         );
+    }
+
+    /// The `run_status` line of a live run at `stage` with `gate_pending`, whose gate
+    /// file is opened with `kind` (`None`: a kindless file) and `context`; with the
+    /// gate's id, the runner hold and the waiter registration the caller keeps.
+    fn live_gate_line(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        kind: Option<GateKind>,
+        context: &str,
+    ) -> (String, String, liveness::Hold, WaiterRegistration) {
+        let hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let registration = registered_gate_of(root, phase, stage, kind, context);
+        let gate_id = crate::pipeline_gate::read_gate_file(root, phase, stage)
+            .expect("the planted gate file reads")
+            .gate_id;
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .expect("a live run has a status")
+            .line(phase);
+        (line, gate_id, hold, registration)
+    }
+
+    /// D-11, D-15: a live run at a preflight gate names approve and stop, each command
+    /// carrying the gate's stage and id, and never reject, which a preflight gate refuses.
+    #[test]
+    fn a_preflight_gate_line_does_not_name_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5431), Stage::Code);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "a preflight gate line does not name approve with its stage and id: {line}"
+        );
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("gate reject"),
+            "a preflight gate line names reject, which the gate refuses: {line}"
+        );
+        registration.finish();
+    }
+
+    /// D-15 control: a verification gate accepts both answers, so its line names
+    /// approve and reject, each with the gate's stage and id.
+    #[test]
+    fn a_verification_gate_line_names_approve_and_reject_with_the_gate_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5432), Stage::Validate);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::HumanNeeded),
+            "human sign-off needed",
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "devflow gate reject {phase} --stage {stage} --gate-id {gate_id} --note <reason>`"
+            )),
+            "a verification gate line does not name reject with its stage and id: {line}"
+        );
+        registration.finish();
+    }
+
+    /// #371 empty: a kindless gate file accepts neither approve nor reject, so its line
+    /// names only abort, with the gate's stage and id, and stop.
+    #[test]
+    fn an_unclassified_gate_line_names_no_approve_or_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5433), Stage::Code);
+        let (line, gate_id, _hold, registration) =
+            live_gate_line(root, phase, stage, None, "a hand-written gate");
+        assert!(
+            line.contains(&format!(
+                "`devflow gate abort {phase} --stage {stage} --gate-id {gate_id}`"
+            )) && line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("gate approve") && !line.contains("gate reject"),
+            "a kindless gate line names an answer the gate refuses: {line}"
+        );
+        registration.finish();
+    }
+
+    /// M3: a gate file that does not read refuses every answer, abort included, so its
+    /// line says so and names only stop.
+    #[test]
+    fn an_unreadable_gate_file_line_names_only_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5434), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let path = Gates::gate_path(root, phase, stage);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(
+            line.contains("could not be read")
+                && line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "an unreadable gate file line names a gate command: {line}"
+        );
+    }
+
+    /// C2(b): the state records the gate before its file is written; until then the
+    /// line names no answer.
+    #[test]
+    fn a_gate_whose_file_is_not_written_yet_names_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5435), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "a gate with no file yet names an answer: {line}"
+        );
+    }
+
+    /// D-15 second control: a rate-limit gate, status-less, accepts both answers.
+    #[test]
+    fn a_rate_limit_gate_line_names_approve_and_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5436), Stage::Plan);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::RateLimit),
+            "rate limited",
+        );
+        let target = format!("{phase} --stage {stage} --gate-id {gate_id}");
+        assert!(
+            line.contains(&format!("`devflow gate approve {target}`"))
+                && line.contains(&format!("`devflow gate reject {target} --note <reason>`")),
+            "a rate-limit gate line does not name both answers: {line}"
+        );
+        registration.finish();
+    }
+
+    /// D-11: the pause refusal at a gate renders the same kind-aware line as status, so
+    /// at a preflight gate it names approve and not reject.
+    #[test]
+    fn pause_at_a_preflight_gate_does_not_name_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5437), Stage::Code);
+        let (_, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        let refused = pause_report(root, phase).expect_err("a pause at a gate is refused");
+        let text = refused.to_string();
+        assert!(
+            text.contains(&format!(
+                "`devflow gate approve {phase} --stage {stage} --gate-id {gate_id}`"
+            )),
+            "the pause refusal at a preflight gate does not name approve: {text}"
+        );
+        assert!(
+            !text.contains("gate reject"),
+            "the pause refusal at a preflight gate names reject: {text}"
+        );
+        registration.finish();
+    }
+
+    /// #371 encoding, T-54.3-03: the gate context is agent text; the line prints none
+    /// of it, so an escape or a newline in it never reaches the terminal.
+    #[test]
+    fn a_gate_line_prints_none_of_the_gate_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5438), Stage::Code);
+        let (line, _, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "\u{1b}[31mINJECTED red\nSECOND line",
+        );
+        assert!(
+            !line.contains('\u{1b}') && !line.contains('\n'),
+            "the line carries the context's control characters: {line:?}"
+        );
+        assert!(
+            !line.contains("INJECTED") && !line.contains("SECOND"),
+            "the line prints the gate context: {line:?}"
+        );
+        registration.finish();
+    }
+
+    /// A pending gate with no known stage cannot be looked up, so its line names only
+    /// stop, and the reader says the stage is unknown.
+    #[test]
+    fn a_pending_gate_with_no_known_stage_names_only_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(5439);
+        assert_eq!(
+            read_pending_gate(dir.path(), phase, None),
+            PendingGate::StageUnknown
+        );
+        let line = RunStatus::Live {
+            pid: Some(42),
+            stage: None,
+            gate_pending: true,
+            gate: Some(PendingGate::StageUnknown),
+            question: None,
+        }
+        .line(phase);
+        assert!(
+            line.contains(&format!("`devflow stop --phase {phase}`")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("devflow gate"),
+            "a gate with no known stage names a gate command: {line}"
+        );
+    }
+
+    /// The command between backticks in `line` that starts with `prefix`, as an agent
+    /// reading the line would copy it.
+    fn backticked_command<'a>(line: &'a str, prefix: &str) -> &'a str {
+        line.split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|command| command.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}...` command in {line}"))
+    }
+
+    /// Run the approve command `line` prints, parsed by the CLI parser and passed to the
+    /// answer handler as parsed.
+    fn run_rendered_approve(root: &Path, line: &str) -> Result<String, CliError> {
+        let command = backticked_command(line, "devflow gate approve ");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("the command parses");
+        let Command::Gate {
+            action:
+                GateCmd::Approve {
+                    phase,
+                    stage,
+                    note,
+                    gate_id,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("not a gate approve: {command}");
+        };
+        gate_respond_report(root, phase, stage, GateAnswerKind::Approve, note, gate_id)
+    }
+
+    /// M3 control: the approve command the line prints, run verbatim, answers the gate
+    /// it names.
+    #[test]
+    fn the_rendered_approve_command_answers_the_gate_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5440), Stage::Code);
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        run_rendered_approve(root, &line).expect("the rendered approve is accepted");
+        let gate_id = GateId::parse(&gate_id).unwrap();
+        let AnswerRead::Bound(answer) = Gates::read_answer(root, phase, stage, &gate_id) else {
+            panic!("the rendered approve wrote no answer for its gate");
+        };
+        assert!(answer.response.approved);
+        registration.finish();
+    }
+
+    /// R2-M5: with a gate file left at Plan and the open gate at Validate, the printed
+    /// approve command answers the Validate gate and writes nothing for the Plan one.
+    #[test]
+    fn the_rendered_command_answers_its_own_stage_when_two_stages_hold_gate_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5442);
+        let old = registered_gate_of(
+            root,
+            phase,
+            Stage::Plan,
+            Some(GateKind::StageFailure),
+            "old",
+        );
+        let old_id = GateId::parse(
+            &crate::pipeline_gate::read_gate_file(root, phase, Stage::Plan)
+                .unwrap()
+                .gate_id,
+        )
+        .unwrap();
+        let (line, gate_id, _hold, registration) = live_gate_line(
+            root,
+            phase,
+            Stage::Validate,
+            Some(GateKind::HumanNeeded),
+            "sign-off",
+        );
+        run_rendered_approve(root, &line).expect("the rendered approve is accepted");
+        let gate_id = GateId::parse(&gate_id).unwrap();
+        assert!(
+            matches!(
+                Gates::read_answer(root, phase, Stage::Validate, &gate_id),
+                AnswerRead::Bound(_)
+            ),
+            "the Validate gate the line names was not answered"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, Stage::Plan, &old_id),
+            AnswerRead::None,
+            "the printed command answered the Plan gate"
+        );
+        registration.finish();
+        old.finish();
+    }
+
+    /// M3, T-54.3-25: a line rendered for gate G1, run after the gate file at that stage
+    /// was replaced by G2, is refused as a changed gate and writes nothing for G2.
+    #[test]
+    fn a_rendered_command_for_a_replaced_gate_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5443), Stage::Code);
+        let (line, g1, _hold, first) = live_gate_line(
+            root,
+            phase,
+            stage,
+            Some(GateKind::Preflight),
+            "preflight failed",
+        );
+        first.finish();
+        Gates::close(root, phase, stage).unwrap();
+        let (g2, second) =
+            Gates::open_registered(root, phase, stage, GateKind::Preflight, "again").unwrap();
+        let refused = run_rendered_approve(root, &line).expect_err("a replaced gate is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("is at gate {}, not gate {g1}", g2.gate_id)),
+            "not refused as a changed gate: {refused}"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, stage, &g2.gate_id),
+            AnswerRead::None,
+            "the replaced gate's command answered the new gate"
+        );
+        second.finish();
+    }
+
+    /// M3: abort, like every answer, is refused on a gate file that does not read, which
+    /// is why the line at such a gate names only stop.
+    #[test]
+    fn abort_on_an_unreadable_gate_file_is_refused_as_the_line_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5444), Stage::Code);
+        let _hold = live_run(root, phase, stage, |state| state.gate_pending = true);
+        let path = Gates::gate_path(root, phase, stage);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        assert!(!line.contains("gate abort"), "{line}");
+        let refused = gate_respond_report(
+            root,
+            phase,
+            Some(stage),
+            GateAnswerKind::Abort,
+            None,
+            Some("0123456789abcdef".to_string()),
+        )
+        .expect_err("abort on an unreadable gate file is refused");
+        assert!(
+            refused.to_string().contains("gate JSON failed"),
+            "not refused as an unreadable gate file: {refused}"
+        );
+        assert!(
+            gate_answer_files(root, phase, stage).is_empty(),
+            "a refused abort wrote an answer"
+        );
+    }
+
+    /// R3-M5: with an unanswered gate left at Plan and a live question at Code, the
+    /// printed answer command, its alternation filled with an offered option, answers
+    /// the question and writes nothing for the Plan gate.
+    #[test]
+    fn the_rendered_question_answer_answers_its_own_stage_when_an_old_gate_is_at_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5445);
+        let old = registered_gate_of(
+            root,
+            phase,
+            Stage::Plan,
+            Some(GateKind::StageFailure),
+            "old",
+        );
+        let old_id = GateId::parse(
+            &crate::pipeline_gate::read_gate_file(root, phase, Stage::Plan)
+                .unwrap()
+                .gate_id,
+        )
+        .unwrap();
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let (question, registration) = open_budget_question(root, phase, Stage::Code);
+        let line = run_status(root, phase, &existing_state(root, phase))
+            .unwrap()
+            .line(phase);
+        let command = backticked_command(&line, "devflow gate answer ")
+            .replace("(--option <id> | --text <answer>)", "--option budget-120");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("the command parses");
+        let Command::Gate {
+            action:
+                GateCmd::Answer {
+                    phase,
+                    stage,
+                    gate_id,
+                    option,
+                    text,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("not a gate answer: {command}");
+        };
+        let choice = crate::answer_choice(option, text).unwrap();
+        gate_answer_report(root, phase, stage, &gate_id, &choice)
+            .expect("the printed answer is accepted");
+        assert!(
+            matches!(
+                Gates::read_answer(root, phase, Stage::Code, &question.gate_id),
+                AnswerRead::Bound(_)
+            ),
+            "the question was not answered"
+        );
+        assert_eq!(
+            Gates::read_answer(root, phase, Stage::Plan, &old_id),
+            AnswerRead::None,
+            "the printed answer answered the Plan gate"
+        );
+        registration.finish();
+        old.finish();
+    }
+
+    /// R3-M5: approve on a question gate is refused, and both commands the refusal
+    /// names carry the gate's stage and id.
+    #[test]
+    fn a_question_gate_refusal_names_the_stage_in_both_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5446), Stage::Code);
+        save_run(root, phase, stage, |_| {});
+        let (question, registration) = open_budget_question(root, phase, stage);
+        let refused = gate_respond_report(
+            root,
+            phase,
+            Some(stage),
+            GateAnswerKind::Approve,
+            None,
+            None,
+        )
+        .expect_err("approve on a question gate is refused")
+        .to_string();
+        let target = format!("{phase} --stage {stage} --gate-id {}", question.gate_id);
+        for want in [
+            format!("devflow gate answer {target}"),
+            format!("devflow gate abort {target}"),
+        ] {
+            assert!(refused.contains(&want), "{want:?} missing from {refused}");
+        }
+        registration.finish();
     }
 
     /// F20, in a process of its own: a run branch whose recorded base is gone is still

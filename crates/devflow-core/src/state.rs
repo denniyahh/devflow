@@ -258,20 +258,16 @@ pub struct State {
     /// in the run; it is not consumed by the first refusal.
     #[serde(default)]
     pub canary: Option<crate::canary::CanaryOutcome>,
-    /// Operator-configured gate notify hook command: the one place a run's
-    /// command lives. `devflow start`, `resume` and `advance` apply
-    /// `DEVFLOW_GATE_NOTIFY_CMD` to it (unset keeps, empty clears, set
-    /// replaces; [`crate::gates::persisted_notify_cmd_after_env`]); never
-    /// [`State::new`], so constructing a state never reads the environment.
-    /// The unset arms of `resume` and `advance` are pinned by
-    /// `resume_with_the_variable_unset_keeps_the_saved_command` and
-    /// `advance_gate_runs_the_persisted_command_when_the_variable_is_unset`.
-    /// The detached monitor chain does not carry the variable. A gate takes
-    /// this field from the state file as it stands at gate entry, so an
-    /// on-disk edit made before the gate opens is the command it fires, and
-    /// an edit made while it waits survives its resolution. The stale-build
-    /// block's notify (`staleness.rs`) opens no gate and fires from the copy
-    /// its caller holds.
+    /// A gate notify hook command a state file may carry. Kept so state files
+    /// from earlier binaries load; DevFlow never runs it (#321, D-12): a
+    /// file in the repository must not supply a shell command. The hook
+    /// command comes only from `DEVFLOW_GATE_NOTIFY_CMD` in the runner's own
+    /// environment. DevFlow never sets the field: `start`, `resume` and
+    /// `advance` write nothing into it. A value already in a loaded state file
+    /// is carried when DevFlow rewrites that state, and it is never run.
+    /// Pinned by
+    /// `a_command_in_the_state_file_is_never_run_when_the_variable_is_unset`
+    /// and `a_notify_command_in_the_state_file_is_never_run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_notify_cmd: Option<String>,
     /// The agent a rate-limited Code stage hands off to (SUPV-02, D-01).
@@ -435,6 +431,39 @@ pub struct State {
     /// field".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviews_pass: bool,
+    /// Set by the loop-back that runs `/gsd-quick` for a reject at a
+    /// `human_needed` Validate gate, the gate that offers the post-run sign-off
+    /// route (#389; operator decision Q2 = d, 2026-12-02): the next Validate
+    /// outcome that reads GSD's `stale` goes straight to the re-verify pass,
+    /// with no gate and no counted failure.
+    ///
+    /// Lifecycle: kept across the loop-back into Code, the quick pass's
+    /// retries, the move to Validate and a halt and resume into Validate;
+    /// cleared by any entry into Plan and any entry into Code from a stage
+    /// other than Validate; consumed by the next Validate outcome, whatever
+    /// step it takes. The re-verify route consumes it in the loop-back commit
+    /// that persists its move to Code, so a runner killed before that commit
+    /// resumes at Validate with the mark still set.
+    ///
+    /// `false` also means "the state was written by a binary predating this
+    /// field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validate_reject_quick_pass: bool,
+    /// The identity of the launch that runs this state now: fresh per `devflow start`
+    /// and per `devflow resume`, and written into every terminal record, so a follow
+    /// can tell its own launch's stop from any other (#376, 54.3 R2-C1).
+    ///
+    /// `None` also means "the state was written by a binary predating this field".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
+    /// The error of the last launch that failed to start, written in the commit that
+    /// re-marks the run stopped, so `devflow wait` reads a failed launch even when the
+    /// restored stop reason is the Plan cap (#376, 54.3 R3-M1). Cleared by the next
+    /// resume's commit.
+    ///
+    /// `None` also means "the state was written by a binary predating this field".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_failure: Option<String>,
 }
 
 /// Supported coding agents.
@@ -531,6 +560,9 @@ impl State {
             validate_pass_head: None,
             gap_closure_pass: false,
             reviews_pass: false,
+            validate_reject_quick_pass: false,
+            launch_id: None,
+            launch_failure: None,
         }
     }
 }
@@ -618,6 +650,34 @@ mod tests {
         assert_eq!(back.agent, AgentKind::Codex);
         assert_eq!(back.stage, Stage::Plan);
         assert_eq!(back.mode, Mode::Supervise);
+    }
+
+    /// #389: the mark is additive. A state file written before it loads with it
+    /// false, a false mark is not written, and a true one round-trips.
+    #[test]
+    fn a_state_file_without_the_validate_reject_mark_loads_with_it_false() {
+        let state = State::new(
+            PhaseId::new(9),
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/repo"),
+        );
+        let mut old: serde_json::Value = serde_json::to_value(&state).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(
+            !fields.contains_key("validate_reject_quick_pass"),
+            "a false mark is written: {fields:?}"
+        );
+        fields.remove("validate_reject_quick_pass");
+        let loaded: State = serde_json::from_value(old).unwrap();
+        assert!(!loaded.validate_reject_quick_pass);
+
+        let mut marked = state;
+        marked.validate_reject_quick_pass = true;
+        let json = serde_json::to_value(&marked).unwrap();
+        assert_eq!(json["validate_reject_quick_pass"], true);
+        let back: State = serde_json::from_value(json).unwrap();
+        assert!(back.validate_reject_quick_pass);
     }
 
     #[test]
@@ -1131,6 +1191,49 @@ mod tests {
         assert!(
             missing_phase.is_err(),
             "control: a file without the required `phase` must fail to load"
+        );
+    }
+
+    /// 54.3 R2-C1: a state file written before `launch_id` existed loads with `None`; a
+    /// `None` is not written back, and a `Some` round-trips.
+    #[test]
+    fn a_state_file_without_a_launch_id_loads_with_none() {
+        let old = r#"{ "stage": "code", "phase": 50, "agent": "claude", "mode": "auto",
+            "started_at": "0", "project_root": "/repo" }"#;
+        let loaded: State = serde_json::from_str(old).expect("an old state file loads");
+        assert_eq!(loaded.launch_id, None);
+        let written = serde_json::to_value(&loaded).unwrap();
+        assert!(
+            !written.as_object().unwrap().contains_key("launch_id"),
+            "a None launch id is not written: {written}"
+        );
+        let mut launched = loaded;
+        launched.launch_id = Some("00000000000000ab".to_string());
+        let reloaded: State =
+            serde_json::from_value(serde_json::to_value(&launched).unwrap()).unwrap();
+        assert_eq!(reloaded.launch_id.as_deref(), Some("00000000000000ab"));
+    }
+
+    /// 54.3 R3-M1: a state file written before `launch_failure` existed loads with
+    /// `None`; a `None` is not written back, and a `Some` round-trips.
+    #[test]
+    fn a_state_file_without_a_launch_failure_loads_with_none() {
+        let old = r#"{ "stage": "plan", "phase": 50, "agent": "claude", "mode": "auto",
+            "started_at": "0", "project_root": "/repo" }"#;
+        let loaded: State = serde_json::from_str(old).expect("an old state file loads");
+        assert_eq!(loaded.launch_failure, None);
+        let written = serde_json::to_value(&loaded).unwrap();
+        assert!(
+            !written.as_object().unwrap().contains_key("launch_failure"),
+            "a None launch failure is not written: {written}"
+        );
+        let mut failed = loaded;
+        failed.launch_failure = Some("systemd-run could not start the unit".to_string());
+        let reloaded: State =
+            serde_json::from_value(serde_json::to_value(&failed).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.launch_failure.as_deref(),
+            Some("systemd-run could not start the unit")
         );
     }
 

@@ -7,9 +7,9 @@
 //! to the fallback. A Claude fallback must pass its OWN delivery canary inside
 //! the supervisor before its stage turn runs; a refused canary ends at the
 //! never-silent Code gate (R2-D1). The handoff runs use `--mode supervise`,
-//! because in `--mode auto` a fallback must hold the unattended launch shape,
-//! which Codex does not. A run with no fallback waits at that gate without
-//! ever invoking the Codex stub on PATH.
+//! chosen when `--mode auto` still refused a Codex fallback (54.3 lifted that,
+//! #393). A run with no fallback waits at that gate without ever invoking the
+//! Codex stub on PATH.
 //!
 //! Every `devflow` child is built by `common::hermetic_devflow`, so its
 //! registry entries and sockets live under a tempdir `HOME`. The stubs log to
@@ -411,32 +411,32 @@ impl Rig {
     }
 
     /// `devflow start --phase N --agent <primary> --mode <mode> --no-worktree
-    /// --until code`, plus `extra`, with the stubs first on PATH. Asserts the
-    /// start itself succeeded.
-    fn start(&self, extra: &[&str]) {
-        self.start_with(&[&["--no-worktree"], extra].concat());
+    /// --until code`, plus `extra`, with the stubs first on PATH, followed to the
+    /// run's first stop (#376, rule case 3); that stop's code and line.
+    fn start(&self, extra: &[&str]) -> (i32, String) {
+        self.start_with(&[&["--no-worktree"], extra].concat())
     }
 
     /// [`Self::start`] without `--no-worktree`: the run gets its phase
     /// worktree under `.worktrees/`, and every stage launches there.
-    fn start_in_worktree(&self, extra: &[&str]) {
-        self.start_with(extra);
+    fn start_in_worktree(&self, extra: &[&str]) -> (i32, String) {
+        self.start_with(extra)
     }
 
-    fn start_with(&self, extra: &[&str]) {
-        self.start_with_env(extra, &[]);
+    fn start_with(&self, extra: &[&str]) -> (i32, String) {
+        self.start_with_env(extra, &[])
     }
 
     /// [`Self::start`] with `env` set on the `devflow start` child, which the
     /// detached supervisor inherits (`DEVFLOW_GATE_TIMEOUT_SECS`).
-    fn start_with_timeout(&self, gate_timeout_secs: u64) {
+    fn start_with_timeout(&self, gate_timeout_secs: u64) -> (i32, String) {
         self.start_with_env(
             &["--no-worktree"],
             &[("DEVFLOW_GATE_TIMEOUT_SECS", &gate_timeout_secs.to_string())],
-        );
+        )
     }
 
-    fn start_with_env(&self, extra: &[&str], env: &[(&str, &str)]) {
+    fn start_with_env(&self, extra: &[&str], env: &[(&str, &str)]) -> (i32, String) {
         let existing = std::env::var_os("PATH").unwrap_or_default();
         let path = format!(
             "{}:{}",
@@ -468,11 +468,66 @@ impl Rig {
             command.env(name, value);
         }
         let output = command.output().expect("run devflow start");
+        self.follow(output, None)
+    }
+
+    /// Rule case 3 (#376): `output`, a following verb's, followed to the run's next
+    /// stop with `devflow wait`; that stop's code and line. `answered` is the gate
+    /// the verb answered, which the stop must not name.
+    fn follow(&self, output: std::process::Output, answered: Option<&str>) -> (i32, String) {
+        common::follow_to_a_stop(
+            &self.home,
+            &self.root,
+            &self.phase.to_string(),
+            output,
+            answered,
+        )
+    }
+
+    /// The open Code gate's id, read before the test answers it.
+    fn code_gate_id(&self) -> String {
+        self.code_gate()
+            .and_then(|gate| gate["gate_id"].as_str().map(str::to_string))
+            .expect("an open Code gate with an id")
+    }
+
+    /// A `(code, line)` stop at a rate-limit gate in Code (D-03, Plan 03): exit 1 and
+    /// the gate line naming its approve command with a `--gate-id`.
+    fn assert_at_rate_limit_gate(&self, stop: (i32, String)) {
+        self.assert_at_code_gate(stop, "rate-limited in code, waiting at its gate");
+    }
+
+    /// A `(code, line)` stop at Code's stage-failure gate (D-03): exit 1 and the gate
+    /// line naming its approve command with a `--gate-id`.
+    fn assert_at_failure_gate(&self, stop: (i32, String)) {
+        self.assert_at_code_gate(stop, "its code stage failed and waits at its gate");
+    }
+
+    fn assert_at_code_gate(&self, (code, line): (i32, String), what: &str) {
+        let phase = self.phase;
+        assert_eq!(code, 1, "{line}");
         assert!(
-            output.status.success(),
-            "start failed\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            line.starts_with(&format!("phase {phase}: {what} — ")),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "`devflow gate approve {phase} --stage code --gate-id "
+            )),
+            "{line}"
+        );
+    }
+
+    /// A `(code, line)` stop at the run's `--until code` cap (D-03): exit 0 and the
+    /// cap's line.
+    fn assert_at_code_cap(&self, (code, line): (i32, String)) {
+        assert_eq!(code, 0, "{line}");
+        assert!(
+            line.starts_with(&format!(
+                "phase {}: stopped after code completed (--until code) — ",
+                self.phase
+            )),
+            "{line}"
         );
     }
 
@@ -631,7 +686,7 @@ fn a_rate_limited_claude_run_hands_off_to_codex_and_completes_code() {
     let rig = Rig::new(phase, CLAUDE_TO_CODEX);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&["--fallback-agent", "codex"]);
+    rig.assert_at_code_cap(rig.start(&["--fallback-agent", "codex"]));
     let branch = git_out(&rig.root, &["rev-parse", "--abbrev-ref", "HEAD"]);
     assert_eq!(branch, format!("feature/phase-{}", phase.padded()));
     assert_eq!(
@@ -717,7 +772,7 @@ fn a_handoff_to_claude_that_fails_its_canary_ends_at_a_gate() {
     let rig = Rig::new(phase, CODEX_TO_A_FAILED_CLAUDE_CANARY);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&["--fallback-agent", "claude"]);
+    rig.assert_at_failure_gate(rig.start(&["--fallback-agent", "claude"]));
     rig.wait_for_any(&[
         "gate_fired",
         "workflow_finished",
@@ -781,7 +836,7 @@ fn a_handoff_to_claude_that_fails_its_canary_ends_at_a_gate() {
 /// supervisor's response. Returns the event log, parsed and as text.
 fn answer_the_failed_canary_gate(rig: &Rig, answer: &[&str]) -> (Vec<Value>, String) {
     let phase = rig.phase;
-    rig.start(&["--fallback-agent", "claude"]);
+    rig.assert_at_failure_gate(rig.start(&["--fallback-agent", "claude"]));
     rig.wait_for_any(&[
         "gate_fired",
         "workflow_finished",
@@ -793,6 +848,7 @@ fn answer_the_failed_canary_gate(rig: &Rig, answer: &[&str]) -> (Vec<Value>, Str
         rig.events_text()
     );
 
+    let answered = rig.code_gate_id();
     let output = common::hermetic_devflow(&rig.home)
         .args(["gate", answer[0], &phase.to_string(), "--stage", "code"])
         .args(&answer[1..])
@@ -802,11 +858,20 @@ fn answer_the_failed_canary_gate(rig: &Rig, answer: &[&str]) -> (Vec<Value>, Str
         .expect("run devflow gate");
     // A fast waiter can consume the answer and close its gate before the writer's
     // re-check (backlog 999.177); the event below decides whether it was applied.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() || stderr.contains("published after that gate closed"),
-        "the gate answer failed: {stderr}"
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if stderr.contains("published after that gate closed") {
+        assert!(!output.status.success(), "the gate answer: {stderr}");
+    } else {
+        // Rule case 3 (#376): the answer follows to the stop the refused relaunch
+        // records, a failure naming the resume on another agent (exit 1).
+        let (code, line) = rig.follow(output, Some(&answered));
+        assert_eq!(code, 1, "{line}");
+        assert!(
+            line.starts_with(&format!("phase {phase}: stopped by a failure ("))
+                && line.contains(&format!("`devflow resume --phase {phase} --agent <other>`")),
+            "{line}"
+        );
+    }
     rig.wait_for_any(&["gate_relaunch_refused", "workflow_finished"]);
     (rig.events(), rig.events_text())
 }
@@ -956,12 +1021,8 @@ fn after_the_refused_relaunch_status_and_resume_lead_to_another_agent() {
     );
 
     let handed = resume(&["--agent", "codex"]);
-    assert!(
-        handed.status.success(),
-        "resume --agent codex failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&handed.stdout),
-        String::from_utf8_lossy(&handed.stderr)
-    );
+    // Rule case 3 (#376): the resume follows Codex's relaunch to its rate-limit gate.
+    rig.assert_at_rate_limit_gate(rig.follow(handed, None));
     common::wait_for(
         || {
             let events = rig.events();
@@ -1023,7 +1084,7 @@ fn a_rate_limited_claude_run_without_a_fallback_waits_at_a_gate() {
     let rig = Rig::with_reset(phase, Some(resets_at));
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    rig.assert_at_rate_limit_gate(rig.start(&[]));
     rig.wait_for_any(&[
         "rate_limit_resume_scheduled",
         "gate_fired",
@@ -1113,7 +1174,7 @@ fn a_far_rate_limit_gate_routes_to_another_agent_by_stop_then_resume() {
     let rig = Rig::with_reset_supervised(phase, Some(now_epoch() + 2 * 86_400));
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    rig.assert_at_rate_limit_gate(rig.start(&[]));
     rig.wait_for_any(&["gate_fired", "workflow_finished"]);
     let log = rig.events_text();
     let gated = rig.events_named("gate_fired");
@@ -1175,12 +1236,8 @@ fn a_far_rate_limit_gate_routes_to_another_agent_by_stop_then_resume() {
         .hermetic_path(&path)
         .output()
         .expect("run devflow resume");
-    assert!(
-        handed.status.success(),
-        "resume --agent codex failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&handed.stdout),
-        String::from_utf8_lossy(&handed.stderr)
-    );
+    // Rule case 3 (#376): the resume follows Codex's run to the `--until code` cap.
+    rig.assert_at_code_cap(rig.follow(handed, None));
     common::wait_for(
         || {
             rig.events_named("agent_handoff").iter().any(|handoff| {
@@ -1233,7 +1290,7 @@ fn a_passed_reset_relaunches_once_and_a_second_denial_waits() {
     let rig = Rig::with_reset(phase, Some(now_epoch() - 3600));
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    rig.assert_at_rate_limit_gate(rig.start(&[]));
     wait_for_gates(&rig, 2);
     std::thread::sleep(NO_MORE_LAUNCHES_WITHIN);
     let log = rig.events_text();
@@ -1323,7 +1380,7 @@ fn a_future_reset_outlives_the_gate_timeout() {
     let rig = Rig::with_reset(phase, a_future_reset());
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_with_timeout(GATE_TIMEOUT_SECS);
+    rig.assert_at_rate_limit_gate(rig.start_with_timeout(GATE_TIMEOUT_SECS));
     wait_for_gates(&rig, 1);
     std::thread::sleep(Duration::from_secs(GATE_TIMEOUT_SECS) + NO_MORE_LAUNCHES_WITHIN);
     let log = rig.events_text();
@@ -1360,7 +1417,7 @@ fn a_reset_earlier_than_the_gate_timeout_relaunches_at_the_reset() {
     let rig = Rig::with_reset(phase, Some(resets_at));
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_with_timeout(GATE_TIMEOUT_SECS);
+    rig.assert_at_rate_limit_gate(rig.start_with_timeout(GATE_TIMEOUT_SECS));
     wait_for_code_launches(&rig, 2, RELAUNCH_WITHIN);
     std::thread::sleep(NO_MORE_LAUNCHES_WITHIN);
     let log = rig.events_text();
@@ -1398,7 +1455,7 @@ fn a_reset_later_than_the_gate_timeout_relaunches_at_the_reset() {
     let rig = Rig::with_reset(phase, Some(resets_at));
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_with_timeout(GATE_TIMEOUT_SECS);
+    rig.assert_at_rate_limit_gate(rig.start_with_timeout(GATE_TIMEOUT_SECS));
     wait_for_code_launches(&rig, 2, RELAUNCH_WITHIN);
     let log = rig.events_text();
     let events = rig.events();
@@ -1445,7 +1502,7 @@ fn a_denial_without_a_reset_time_is_a_plain_gate() {
     let rig = Rig::with_reset(phase, None);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    rig.assert_at_rate_limit_gate(rig.start(&[]));
     wait_for_gates(&rig, 1);
     std::thread::sleep(NO_MORE_LAUNCHES_WITHIN);
     let log = rig.events_text();
@@ -1478,14 +1535,17 @@ fn a_denial_without_a_reset_time_is_a_plain_gate() {
 /// Answer the waiting rate-limit gate with `gate <verb> <extra>` and wait for the
 /// relaunch's own denial to open the second gate.
 fn answer_and_wait_for_the_relaunch(rig: &Rig, verb: &str, extra: &[&str]) {
+    let answered = rig.code_gate_id();
     let output = rig.gate(verb, extra);
     // A fast waiter can consume the answer and close its gate before the writer's
     // re-check (backlog 999.177); the relaunch below decides whether it was applied.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() || stderr.contains("published after that gate closed"),
-        "gate {verb} failed: {stderr}"
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if stderr.contains("published after that gate closed") {
+        assert!(!output.status.success(), "gate {verb}: {stderr}");
+    } else {
+        // Rule case 3 (#376): the answer follows to the relaunch's own denial gate.
+        rig.assert_at_rate_limit_gate(rig.follow(output, Some(&answered)));
+    }
     wait_for_gates(rig, 2);
 }
 
@@ -1498,7 +1558,7 @@ fn approving_a_rate_limit_gate_relaunches_the_same_stage_on_the_same_agent() {
     let rig = Rig::with_reset(phase, a_future_reset());
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    rig.assert_at_rate_limit_gate(rig.start(&[]));
     wait_for_gates(&rig, 1);
     answer_and_wait_for_the_relaunch(&rig, "approve", &[]);
     let log = rig.events_text();
@@ -1531,7 +1591,7 @@ fn rejecting_a_rate_limit_gate_relaunches_the_same_stage_with_the_note() {
     let rig = Rig::with_reset(phase, a_future_reset());
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    rig.assert_at_rate_limit_gate(rig.start(&[]));
     wait_for_gates(&rig, 1);
     answer_and_wait_for_the_relaunch(&rig, "reject", &["--note", NOTE]);
     let log = rig.events_text();
@@ -1578,7 +1638,7 @@ fn a_handoff_inside_a_phase_worktree_keeps_the_tree_branch_and_uncommitted_work(
     let rig = Rig::with_uncommitted_work(phase);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_in_worktree(&["--fallback-agent", "codex"]);
+    rig.assert_at_code_cap(rig.start_in_worktree(&["--fallback-agent", "codex"]));
     rig.wait_for_any(&[
         "workflow_finished",
         "gate_fired",
