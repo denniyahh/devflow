@@ -476,7 +476,9 @@ held no such write at start, needs the one manual commit. DevFlow makes no
 other write for it and exempts no path.
 
 Reject with a note runs `/gsd-quick` with the note, then Validate, on every
-verification gate. A reject whose note is empty or only whitespace is refused.
+verification gate but `human_needed`. There it runs `/gsd-verify-work`, GSD's
+own route for that status, with the note as the sign-off results, then
+Validate (#409). A reject whose note is empty or only whitespace is refused.
 Abort ends the run.
 
 Accepted limits, fixed upstream: a `gaps_found` report gone stale runs the
@@ -768,13 +770,17 @@ separate root while the gate waits, `cargo install --path crates/devflow-cli
 while the parked run keeps the installed binary. Then answer with
 `devflow gate reject N --stage validate --gate-id <id> --note "<sign-offs done
 and results>"` (`devflow status` prints it with the gate's id filled in), which
-runs `/gsd-quick` with the note and Validate again. If GSD then reads
+runs `/gsd-verify-work` with the note and Validate again. The pass records each
+sign-off in the phase's UAT file. A check that can only run after the run ends
+is recorded as a skip whose reason starts `Deferred follow-up:`, the one form
+GSD's UAT predicate accepts as deferred, and GSD then sets the report to
+`passed` itself; no one edits VERIFICATION.md by hand (#409). If GSD then reads
 `stale`, the re-verify pass runs before the gate opens (#389): in either mode,
 that Validate outcome goes straight to the re-verify pass with no gate and
 counts no Validate failure, even over an ambiguous verdict or a failure counter
 at its cap, and the re-verify pass's own Validate gates as usual. It applies
 only to a reject at a `human_needed` Validate gate, the gate that offers this
-route, whose quick pass completed; a reject at any other Validate gate or at a
+route, whose sign-off pass completed; a reject at any other Validate gate or at a
 gaps Plan gate does not take it. Name `gate reject`: `gate
 approve` also takes `--note`, and an approve reads GSD again and reopens the
 gate without it. DevFlow does not judge the sign-offs itself (Phase 52

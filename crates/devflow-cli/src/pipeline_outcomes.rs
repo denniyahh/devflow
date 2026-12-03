@@ -798,6 +798,9 @@ pub(crate) enum Step {
     Reopen,
     /// `/gsd-quick` with the operator's note, then Validate (D-10).
     Quick(String),
+    /// `/gsd-verify-work` with the operator's note as the sign-off results,
+    /// then Validate: a reject at a `human_needed` gate (#409).
+    VerifyWork(String),
     /// End the run (D-13).
     End,
 }
@@ -813,6 +816,7 @@ impl Step {
             Step::Reverify => "reverify",
             Step::Reopen => "reopen",
             Step::Quick(_) => "quick",
+            Step::VerifyWork(_) => "verify_work",
             Step::End => "end",
         }
     }
@@ -1133,6 +1137,14 @@ pub(crate) fn reject_route_by_kind(
 ) -> RejectRoute {
     match answer_family(kind) {
         AnswerFamily::Verification if note.trim().is_empty() => RejectRoute::Refused(EMPTY_NOTE),
+        // #409: GSD routes `human_needed` to verify-work, which records the
+        // sign-offs and sets the status itself; `/gsd-quick` cannot.
+        AnswerFamily::Verification if kind == Some(GateKind::HumanNeeded) => {
+            RejectRoute::Verification {
+                step: Step::VerifyWork(note.to_string()),
+                kind,
+            }
+        }
         AnswerFamily::Verification => RejectRoute::Verification {
             step: next_step(Trigger::Reject(note)),
             kind,
@@ -1164,6 +1176,9 @@ pub(crate) fn step_phrase(step: &Step) -> &'static str {
         Step::Reverify => "relaunches Code for a re-verify pass, then Validate",
         Step::Reopen => "opens this gate again over GSD's fresh status",
         Step::Quick(_) => "runs `/gsd-quick` with the note, then Validate",
+        Step::VerifyWork(_) => {
+            "runs `/gsd-verify-work` with the note as the sign-off results, then Validate"
+        }
         Step::End => "ends the run",
     }
 }
@@ -1628,8 +1643,9 @@ fn post_run_sign_off_route(phase: PhaseId) -> String {
         " A sign-off that can only run after this run ends: run it with a build installed to \
          a separate root while this gate waits (OPERATIONS.md, How Validate decides), then \
          answer with `devflow gate reject {phase} --stage {stage} --gate-id <this gate's id> \
-         --note \"<sign-offs done and results>\"`: `/gsd-quick` records them and Validate runs \
-         again; if GSD then reads `stale`, the re-verify pass runs before the gate opens.{filled}",
+         --note \"<sign-offs done and results>\"`: `/gsd-verify-work` records them, a check that \
+         can only run after this run ends as a skip whose reason starts `Deferred follow-up:`, GSD \
+         sets the report's status, and Validate runs again; if GSD then reads `stale`, the re-verify pass runs before the gate opens.{filled}",
         stage = Stage::Validate,
         filled = filled_in_command_pointer(phase),
     )
@@ -2180,6 +2196,19 @@ fn run_step(
                 project_root,
                 state,
                 FixType::Quick,
+                Some(note),
+                None,
+                LoopBackReason::GateResponse,
+                arm,
+            )
+        }
+        // #409 / #389: the sign-off pass arms the mark in its loop-back commit.
+        Step::VerifyWork(note) => {
+            let arm = stage == Stage::Validate && rejected_kind == Some(GateKind::HumanNeeded);
+            loop_back_to_code(
+                project_root,
+                state,
+                FixType::VerifyWork,
                 Some(note),
                 None,
                 LoopBackReason::GateResponse,
@@ -7423,7 +7452,8 @@ mod tests {
             for needle in [
                 "can only run after this run ends",
                 answer.as_str(),
-                "`/gsd-quick` records them",
+                "`/gsd-verify-work` records them",
+                "a skip whose reason starts `Deferred follow-up:`",
             ] {
                 assert!(context.contains(needle), "{which}: `{needle}`: {context}");
             }
@@ -9409,9 +9439,8 @@ mod tests {
                 "{row}: the reject route is offered"
             );
             let allowed = post_run_sign_off_route(phase);
-            if let Err(why) =
-                leads_with_only_allowing(context, &verification_sentence(phase), &allowed)
-            {
+            let sentence = way_on_sentence(GateKind::HumanNeeded, phase, Stage::Validate, None);
+            if let Err(why) = leads_with_only_allowing(context, &sentence, &allowed) {
                 panic!("{row}: {why}");
             }
         };
@@ -9628,9 +9657,14 @@ mod tests {
                     .contains("`passed` with a Validate pass on this commit over a clean tree"),
             "the approve clause states the finish rule: {sentence}"
         );
+        // The reject clause differs by kind (#409), so only the approve clause
+        // is compared.
+        let (approve_clause, _) = sentence
+            .split_once("; reject")
+            .expect("the sentence names reject after approve");
         for (kind, context) in &verification_contexts {
             assert!(
-                context.contains(&sentence),
+                context.contains(approve_clause),
                 "{kind}: the same approve clause as every verification gate: {context}"
             );
         }
@@ -10027,8 +10061,23 @@ mod tests {
                 ParityCase::Verification(stage) => {
                     let route =
                         reject_route(&parity_gate(PhaseId::new(number), stage, kind), None, NOTE);
+                    let sign_off = kind == Some(GateKind::HumanNeeded);
                     assert!(
-                        matches!(&route, RejectRoute::Verification { step: Step::Quick(note), .. } if note == NOTE),
+                        match &route {
+                            RejectRoute::Verification {
+                                step: Step::VerifyWork(note),
+                                ..
+                            } => {
+                                sign_off && note == NOTE
+                            }
+                            RejectRoute::Verification {
+                                step: Step::Quick(note),
+                                ..
+                            } => {
+                                !sign_off && note == NOTE
+                            }
+                            _ => false,
+                        },
                         "{row}: {route:?}"
                     );
                     let dir = tempfile::tempdir().unwrap();
@@ -10054,13 +10103,18 @@ mod tests {
                         open_and_dispatch(root, &mut state, stage, label, at_ceiling);
                     });
                     let after = workflow::load_state(root, phase).unwrap();
-                    assert_eq!(after.stage, Stage::Code, "{row}: Code runs the quick pass");
-                    assert_eq!(after.code_fix, Some(FixType::Quick), "{row}");
+                    let (fix, command) = if sign_off {
+                        (FixType::VerifyWork, format!("/gsd-verify-work {phase}"))
+                    } else {
+                        (FixType::Quick, "/gsd-quick".to_string())
+                    };
+                    assert_eq!(after.stage, Stage::Code, "{row}: Code runs the fix pass");
+                    assert_eq!(after.code_fix, Some(fix), "{row}");
                     assert_eq!(after.code_fix_note.as_deref(), Some(NOTE), "{row}");
                     assert!(!after.gap_closure_pass, "{row}: the gap marker is cleared");
                     assert!(
-                        claude_launch_prompt(&after).contains("/gsd-quick"),
-                        "{row}: the launch runs /gsd-quick"
+                        claude_launch_prompt(&after).contains(&command),
+                        "{row}: the launch runs {command}"
                     );
                     assert_eq!(
                         events_named(root, phase, "phase_failure_budget_reset").len(),
@@ -11224,6 +11278,9 @@ mod tests {
             PropTrigger::AfterValidate(Mode::Auto) => row(true).to_string(),
             PropTrigger::Approve => row(false).to_string(),
             PropTrigger::Reject(note) if note.trim().is_empty() => "refused".to_string(),
+            PropTrigger::Reject(_) if input.kind == Some(GateKind::HumanNeeded) => {
+                "verify_work".to_string()
+            }
             PropTrigger::Reject(_) => "quick".to_string(),
             PropTrigger::Abort => "end".to_string(),
         }
@@ -11675,10 +11732,10 @@ mod tests {
         let mut state = workflow::load_state(root, phase).unwrap();
         assert_eq!(
             (state.stage, state.code_fix),
-            (Stage::Code, Some(FixType::Quick)),
-            "premise: the reject runs the quick pass"
+            (Stage::Code, Some(FixType::VerifyWork)),
+            "premise: the reject runs the sign-off pass"
         );
-        // The quick pass's Code completed: its success moves the run to Validate.
+        // The sign-off pass's Code completed: its success moves the run to Validate.
         let _ = transition(root, &mut state, Stage::Validate);
         let state = workflow::load_state(root, phase).unwrap();
         assert_eq!(state.stage, Stage::Validate, "premise: {state:?}");
