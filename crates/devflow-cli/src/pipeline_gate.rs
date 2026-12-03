@@ -33,6 +33,11 @@ use devflow_core::state::State;
 use devflow_core::workflow;
 use devflow_core::{events, registry, reset_time};
 use std::path::Path;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tracing::info;
 
 /// The stop reason [`transition`] records when the `--until` cap halts the run after
@@ -989,6 +994,31 @@ pub(crate) fn fire_gate_notify_events(
         "notify_fired",
         serde_json::json!({ "stage": stage.to_string(), "unexpected": unexpected }),
     );
+}
+
+/// How often [`QuestionNotifyWatch`] looks for its stage's open question gate.
+pub(crate) const QUESTION_NOTIFY_POLL: Duration = Duration::from_millis(500);
+
+/// Runs the notify hook once for each question gate an agent opens at the runner's
+/// stage (D-10, D-12).
+pub(crate) struct QuestionNotifyWatch {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    polls: Arc<AtomicUsize>,
+}
+
+impl QuestionNotifyWatch {
+    /// Start watching `stage`'s question gate.
+    pub(crate) fn engage(_project_root: &Path, _phase: PhaseId, _stage: Stage) -> Option<Self> {
+        None
+    }
+
+    /// How many looks the watch has finished.
+    #[cfg(test)]
+    fn polls(&self) -> usize {
+        self.polls.load(Ordering::SeqCst)
+    }
 }
 
 /// The body [`run_gate_with_timeout`] and [`run_gate_with_event_context`] share.
@@ -2243,6 +2273,231 @@ mod tests {
         }
 
         run_a_gate_entry(PhaseId::new(5193), None);
+    }
+
+    /// A notify command that appends the hook's context as one line to `marker`,
+    /// then runs `tail`.
+    fn appending_hook(marker: &Path, tail: &str) -> String {
+        format!(
+            "printf '%s\\n' \"$DEVFLOW_GATE_CONTEXT\" >> '{}'{tail}",
+            marker.display()
+        )
+    }
+
+    /// Runs the test `name` in a child whose notify command is an [`appending_hook`]
+    /// on a fresh marker, followed by `tail`.
+    fn run_with_an_appending_hook(name: &str, tail: &str) {
+        let scratch = tempfile::tempdir().unwrap();
+        run_in_a_child(
+            name,
+            Some(&appending_hook(&scratch.path().join("marker"), tail)),
+        );
+    }
+
+    /// The marker of the [`appending_hook`] in this child's environment.
+    fn the_hooks_marker() -> std::path::PathBuf {
+        let cmd = std::env::var(devflow_core::gates::GATE_NOTIFY_CMD_ENV)
+            .expect("the child carries the notify command");
+        let (_, quoted) = cmd.split_once(">> '").expect("an appending hook");
+        let (path, _) = quoted.split_once('\'').expect("a quoted marker");
+        std::path::PathBuf::from(path)
+    }
+
+    fn marker_lines(marker: &Path) -> Vec<String> {
+        std::fs::read_to_string(marker)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A two-option question asking `question`.
+    fn a_question(question: &str) -> devflow_core::question::QuestionSpec {
+        use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+        let option = |id: &str| QuestionOption {
+            id: id.to_string(),
+            label: id.to_string(),
+            description: None,
+        };
+        QuestionSpec {
+            question_id: devflow_core::question::new_question_id(),
+            question: question.to_string(),
+            options: vec![option("one"), option("two")],
+            context: None,
+            kind: QuestionKind::Decision,
+            recommended: None,
+        }
+    }
+
+    /// Waits until `watch` has finished `more` looks after this call.
+    fn wait_for_polls(watch: &QuestionNotifyWatch, more: usize) {
+        let target = watch.polls() + more;
+        let deadline = std::time::Instant::now() + QUESTION_NOTIFY_POLL * 20;
+        while watch.polls() < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watch finished {} of {target} looks",
+                watch.polls()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until `predicate` holds, failing with `what` after ten seconds.
+    fn wait_until(what: &str, predicate: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !predicate() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// D-10, D-12: the runner's question watch runs the hook once for an open question
+    /// gate at its stage and records `notify_fired` naming the stop and the gate, and
+    /// two more looks at the same gate run nothing more.
+    #[test]
+    fn the_question_watch_fires_the_hook_once_per_open_question() {
+        const NAME: &str =
+            "pipeline_gate::tests::the_question_watch_fires_the_hook_once_per_open_question";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_with_an_appending_hook(NAME, "");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5541), Stage::Code);
+        let watch = QuestionNotifyWatch::engage(root, phase, stage)
+            .expect("a set variable engages the watch");
+        let spec = a_question("Pick a budget");
+        let (opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+
+        wait_until("no notify_fired for the open question", || {
+            !events_named(root, "notify_fired").is_empty()
+        });
+        wait_for_polls(&watch, 2);
+
+        assert_eq!(
+            marker_lines(&the_hooks_marker()),
+            vec![devflow_core::question::render_question_context(&spec)],
+            "one hook run, carrying the question"
+        );
+        let fired = events_named(root, "notify_fired");
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0]["stop"], "question_open", "{fired:?}");
+        assert_eq!(fired[0]["gate_id"], opened.gate_id.as_str(), "{fired:?}");
+        assert_eq!(fired[0]["stage"], "code", "{fired:?}");
+        drop(watch);
+        registration.finish();
+    }
+
+    /// Control: with no notify command in the environment the watch starts nothing,
+    /// and a planted question records no `notify_fired`.
+    #[test]
+    fn the_question_watch_engages_nothing_without_the_variable() {
+        const NAME: &str =
+            "pipeline_gate::tests::the_question_watch_engages_nothing_without_the_variable";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_in_a_child(NAME, None);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5542), Stage::Code);
+
+        let watch = QuestionNotifyWatch::engage(root, phase, stage);
+        let (_opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &a_question("Pick one")).unwrap();
+        std::thread::sleep(QUESTION_NOTIFY_POLL * 2);
+
+        assert!(watch.is_none(), "no notify command, no watch thread");
+        assert!(events_named(root, "notify_fired").is_empty());
+        registration.finish();
+    }
+
+    /// A dropped watch looks no more: a question planted after the drop runs no hook.
+    #[test]
+    fn dropping_the_question_watch_stops_it() {
+        const NAME: &str = "pipeline_gate::tests::dropping_the_question_watch_stops_it";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_with_an_appending_hook(NAME, "");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5543), Stage::Code);
+        let watch = QuestionNotifyWatch::engage(root, phase, stage)
+            .expect("a set variable engages the watch");
+        wait_for_polls(&watch, 1);
+        drop(watch);
+
+        let (_opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &a_question("Pick one")).unwrap();
+        std::thread::sleep(QUESTION_NOTIFY_POLL * 2);
+
+        assert!(!the_hooks_marker().exists(), "a dropped watch ran the hook");
+        assert!(events_named(root, "notify_fired").is_empty());
+        registration.finish();
+    }
+
+    /// A drop is prompt while the watch's hook is still running: the drop cancels it.
+    #[test]
+    fn dropping_the_question_watch_returns_promptly_while_its_hook_runs() {
+        const NAME: &str = "pipeline_gate::tests::dropping_the_question_watch_returns_promptly_while_its_hook_runs";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_with_an_appending_hook(NAME, "; sleep 600");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5544), Stage::Code);
+        let watch = QuestionNotifyWatch::engage(root, phase, stage)
+            .expect("a set variable engages the watch");
+        let (_opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &a_question("Pick one")).unwrap();
+        let marker = the_hooks_marker();
+        wait_until("the hook never started", || marker.exists());
+
+        let started = std::time::Instant::now();
+        drop(watch);
+        let took = started.elapsed();
+
+        assert!(
+            took < QUESTION_NOTIFY_POLL * 2,
+            "the drop took {took:?} while the hook ran"
+        );
+        registration.finish();
+    }
+
+    /// D-10's one exception (operator decision 5 of round 2): a question gate opened
+    /// and closed between two looks is not announced, since the stop no longer exists.
+    #[test]
+    fn a_question_closed_before_the_next_poll_is_not_notified() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_question_closed_before_the_next_poll_is_not_notified";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_with_an_appending_hook(NAME, "");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(5545), Stage::Code);
+        let watch = QuestionNotifyWatch::engage(root, phase, stage)
+            .expect("a set variable engages the watch");
+        wait_for_polls(&watch, 1);
+
+        let (_opened, registration) =
+            Gates::open_question_registered(root, phase, stage, &a_question("Pick one")).unwrap();
+        registration.finish();
+        Gates::close(root, phase, stage).unwrap();
+        wait_for_polls(&watch, 2);
+
+        assert!(
+            !the_hooks_marker().exists(),
+            "a closed question was notified"
+        );
+        assert!(events_named(root, "notify_fired").is_empty());
+        drop(watch);
     }
 
     /// IN-10 (49-REVIEW.md), reproduced against the gate entry: a state file left
