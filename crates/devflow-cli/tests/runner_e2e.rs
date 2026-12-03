@@ -178,6 +178,29 @@ impl RunnerFixture {
         output
     }
 
+    /// `devflow gate <args>` answering the phase's one open gate from a second
+    /// process. The verb follows the run (#376), so its result is followed to the
+    /// next stop with `common::follow_to_a_stop`, which refuses a line naming the
+    /// answered gate; that stop's code and line.
+    fn answer_and_follow(&self, args: &[&str]) -> (i32, String) {
+        let open = devflow_core::gates::Gates::list_open(&self.root);
+        assert_eq!(open.len(), 1, "one open gate to answer: {open:?}");
+        let answered = open[0].gate_id.to_string();
+        let output = self
+            .devflow()
+            .arg("gate")
+            .args(args)
+            .output()
+            .expect("run devflow gate");
+        common::follow_to_a_stop(
+            &self.home,
+            &self.root,
+            &self.phase.to_string(),
+            output,
+            Some(&answered),
+        )
+    }
+
     /// Whether `stage`'s gate is open: its file exists and its `gate_fired` is in the
     /// log. The runner publishes the file just before it records the event, so a test
     /// that read the log on the file alone could miss the event.
@@ -620,7 +643,14 @@ fn a_runner_drives_plan_code_validate_and_finishes_after_a_gate_approve_from_a_s
     );
 
     let number = phase.to_string();
-    fixture.gate(&["approve", &number]);
+    let stop = fixture.answer_and_follow(&["approve", &number]);
+    // The approve follows the run to its finish (#376).
+    assert_eq!(stop.0, 0, "{}", stop.1);
+    assert!(
+        stop.1.starts_with(&format!("phase {number}: finished — ")),
+        "{}",
+        stop.1
+    );
     let output = runner.wait();
     assert!(
         exited_zero(output.status),
@@ -678,7 +708,16 @@ fn a_runner_at_a_rejected_gate_does_not_finish() {
     );
     assert_eq!(fired(&fixture), 1, "one Validate gate before the reject");
 
-    fixture.gate(&["reject", &number, "--note", "fix the thing"]);
+    let stop = fixture.answer_and_follow(&["reject", &number, "--note", "fix the thing"]);
+    // The reject follows the run to the next Validate gate (#376), never the
+    // answered one.
+    assert_eq!(stop.0, 0, "{}", stop.1);
+    assert!(
+        stop.1
+            .starts_with(&format!("phase {number}: waiting at its validate gate — ")),
+        "{}",
+        stop.1
+    );
     common::wait_for(
         || fired(&fixture) >= 2 || !runner.running(),
         RUNNER_WAIT,
@@ -1418,7 +1457,17 @@ fn run_approving_a_plan_gate(fixture: &RunnerFixture) -> (u32, Output, bool) {
             fixture.lines_beside_agent("ppids").is_empty(),
             "the Plan agent ran before its preflight gate was answered"
         );
-        fixture.gate(&["approve", &fixture.phase.to_string()]);
+        let stop = fixture.answer_and_follow(&["approve", &fixture.phase.to_string()]);
+        // The approve follows the run to its `--until plan` cap (#376).
+        let phase = fixture.phase;
+        assert_eq!(stop.0, 0, "{}", stop.1);
+        assert!(
+            stop.1.starts_with(&format!(
+                "phase {phase}: stopped after plan completed (--until plan) — "
+            )),
+            "{}",
+            stop.1
+        );
     }
     let output = runner.wait();
     // A stage that ran outside the runner (a detached `__monitor`) is ended here.
