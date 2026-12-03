@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-04-PLAN.md
-last_updated: "2026-12-03T01:00:54.327Z"
+stopped_at: Completed 54.3-05-PLAN.md
+last_updated: "2026-12-03T01:37:48.187Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: 78e94637bdb3ab8f57fa469cf2c550023fc87a14
+state_head: eef1cf8f6db773225bb4ab46e66811535bc4ea7a
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 141
+  completed_plans: 142
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 7 of 13
+Plan: 8 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1146,6 +1146,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-13: start's pre-follow lines go to stderr; pre_follow_out keeps a dry run's carried-failures warning, fallback notice and devflow.toml note on stdout
 - [Phase 54.3]: 54.3-04: a follow holds the answered gate as still running until gate_resolved, question_answered or question_closed names it; gate_answer_refused keeps it held until a gate with another id opens
 - [Phase 54.3]: 54.3-04: a followed launch's record whose state names a later launch is reported in its own line and code; a launch with no record and a later launch's state is superseded (exit 1)
+- [Phase 54.3]: 54.3-05: every e2e call that expects a stop goes through common::follow_to_a_stop (returns at once when the first code is not 75), so no assertion depends on a stop arriving inside one 8 s follow
+- [Phase 54.3]: 54.3-05: Plan 12's launch_id on workflow_finished is asserted as a 16-digit hex id and left out of supervisor_e2e's payload comparisons
 
 ## Roadmap Evolution
 
@@ -1396,11 +1398,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P12 | 31m | 3 tasks | 8 files |
 | Phase 54.3 P13 | 16min | 2 tasks | 5 files |
 | Phase 54.3 P04 | 30m | 3 tasks | 10 files |
+| Phase 54.3 P05 | 34m | 3 tasks | 14 files |
 
 ## Session
 
-**Last session:** 2026-12-03T01:00:50.357Z
-**Stopped at:** Completed 54.3-04-PLAN.md
+**Last session:** 2026-12-03T01:37:44.523Z
+**Stopped at:** Completed 54.3-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
