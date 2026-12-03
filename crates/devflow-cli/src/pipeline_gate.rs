@@ -23,6 +23,7 @@ use crate::CliError;
 use crate::config_parse::gate_timeout_secs;
 use crate::pipeline_launch::{GateWaitEnd, StageLaunch, close_gate, commit, launch_stage};
 use crate::pipeline_outcomes::{Answer, FinishPermit, truncate_reason};
+use crate::wait::StopKind;
 use devflow_core::gates::{self, Claim, GateAction, GateFile, GateId, GateKind, GateLabel, Gates};
 use devflow_core::mode;
 use devflow_core::phase_id::PhaseId;
@@ -124,7 +125,7 @@ fn end_paused_run(project_root: &Path, state: &State, completed: Stage) {
         project_root,
         state,
         completed,
-        "paused",
+        StopKind::Paused,
         &format!(
             "phase {} paused after {completed} completed (devflow pause); continue it with `devflow resume --phase {}`",
             state.phase, state.phase
@@ -273,7 +274,7 @@ pub(crate) fn transition(
                 project_root,
                 state,
                 from,
-                "stopped_at",
+                StopKind::UntilCap,
                 &format!(
                     "phase {} stopped after {from} completed (--until {from})",
                     state.phase
@@ -412,7 +413,7 @@ pub(crate) fn finish_run(
         project_root,
         state,
         Stage::Validate,
-        "finished",
+        StopKind::Finished,
         &format!(
             "phase {} finished: Validate passed; the worktree and branch are kept{}",
             state.phase,
@@ -437,17 +438,38 @@ fn finish_pause_note(pause_cleared: bool) -> &'static str {
     }
 }
 
-/// Fire the notify command once for a run that has ended at `stage`, then
-/// record `notify_fired` with the end's `reason` (D-06, D-29). Called after
-/// `workflow_finished`, by each site that emits it.
-fn notify_run_end(project_root: &Path, state: &State, stage: Stage, reason: &str, context: &str) {
+/// Fire the notify command once for a run that has stopped at `stage` as `kind`, then
+/// record `notify_fired` naming the stop, beside the `reason` older logs carry (D-06,
+/// D-10, D-29). Called after the stop's own record: `workflow_finished`, by each site
+/// that emits it, `workflow_aborted`, and a failure stop's commit.
+pub(crate) fn notify_run_end(
+    project_root: &Path,
+    state: &State,
+    stage: Stage,
+    kind: StopKind,
+    context: &str,
+) {
     gates::fire_gate_notify_with_fallback(state.phase, stage, context, false, None);
     events::emit(
         project_root,
         state.phase,
         "notify_fired",
-        serde_json::json!({ "stage": stage.to_string(), "unexpected": false, "reason": reason }),
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "unexpected": false,
+            "reason": run_end_reason(kind),
+            "stop": kind.name(),
+        }),
     );
+}
+
+/// The `reason` a run end's `notify_fired` has carried since D-06, kept for readers of
+/// older logs: an `--until` halt's is `stopped_at`, every other stop's its name.
+fn run_end_reason(kind: StopKind) -> &'static str {
+    match kind {
+        StopKind::UntilCap => "stopped_at",
+        other => other.name(),
+    }
 }
 
 /// Why the pipeline is looping back to Code, recorded on the `loop_back`
@@ -961,6 +983,7 @@ pub(crate) fn run_gate_with_timeout(
 /// Notify the operator of an opened gate, the one way every gate does (D-11):
 /// emit `gate_fired` carrying the opened gate's `gate_id` (R3-M2), run the notify hook (`notify_cmd` unless
 /// `DEVFLOW_GATE_NOTIFY_CMD` overrides it), then emit `notify_fired`. The
+/// `notify_fired` names the gate's stop ([`StopKind::of_gate`]). The
 /// hook run is bounded by [`gates::NOTIFY_HOOK_TIMEOUT`] and killed as soon as
 /// `cancel` answers `true`. Only the runner calls it: the `__ask` server
 /// records a question gate's `gate_fired` alone (D-12, #321).
@@ -977,6 +1000,7 @@ pub(crate) fn fire_gate_notify_events(
     notify_cmd: Option<&str>,
     cancel: &dyn Fn() -> bool,
 ) {
+    let stop = StopKind::of_gate(kind);
     events::emit(
         project_root,
         phase,
@@ -996,7 +1020,11 @@ pub(crate) fn fire_gate_notify_events(
         project_root,
         phase,
         "notify_fired",
-        serde_json::json!({ "stage": stage.to_string(), "unexpected": unexpected }),
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "unexpected": unexpected,
+            "stop": stop.name(),
+        }),
     );
 }
 
@@ -1134,7 +1162,7 @@ fn notify_question_gate(
         serde_json::json!({
             "stage": stage.to_string(),
             "unexpected": false,
-            "stop": crate::wait::StopKind::QuestionOpen.name(),
+            "stop": StopKind::QuestionOpen.name(),
             "gate_id": gate_id,
         }),
     );
@@ -1497,6 +1525,18 @@ pub(crate) fn abort_recorded(
             "reason": truncate_reason(reason),
             "launch_id": state.launch_id,
         }),
+    );
+    // D-10: both abort variants end here, so an abort notifies once.
+    notify_run_end(
+        project_root,
+        state,
+        state.stage,
+        StopKind::Aborted,
+        &format!(
+            "phase {} aborted: {}",
+            state.phase,
+            gates::render_gate_context(reason, gates::GATE_CONTEXT_DISPLAY_CHARS)
+        ),
     );
     Ok(())
 }

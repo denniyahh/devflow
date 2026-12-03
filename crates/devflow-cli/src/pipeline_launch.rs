@@ -2532,6 +2532,16 @@ fn re_mark_stopped_after_failed_launch(
                 "error": failure,
             }),
         );
+        // D-10, M1, R3-M8: a failed launch, on both branches (the restored Plan cap is
+        // bookkeeping for the next resume), notified from this process's environment
+        // and cut off at STOP_NOTIFY_BOUND.
+        notify_within_stop_bound(
+            &state.project_root,
+            phase,
+            state.stage,
+            StopKind::Failed,
+            &format!("phase {phase} resume launch failed: {failure}"),
+        );
     }
     if let Some(reason) = runner_stop {
         return CliError::Message(format!(

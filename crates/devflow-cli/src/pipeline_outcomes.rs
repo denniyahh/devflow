@@ -2771,6 +2771,20 @@ fn refuse_relaunch(
         }),
     );
     tracing::warn!("phase {phase}: {stop_reason}");
+    // D-10: a failure stop, notified once its stop is committed.
+    crate::pipeline_gate::notify_run_end(
+        project_root,
+        state,
+        stage,
+        crate::wait::StopKind::Failed,
+        &format!(
+            "phase {phase} stopped at {stage}: {}",
+            devflow_core::gates::render_gate_context(
+                &stop_reason,
+                devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS
+            )
+        ),
+    );
     Ok(())
 }
 
@@ -2980,9 +2994,13 @@ mod tests {
             matches!(err, workflow::WorkflowError::MissingState(_)),
             "the abort must clear the state, got {err:?}"
         );
+        // D-10: the abort's notification is the last event, after it.
         let last = devflow_core::events::last_event_for_phase(root, decided).unwrap();
-        assert_eq!(last["event"], "workflow_aborted", "{last}");
-        assert_eq!(last["reason"], ABORT_NOTE, "{last}");
+        assert_eq!(last["stop"], "aborted", "{last}");
+        let aborted =
+            devflow_core::events::last_event_of_kind_for_phase(root, decided, "workflow_aborted")
+                .unwrap();
+        assert_eq!(aborted["reason"], ABORT_NOTE, "{aborted}");
         assert!(
             gate_answer_files(root, decided, Stage::Validate).is_empty(),
             "no answer may outlive the gate it decided"

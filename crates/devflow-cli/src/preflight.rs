@@ -1775,8 +1775,13 @@ mod tests {
             "an aborted preflight must tell its caller not to continue launch_stage"
         );
         assert!(workflow::load_state(root, phase).is_err());
+        // D-10: the abort's notification is the last event, after `workflow_aborted`.
         let last = devflow_core::events::last_event_for_phase(root, phase).unwrap();
-        assert_eq!(last["event"], "workflow_aborted");
+        assert_eq!(last["stop"], "aborted", "{last}");
+        assert!(
+            devflow_core::events::last_event_of_kind_for_phase(root, phase, "workflow_aborted")
+                .is_some()
+        );
     }
 
     // -----------------------------------------------------------------
