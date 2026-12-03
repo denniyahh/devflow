@@ -2111,6 +2111,21 @@ fn handoff_refusal(project_root: &Path, state: &State, to: AgentKind) -> Option<
         .map(HandoffRefusal::Unavailable)
 }
 
+/// The stream a resume writes a handoff's unattended report to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// Where a resume writes the unattended report of a handoff it judged.
+#[allow(dead_code, reason = "RED stub")]
+fn handoff_report_stream(_refused: bool) -> ReportStream {
+    ReportStream::Stdout
+}
+
 /// The error a resume reports for a handoff to `requested` refused at `stage`, the
 /// stage the resume launches.
 fn resume_handoff_refused(requested: AgentKind, stage: Stage, refusal: HandoffRefusal) -> CliError {
@@ -13074,5 +13089,77 @@ mod tests {
         let pending = devflow_core::history::pending_overrides(root, phase, &run);
         assert_eq!(pending.len(), 1, "{pending:?}");
         assert_eq!(pending[0].question_id, "q1");
+    }
+
+    /// The fns whose bodies write nothing to stdout before resume's follow (D-04).
+    const RESUME_BODIES: [&str; 3] = ["resume", "resume_with_fallback", "resume_loaded"];
+
+    /// Whether `code` calls `print!(` or `println!(` (not `eprint!(` / `eprintln!(`).
+    fn prints_to_stdout(code: &str) -> bool {
+        ["print!(", "println!("].iter().any(|needle| {
+            code.match_indices(needle)
+                .any(|(index, _)| !code[..index].ends_with('e'))
+        })
+    }
+
+    /// Each line of [`RESUME_BODIES`] in `source` that writes to stdout: a `print!(` or
+    /// `println!(` that is not an `eprint!(` or `eprintln!(`, or `io::stdout()`.
+    fn resume_stdout_writers(source: &str) -> Vec<String> {
+        let lines = non_test_code_lines(source);
+        let owners = enclosing_top_level_fns(&lines);
+        lines
+            .iter()
+            .zip(&owners)
+            .filter_map(|(line, owner)| {
+                let owner = owner.filter(|owner| RESUME_BODIES.contains(owner))?;
+                let code = code_part(line);
+                (prints_to_stdout(code) || code.contains("io::stdout()"))
+                    .then(|| format!("{owner}: {}", line.trim()))
+            })
+            .collect()
+    }
+
+    /// D-04, operator decision 4: resume's own bodies write no stdout line before its
+    /// follow; the follow's line is the only one.
+    #[test]
+    fn resume_writes_no_stdout_line_before_its_follow() {
+        let mut found = resume_stdout_writers(include_str!("pipeline_launch.rs"));
+        found.extend(resume_stdout_writers(include_str!("preflight.rs")));
+        assert!(found.is_empty(), "stdout writers in resume: {found:#?}");
+    }
+
+    #[test]
+    fn the_resume_stdout_scan_reports_a_planted_writer() {
+        let planted = |body: &str| format!("fn resume_loaded() {{\n    {body}\n}}\n");
+        assert_eq!(
+            resume_stdout_writers(&planted("println!(\"x\");")).len(),
+            1,
+            "a println! is reported"
+        );
+        assert_eq!(
+            resume_stdout_writers(&planted("let _ = writeln!(std::io::stdout(), \"x\");")).len(),
+            1,
+            "a stdout() writer is reported"
+        );
+        assert!(
+            resume_stdout_writers(&planted("eprintln!(\"x\");")).is_empty(),
+            "an eprintln! is not reported"
+        );
+        assert!(
+            resume_stdout_writers(&planted("// println!(\"x\");")).is_empty(),
+            "a commented println! is not reported"
+        );
+        assert!(
+            resume_stdout_writers("fn other() {\n    println!(\"x\");\n}\n").is_empty(),
+            "a writer outside resume's bodies is not reported"
+        );
+    }
+
+    /// R3-C5: a refused handoff keeps its report on stdout, as before this phase; one
+    /// that passes writes it to stderr, since the resume then follows.
+    #[test]
+    fn a_handoff_report_goes_to_stdout_on_refusal_and_stderr_when_it_passes() {
+        assert_eq!(handoff_report_stream(true), ReportStream::Stdout);
+        assert_eq!(handoff_report_stream(false), ReportStream::Stderr);
     }
 }

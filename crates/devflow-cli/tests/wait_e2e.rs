@@ -661,3 +661,204 @@ fn a_slow_launch_still_gets_the_whole_follow_bound() {
         "took {elapsed:?}"
     );
 }
+
+/// The launch id the planted stopped runs carry.
+const PLANTED_LAUNCH: &str = "00000000000000a0";
+
+/// A prepared Claude run of `phase` in `mode`, stopped at `stage` by its own `--until`
+/// cap when `cap` holds (with the cap halt's `workflow_finished` of the planted launch in
+/// the log), or by an operator stop otherwise.
+fn plant_stopped_run(
+    root: &Path,
+    phase: PhaseId,
+    mode: devflow_core::mode::Mode,
+    stage: Stage,
+    cap: bool,
+) {
+    let mut state = devflow_core::state::State::new(
+        phase,
+        devflow_core::state::AgentKind::Claude,
+        mode,
+        root.to_path_buf(),
+    );
+    state.verification_baseline_captured = true;
+    state.stage = stage;
+    state.stopped = true;
+    state.launch_id = Some(PLANTED_LAUNCH.to_string());
+    if cap {
+        state.stop_until = Some(stage);
+        state.stop_reason = Some(format!("stopped after {stage} completed (--until {stage})"));
+        devflow_core::events::emit(
+            root,
+            phase,
+            "workflow_finished",
+            serde_json::json!({ "reason": "stopped_at", "launch_id": PLANTED_LAUNCH }),
+        );
+    } else {
+        state.stop_reason = Some("stopped by the operator (devflow stop)".to_string());
+    }
+    devflow_core::workflow::save_state(&state).unwrap();
+}
+
+/// A `codex` stub beside the parked `claude` in `rig`'s fake bin.
+fn add_codex_stub(rig: &LaunchRig) {
+    devflow_core::test_support::write_executable(
+        &rig.fake_bin.path.join("codex"),
+        "#!/bin/sh\nexit 0\n",
+    );
+}
+
+/// `devflow resume --phase N` with `extra` flags over `rig`.
+fn resume(rig: &LaunchRig, extra: &[&str]) -> (std::process::Output, Duration) {
+    let phase = rig.phase.to_string();
+    let mut args = vec!["resume", "--phase", &phase];
+    args.extend_from_slice(extra);
+    rig.run(&args)
+}
+
+/// D-09: `resume` relaunches, follows the fresh launch and, while the agent works, exits
+/// 75 inside the harness window with the still-running line as its only stdout line.
+#[test]
+fn resume_returns_75_within_the_bound_while_its_agent_runs() {
+    let rig = LaunchRig::new(PhaseId::new(385));
+    plant_stopped_run(
+        &rig.root,
+        rig.phase,
+        devflow_core::mode::Mode::Supervise,
+        Stage::Plan,
+        true,
+    );
+    let (output, elapsed) = resume(&rig, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    only_the_still_running_line(&output, rig.phase);
+    assert!(elapsed < HARNESS_WINDOW, "took {elapsed:?}");
+}
+
+/// R2-C1 end to end: the cap halt the resume cleared is in the log before the resume,
+/// and the follow reports the new launch, not that cap.
+#[test]
+fn a_resume_follows_its_new_launch_not_the_cap_it_cleared() {
+    let rig = LaunchRig::new(PhaseId::new(386));
+    plant_stopped_run(
+        &rig.root,
+        rig.phase,
+        devflow_core::mode::Mode::Supervise,
+        Stage::Plan,
+        true,
+    );
+    let (output, _) = resume(&rig, &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    let line = only_the_still_running_line(&output, rig.phase);
+    assert!(!line.contains("--until"), "{line}");
+}
+
+/// D-04, operator decision 4: a `--reviews` resume prints only the follow's line on
+/// stdout; its reviews-pass notice goes to stderr.
+#[test]
+fn a_reviews_resume_prints_exactly_one_stdout_line() {
+    let rig = LaunchRig::new(PhaseId::new(387));
+    plant_stopped_run(
+        &rig.root,
+        rig.phase,
+        devflow_core::mode::Mode::Supervise,
+        Stage::Plan,
+        true,
+    );
+    let padded = rig.phase.padded();
+    let phase_dir = rig
+        .root
+        .join(".planning/phases")
+        .join(format!("{padded}-wait-fixture"));
+    std::fs::create_dir_all(&phase_dir).unwrap();
+    std::fs::write(
+        phase_dir.join(format!("{padded}-REVIEWS.md")),
+        "# Reviews\n",
+    )
+    .unwrap();
+    let (output, _) = resume(&rig, &["--reviews"]);
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    only_the_still_running_line(&output, rig.phase);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Plan reruns as a reviews pass"),
+        "{}",
+        describe(&output)
+    );
+}
+
+/// D-04: a resume that re-arms a fallback agent prints its notice on stderr, and only
+/// the follow's line on stdout.
+#[test]
+fn a_resume_with_a_fallback_agent_prints_its_notice_on_stderr() {
+    let rig = LaunchRig::new(PhaseId::new(388));
+    add_codex_stub(&rig);
+    plant_stopped_run(
+        &rig.root,
+        rig.phase,
+        devflow_core::mode::Mode::Supervise,
+        Stage::Plan,
+        true,
+    );
+    let (output, _) = resume(&rig, &["--fallback-agent", "codex"]);
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    only_the_still_running_line(&output, rig.phase);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "fallback agent: codex takes over the Code stage once if claude is rate-limited"
+        ),
+        "{}",
+        describe(&output)
+    );
+}
+
+/// R3-C5, D-04: a refused `resume --agent` keeps its output as before this phase: the
+/// unattended report on stdout, the refusal on stderr, and no follow.
+#[test]
+fn a_refused_agent_handoff_keeps_its_output() {
+    let rig = LaunchRig::new(PhaseId::new(389));
+    add_codex_stub(&rig);
+    plant_stopped_run(
+        &rig.root,
+        rig.phase,
+        devflow_core::mode::Mode::Auto,
+        Stage::Code,
+        false,
+    );
+    assert!(
+        !rig.root.join(".planning/config.json").exists(),
+        "premise: no GSD config to hold the chain flag"
+    );
+    let (output, _) = resume(&rig, &["--agent", "codex"]);
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("handoff to codex refused"),
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        stdout.contains("GSD config can hold the chain flag"),
+        "{}",
+        describe(&output)
+    );
+    assert!(!stdout.contains("still running"), "{}", describe(&output));
+}
