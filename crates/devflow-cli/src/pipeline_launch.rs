@@ -10839,16 +10839,14 @@ mod tests {
 
     // ---- 50-23 Task 3: a stop after safe point 3 is forwarded (RV-04) ----
 
-    /// CR-03 and WR-10's successor: a hand-run `advance` whose environment names a
-    /// notify command persists it where it reads it, so it survives an advance that
-    /// fails before any later write. With the variable unset nothing is written at
-    /// all: the file is the same inode with the same bytes, since every write
-    /// replaces it by rename.
+    /// D-12 (#321): a hand-run `advance` never writes the notify command, whether its
+    /// environment names one or not. In both children the failed advance leaves the
+    /// state file the same inode with the same bytes, since every write replaces it
+    /// by rename, and the planted command is still the one on disk.
     #[test]
-    fn advance_commits_a_changed_notify_command_where_it_sets_it() {
+    fn advance_never_writes_the_notify_command() {
         use std::os::unix::fs::MetadataExt;
-        const NAME: &str =
-            "pipeline_launch::tests::advance_commits_a_changed_notify_command_where_it_sets_it";
+        const NAME: &str = "pipeline_launch::tests::advance_never_writes_the_notify_command";
         const PERSISTED: &str = ": persisted";
         const EXPORTED: &str = ": exported";
         if !devflow_core::test_support::in_child_test(NAME) {
@@ -10884,23 +10882,19 @@ mod tests {
             .expect_err("the stage mismatch fails the advance before any later write");
         assert!(err.to_string().contains("stage mismatch"), "{err}");
 
-        if std::env::var_os(devflow_core::gates::GATE_NOTIFY_CMD_ENV).is_some() {
-            assert_eq!(
-                workflow::load_state(root, phase)
-                    .unwrap()
-                    .gate_notify_cmd
-                    .as_deref(),
-                Some(EXPORTED),
-                "the exported command is on disk despite the failed advance"
-            );
-        } else {
-            assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().ino(),
-                inode_before,
-                "no write happens when the command did not change"
-            );
-        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode_before,
+            "the advance must not rewrite the state file"
+        );
+        assert_eq!(
+            workflow::load_state(root, phase)
+                .unwrap()
+                .gate_notify_cmd
+                .as_deref(),
+            Some(PERSISTED)
+        );
     }
 
     /// 54.3 R2-C1: the commit `resume` makes before it launches carries a fresh launch
