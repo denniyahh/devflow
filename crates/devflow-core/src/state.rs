@@ -258,20 +258,13 @@ pub struct State {
     /// in the run; it is not consumed by the first refusal.
     #[serde(default)]
     pub canary: Option<crate::canary::CanaryOutcome>,
-    /// Operator-configured gate notify hook command: the one place a run's
-    /// command lives. `devflow start`, `resume` and `advance` apply
-    /// `DEVFLOW_GATE_NOTIFY_CMD` to it (unset keeps, empty clears, set
-    /// replaces; [`crate::gates::persisted_notify_cmd_after_env`]); never
-    /// [`State::new`], so constructing a state never reads the environment.
-    /// The unset arms of `resume` and `advance` are pinned by
-    /// `resume_with_the_variable_unset_keeps_the_saved_command` and
-    /// `advance_gate_runs_the_persisted_command_when_the_variable_is_unset`.
-    /// The detached monitor chain does not carry the variable. A gate takes
-    /// this field from the state file as it stands at gate entry, so an
-    /// on-disk edit made before the gate opens is the command it fires, and
-    /// an edit made while it waits survives its resolution. The stale-build
-    /// block's notify (`staleness.rs`) opens no gate and fires from the copy
-    /// its caller holds.
+    /// A gate notify hook command a state file may carry. Kept so state files
+    /// from earlier binaries load; DevFlow never runs it (#321, D-12): a
+    /// file in the repository must not supply a shell command. The hook
+    /// command comes only from `DEVFLOW_GATE_NOTIFY_CMD` in the runner's own
+    /// environment. Pinned by
+    /// `a_command_in_the_state_file_is_never_run_when_the_variable_is_unset`
+    /// and `a_notify_command_in_the_state_file_is_never_run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_notify_cmd: Option<String>,
     /// The agent a rate-limited Code stage hands off to (SUPV-02, D-01).

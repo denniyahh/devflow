@@ -2133,11 +2133,12 @@ fn strip_notify_env_doc_names_exactly_its_call_sites() {
     );
 }
 
-/// The tests `gate_notify_cmd`'s doc comment must cite: they pin the `resume`
-/// and `advance` arms that keep the saved command when the variable is unset.
+/// The tests `gate_notify_cmd`'s doc comment must cite: they pin the field
+/// never being run (#321, D-12), end to end through a real runner and at the
+/// runner's gate entry.
 const GATE_NOTIFY_CMD_PINNING_TESTS: &[&str] = &[
-    "resume_with_the_variable_unset_keeps_the_saved_command",
-    "advance_gate_runs_the_persisted_command_when_the_variable_is_unset",
+    "a_command_in_the_state_file_is_never_run_when_the_variable_is_unset",
+    "a_notify_command_in_the_state_file_is_never_run",
 ];
 
 /// For each of `required`, whether the `///` comment above `pub gate_notify_cmd:`
@@ -2166,9 +2167,9 @@ fn gate_notify_cmd_citation_findings(
     findings
 }
 
-/// `gate_notify_cmd`'s doc comment cites the tests that pin its unset-keeps
-/// arms for `resume` and `advance`, and each cited test exists, so a renamed
-/// or deleted pinning test fails here until the comment follows it.
+/// `gate_notify_cmd`'s doc comment cites the tests that pin the field never
+/// being run, and each cited test exists, so a renamed or deleted pinning test
+/// fails here until the comment follows it.
 #[test]
 fn gate_notify_cmd_doc_cites_the_tests_that_pin_it() {
     let declaration = "    pub gate_notify_cmd: Option<String>,\n";
