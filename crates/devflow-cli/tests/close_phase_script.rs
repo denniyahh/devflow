@@ -422,6 +422,34 @@ fn pr_stops_on_a_skipped_commit_line_and_pushes_nothing() {
 }
 
 #[test]
+fn pr_stops_on_a_skipped_commit_made_on_the_phase_branch() {
+    let fixture = Fixture::new("passed");
+    let phase_commit = fixture.git(&["rev-parse", "--short", PHASE_BRANCH]);
+    let line = format!("  skipped {} fix(x): y", phase_commit.trim());
+    fixture.ctl("cutter-out", &format!("{line}\n"));
+    let out = fixture.run("pr");
+    assert_refused(&out, &line);
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+}
+
+#[test]
+fn pr_ignores_a_skipped_commit_made_before_the_phase_forked() {
+    let fixture = Fixture::new("passed");
+    let fork = fixture.git(&["merge-base", "HEAD", PHASE_BRANCH]);
+    let short = &fork.trim()[..7];
+    fixture.ctl(
+        "cutter-out",
+        &format!("  skipped {short} chore: workspace history\n"),
+    );
+    let out = fixture.run("pr");
+    assert!(
+        fixture.state_dir().join("cut.ok").exists(),
+        "an inherited workspace commit must not stop the cut: {}",
+        describe(&out)
+    );
+}
+
+#[test]
 fn pr_rerun_refuses_a_pr_branch_it_did_not_approve() {
     let fixture = Fixture::new("passed");
     fixture.ctl("cutter-out", "  skipped abc1234 fix(x): y\n");

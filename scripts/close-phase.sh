@@ -154,6 +154,21 @@ reject_unapproved_pr_branch() {
     fi
 }
 
+# Drops skipped-commit lines for commits made before the phase forked from the
+# workspace: they never reach develop under their own ids and are not the
+# phase's to replay. Keeps every other line, and any id git cannot resolve.
+phase_problems() {
+    local fork line sha
+    fork="$(git merge-base "$WORKSPACE_BRANCH" "$PHASE_BRANCH")"
+    while IFS= read -r line; do
+        sha="$(sed -nE 's/^ *skipped ([0-9a-f]+) .*/\1/p' <<<"$line")"
+        if [ -n "$sha" ] && git merge-base --is-ancestor "$sha" "$fork" 2>/dev/null; then
+            continue
+        fi
+        printf '%s\n' "$line"
+    done
+}
+
 cut_step() {
     local source worktree rc=0 problems
     source="$(git rev-parse "$PHASE_BRANCH")"
@@ -166,7 +181,7 @@ cut_step() {
     say "Cut: running $CUTTER --phase $PHASE in $worktree"
     run_logged cut.log in_dir "$worktree" "$CUTTER" --phase "$PHASE" || rc=$?
     [ "$rc" -eq 0 ] || die "the cut exited $rc; log: $STATE_DIR/cut.log"
-    problems="$(grep -E '^ *skipped [0-9a-f]+ |warning: these paths do not match' "$STATE_DIR/cut.log" || true)"
+    problems="$(grep -E '^ *skipped [0-9a-f]+ |warning: these paths do not match' "$STATE_DIR/cut.log" | phase_problems || true)"
     if [ -n "$problems" ]; then
         printf '%s\n' "$problems" >&2
         die "the cut left out commits or reported paths that differ; resolve them (cut --include) and re-run. Log: $STATE_DIR/cut.log"
