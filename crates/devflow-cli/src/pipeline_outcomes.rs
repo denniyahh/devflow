@@ -14,8 +14,8 @@
 
 use crate::CliError;
 use crate::pipeline_gate::{
-    LoopBackReason, abort, finish_run, loop_back_to_code, pause_before_relaunch, run_gate,
-    run_gate_with_event_context, transition,
+    LoopBackReason, abort, abort_recorded, finish_run, loop_back_to_code, pause_before_relaunch,
+    run_gate, run_gate_with_event_context, transition,
 };
 use crate::pipeline_launch::{
     StageLaunch, close_gate, commit, launch_stage, record_relaunch_note, recorded_canary_refusal,
@@ -747,6 +747,16 @@ pub(crate) fn validate_gate_kind(
     }
 }
 
+/// #389 (Q2 = d): whether this Validate outcome is the one that follows the
+/// quick pass of a reject at a `human_needed` Validate gate
+/// ([`State::validate_reject_quick_pass`]) and GSD reads `stale`: it then goes
+/// straight to the re-verify pass, in either mode, with no gate and no counted
+/// failure. The re-verify pass's own Validate routes as any other.
+pub(crate) fn reverify_after_validate_reject(state: &State, read: &ValidateRead) -> bool {
+    state.validate_reject_quick_pass
+        && matches!(read, Ok(report) if report.status == GsdStatus::Stale)
+}
+
 /// What a routing decision is asked about (D-45 rule 2): the end of a Validate
 /// in `mode`, or an answer. Only the two status-bearing triggers carry
 /// [`Evidence`].
@@ -1052,7 +1062,13 @@ pub(crate) enum ApproveRoute {
 #[derive(Debug)]
 pub(crate) enum RejectRoute {
     /// A verification gate's reject: `/gsd-quick` with the note (D-10).
-    Verification(Step),
+    Verification {
+        /// The step [`next_step`] chose.
+        step: Step,
+        /// The kind the gate file on disk records, which decides whether the
+        /// quick pass arms the #389 mark ([`run_step`]).
+        kind: Option<GateKind>,
+    },
     /// A status-less gate's reject (D-39).
     StatusLess(StatusLessStep),
     /// The reject is refused.
@@ -1117,7 +1133,10 @@ pub(crate) fn reject_route_by_kind(
 ) -> RejectRoute {
     match answer_family(kind) {
         AnswerFamily::Verification if note.trim().is_empty() => RejectRoute::Refused(EMPTY_NOTE),
-        AnswerFamily::Verification => RejectRoute::Verification(next_step(Trigger::Reject(note))),
+        AnswerFamily::Verification => RejectRoute::Verification {
+            step: next_step(Trigger::Reject(note)),
+            kind,
+        },
         family @ (AnswerFamily::StageFailure
         | AnswerFamily::RateLimit
         | AnswerFamily::Preflight
@@ -1215,7 +1234,7 @@ pub(crate) fn way_on_sentence(
         }
     };
     let reject = match reject_route_by_kind(Some(kind), canary_refusal, RENDERED_NOTE) {
-        RejectRoute::Verification(step) => Some(step_phrase(&step).to_string()),
+        RejectRoute::Verification { step, .. } => Some(step_phrase(&step).to_string()),
         RejectRoute::StatusLess(step) => Some(status_less_phrase(&step, phase, stage)),
         RejectRoute::Refused(_) => None,
     };
@@ -1333,7 +1352,7 @@ impl Answer {
             | Answer::Reject(RejectRoute::StatusLess(step)) => {
                 serde_json::json!({ "route": step.name() })
             }
-            Answer::Reject(RejectRoute::Verification(step)) => {
+            Answer::Reject(RejectRoute::Verification { step, .. }) => {
                 serde_json::json!({ "route": step.name() })
             }
             Answer::Approve(ApproveRoute::Refused(_)) | Answer::Reject(RejectRoute::Refused(_)) => {
@@ -1595,8 +1614,12 @@ fn emit_verification_read(
 /// The route a `human_needed` gate names for sign-offs that can only run
 /// after the run ends (D-06, 999.254), the Phase 53 close-out route: run them
 /// with a build installed to a separate root while the gate waits, then answer
-/// with `devflow gate reject N --note "<sign-offs done and results>"`, which
-/// runs `/gsd-quick` with the note and Validate again. It names `gate reject`
+/// with `devflow gate reject N --stage validate --gate-id <this gate's id> --note
+/// "<sign-offs done and results>"`, which runs `/gsd-quick` with the note and
+/// Validate again; if GSD then reads `stale`, the re-verify pass runs before the
+/// gate opens (#389). The context is written before the gate's id exists, so it
+/// holds a slot and names `devflow wait` and `devflow status`, which print the
+/// command with the id filled in (R2-M5). It names `gate reject`
 /// because `gate approve` also takes `--note` and would reopen the gate
 /// without it; that `reject` is its one answer word, a route these gates run
 /// (C2). Appended to the first `human_needed` gate and to its reopen.
@@ -1604,8 +1627,11 @@ fn post_run_sign_off_route(phase: PhaseId) -> String {
     format!(
         " A sign-off that can only run after this run ends: run it with a build installed to \
          a separate root while this gate waits (OPERATIONS.md, How Validate decides), then \
-         answer with `devflow gate reject {phase} --note \"<sign-offs done and results>\"`: \
-         `/gsd-quick` records them and Validate runs again."
+         answer with `devflow gate reject {phase} --stage {stage} --gate-id <this gate's id> \
+         --note \"<sign-offs done and results>\"`: `/gsd-quick` records them and Validate runs \
+         again; if GSD then reads `stale`, the re-verify pass runs before the gate opens.{filled}",
+        stage = Stage::Validate,
+        filled = filled_in_command_pointer(phase),
     )
 }
 
@@ -1855,6 +1881,23 @@ pub(crate) fn handle_validate_outcome(
     // did not carry.
     let baseline_absent = state.last_validate_failure_commit_count.is_none();
 
+    // #389 (Q2 = d, D-13): the stale read after the quick pass of a reject at a
+    // `human_needed` Validate gate goes straight to the re-verify pass, in either
+    // mode, ahead of the counter and of the failure-cap and ambiguous gates. It
+    // writes nothing before the step: the loop-back's one commit consumes the
+    // mark, so a runner killed in between resumes here and takes it again.
+    if reverify_after_validate_reject(state, read) {
+        return run_step(
+            project_root,
+            state,
+            Stage::Validate,
+            Step::Reverify,
+            Some(&evidence),
+            loop_back_reason(baseline_absent),
+            None,
+        );
+    }
+
     // D-08: a Validate passes only when the agent says pass AND GSD reports
     // `passed`, so an agent pass over any other status is a recorded failure
     // too. Without that, an agent that always says pass over a report with
@@ -1907,6 +1950,11 @@ pub(crate) fn handle_validate_outcome(
             evidence: &evidence,
         })
     };
+    // #389: every other outcome consumes the mark too, in one commit right after
+    // it selects its step.
+    if state.validate_reject_quick_pass {
+        commit(state, |s| s.validate_reject_quick_pass = false)?;
+    }
     match step {
         Step::Gate => {
             let (context, event_context) = validate_gate_context(
@@ -1942,6 +1990,7 @@ pub(crate) fn handle_validate_outcome(
             step,
             Some(&evidence),
             loop_back_reason(baseline_absent),
+            None,
         ),
     }
 }
@@ -1979,7 +2028,8 @@ pub(crate) fn dispatch_answer(
     match answer {
         // No reset on abort: the phase is ending and `abort` clears its state
         // outright, so there is no budget left to restore.
-        Answer::Abort(reason) => abort(project_root, state, &reason).map(|()| None),
+        // The gate wait recorded `abort_started` before it claimed this answer.
+        Answer::Abort(reason) => abort_recorded(project_root, state, &reason).map(|()| None),
         Answer::Approve(ApproveRoute::Verification { step, evidence }) => {
             // Reset first: its `commit` replaces `state`.
             reset_phase_failures_at_ceiling(project_root, state, ceiling_gate)?;
@@ -1990,9 +2040,10 @@ pub(crate) fn dispatch_answer(
                 step,
                 Some(&evidence),
                 LoopBackReason::GateResponse,
+                None,
             )
         }
-        Answer::Reject(RejectRoute::Verification(step)) => {
+        Answer::Reject(RejectRoute::Verification { step, kind }) => {
             reset_phase_failures_at_ceiling(project_root, state, ceiling_gate)?;
             run_step(
                 project_root,
@@ -2001,6 +2052,7 @@ pub(crate) fn dispatch_answer(
                 step,
                 None,
                 LoopBackReason::GateResponse,
+                kind,
             )
         }
         Answer::Approve(ApproveRoute::StatusLess(step))
@@ -2065,7 +2117,9 @@ fn run_status_less_step(
 /// Run a verification step at `stage`: Validate, or Plan for the gaps Plan
 /// gates (52-27). Every route a Validate outcome or a verification answer
 /// takes runs here, so a step means the same wherever it is taken.
-/// `reason` is the loop-back reason a re-verify pass records.
+/// `reason` is the loop-back reason a re-verify pass records. `rejected_kind` is
+/// the kind the gate file on disk records when a reject chose `step`
+/// ([`RejectRoute::Verification`]), else `None`.
 fn run_step(
     project_root: &Path,
     state: &mut State,
@@ -2073,6 +2127,7 @@ fn run_step(
     step: Step,
     evidence: Option<&Evidence>,
     reason: LoopBackReason,
+    rejected_kind: Option<GateKind>,
 ) -> Result<Option<StageLaunch>, CliError> {
     match step {
         // D-05, D-45 rule 1: the permit is the proof `can_finish` held.
@@ -2089,6 +2144,7 @@ fn run_step(
                 _ => relaunch_or_refuse(project_root, state, stage),
             }
         }
+        // #389: the loop-back commit consumes the mark.
         Step::Reverify => loop_back_to_code(
             project_root,
             state,
@@ -2096,6 +2152,7 @@ fn run_step(
             None,
             evidence.and_then(|evidence| reverify_report(&evidence.read)),
             reason,
+            false,
         ),
         Step::ValidateAgain => {
             // CR-01: close the gate before relaunching; its answer is spent.
@@ -2115,14 +2172,20 @@ fn run_step(
         },
         // GATE-02 / D-10: the operator's small fix, `/gsd-quick` with the note,
         // then Validate. The loop-back clears the gap marker in its commit.
-        Step::Quick(note) => loop_back_to_code(
-            project_root,
-            state,
-            FixType::Quick,
-            Some(note),
-            None,
-            LoopBackReason::GateResponse,
-        ),
+        // #389: a reject at a `human_needed` Validate gate, the gate that offers
+        // the post-run sign-off route, arms the mark in the same commit.
+        Step::Quick(note) => {
+            let arm = stage == Stage::Validate && rejected_kind == Some(GateKind::HumanNeeded);
+            loop_back_to_code(
+                project_root,
+                state,
+                FixType::Quick,
+                Some(note),
+                None,
+                LoopBackReason::GateResponse,
+                arm,
+            )
+        }
         Step::Gate | Step::End => Err(CliError::Message(format!(
             "phase {}: the {} step has no route at {stage}",
             state.phase,
@@ -2644,7 +2707,8 @@ pub(crate) fn failure_gate_context(state: &State, stage: Stage, reason: Option<S
 
 /// The sentence a stage-failure gate ends with (D-05, 999.249): a stage agent
 /// that stopped for operator decisions is answered with `devflow gate reject
-/// N --note "<decisions>"`, and the note reaches the relaunched stage agent's
+/// N --stage <stage> --gate-id <this gate's id> --note "<decisions>"` (the id is
+/// printed filled in by `devflow wait` and `devflow status`), and the note reaches the relaunched stage agent's
 /// prompt. It names `gate reject`, never a bare `--note`, because `gate
 /// approve` also takes `--note` and a stage-failure approve retries the stage
 /// without it. Under a recorded delivery canary refusal (`canary_refusal`) the
@@ -2654,15 +2718,26 @@ pub(crate) fn failure_gate_context(state: &State, stage: Stage, reason: Option<S
 fn decisions_note_sentence(phase: PhaseId, stage: Stage, canary_refusal: Option<&str>) -> String {
     let answer = format!(
         " If the agent asks for operator decisions, answer with `devflow gate reject {phase} \
-         --note \"<decisions>\"`: the note "
+         --stage {stage} --gate-id <this gate's id> --note \"<decisions>\"`: the note "
     );
+    let filled = filled_in_command_pointer(phase);
     match canary_refusal {
-        None => format!("{answer}reaches the relaunched {stage} agent's prompt."),
+        None => format!("{answer}reaches the relaunched {stage} agent's prompt.{filled}"),
         Some(_) => format!(
             "{answer}is kept for the `devflow resume --phase {phase} --agent <other>` that \
-             relaunches the {stage} stage."
+             relaunches the {stage} stage.{filled}"
         ),
     }
+}
+
+/// Where a gate context's answer slot is filled in: the context is written before
+/// `Gates::open_registered` creates the gate's id, so it cannot hold the id, and a
+/// pasted slot is refused by `is_gate_id` before anything is written (R2-M5).
+fn filled_in_command_pointer(phase: PhaseId) -> String {
+    format!(
+        " `devflow wait --phase {phase}` and `devflow status` print the command with the id \
+         filled in."
+    )
 }
 
 /// Fire the never-silent failure gate with [`failure_gate_context`].
@@ -2748,9 +2823,24 @@ fn refuse_relaunch(
             "stage": stage.to_string(),
             "agent": agent.to_string(),
             "reason": refusal,
+            "launch_id": state.launch_id,
         }),
     );
     tracing::warn!("phase {phase}: {stop_reason}");
+    // D-10: a failure stop, notified once its stop is committed.
+    crate::pipeline_gate::notify_run_end(
+        project_root,
+        state,
+        stage,
+        crate::wait::StopKind::Failed,
+        &format!(
+            "phase {phase} stopped at {stage}: {}",
+            devflow_core::gates::render_gate_context(
+                &stop_reason,
+                devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS
+            )
+        ),
+    );
     Ok(())
 }
 
@@ -2768,6 +2858,63 @@ mod tests {
     use devflow_core::state::AgentKind;
     use devflow_core::test_support::{answer_open_gate, gate_answer_files, preanswer_gate};
     use devflow_core::workflow;
+
+    /// 54.3 R3-C3: a refused relaunch's record names the launch it stopped, beside its
+    /// existing fields.
+    #[test]
+    fn a_refused_relaunch_record_carries_the_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5438));
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stage = Stage::Code;
+        state.launch_id = Some("00000000000000e1".to_string());
+        workflow::save_state(&state).unwrap();
+        refuse_relaunch(root, &mut state, Stage::Code, "the canary refused").unwrap();
+        let refused = events_named(root, phase, "gate_relaunch_refused");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(
+            refused[0]["launch_id"], "00000000000000e1",
+            "{}",
+            refused[0]
+        );
+        assert_eq!(refused[0]["stage"], "code", "{}", refused[0]);
+        assert_eq!(refused[0]["agent"], "codex", "{}", refused[0]);
+        assert_eq!(refused[0]["reason"], "the canary refused", "{}", refused[0]);
+    }
+
+    /// D-10: a refused relaunch is a failure stop: once its stop is committed it runs
+    /// the hook once and records `notify_fired` with stop `failed`, after its
+    /// `gate_relaunch_refused` record.
+    #[test]
+    fn a_refused_relaunch_fires_the_hook_naming_failed() {
+        const NAME: &str =
+            "pipeline_outcomes::tests::a_refused_relaunch_fires_the_hook_naming_failed";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("phase 5569 stopped at code: the code stage cannot relaunch"),
+                "{lines:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5569));
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        refuse_relaunch(root, &mut state, Stage::Code, "the canary refused").unwrap();
+
+        let fired = events_named(root, phase, "notify_fired");
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0]["stop"], "failed", "{fired:?}");
+        let text = std::fs::read_to_string(devflow_core::events::events_path(root)).unwrap();
+        assert!(
+            text.find("gate_relaunch_refused") < text.find("notify_fired"),
+            "notified after the refusal: {text}"
+        );
+    }
 
     /// D-10: approve and reject on a question gate are refused by the screen,
     /// before anything is written, each refusal naming `devflow gate answer`.
@@ -2903,9 +3050,13 @@ mod tests {
             matches!(err, workflow::WorkflowError::MissingState(_)),
             "the abort must clear the state, got {err:?}"
         );
+        // D-10: the abort's notification is the last event, after it.
         let last = devflow_core::events::last_event_for_phase(root, decided).unwrap();
-        assert_eq!(last["event"], "workflow_aborted", "{last}");
-        assert_eq!(last["reason"], ABORT_NOTE, "{last}");
+        assert_eq!(last["stop"], "aborted", "{last}");
+        let aborted =
+            devflow_core::events::last_event_of_kind_for_phase(root, decided, "workflow_aborted")
+                .unwrap();
+        assert_eq!(aborted["reason"], ABORT_NOTE, "{aborted}");
         assert!(
             gate_answer_files(root, decided, Stage::Validate).is_empty(),
             "no answer may outlive the gate it decided"
@@ -5903,7 +6054,10 @@ mod tests {
         );
         let reason = "Planning needs two operator decisions: the budget and the attempt cap";
         let context = failure_gate_context(&state, Stage::Plan, Some(reason.into()));
-        let answer = format!("answer with `devflow gate reject {phase} --note \"<decisions>\"`");
+        let answer = format!(
+            "answer with `devflow gate reject {phase} --stage plan --gate-id <this gate's id> \
+             --note \"<decisions>\"`"
+        );
         assert!(context.contains(&answer), "names the answer: {context}");
         assert!(
             context.contains("reaches the relaunched plan agent's prompt"),
@@ -5933,6 +6087,45 @@ mod tests {
             !refused.contains("reaches the relaunched"),
             "no relaunch under a refusing canary: {refused}"
         );
+    }
+
+    /// R2-M5: the gate-context answers name the gate's stage and a slot for its id,
+    /// which the context cannot hold (it is written before the id exists), and say
+    /// which commands print the command with the id filled in.
+    #[test]
+    fn the_gate_context_answers_name_the_stage_and_the_gate_id() {
+        let phase = PhaseId::new(5447);
+        let pointers = [
+            format!("`devflow wait --phase {phase}`"),
+            "`devflow status`".to_string(),
+        ];
+        for (which, sentence, command) in [
+            (
+                "sign-off route",
+                post_run_sign_off_route(phase),
+                format!(
+                    "`devflow gate reject {phase} --stage validate --gate-id <this gate's id> --note"
+                ),
+            ),
+            (
+                "decisions note",
+                decisions_note_sentence(phase, Stage::Plan, None),
+                format!(
+                    "`devflow gate reject {phase} --stage plan --gate-id <this gate's id> --note"
+                ),
+            ),
+        ] {
+            assert!(
+                sentence.contains(&command),
+                "{which} lacks {command:?}: {sentence}"
+            );
+            for pointer in &pointers {
+                assert!(
+                    sentence.contains(pointer.as_str()),
+                    "{which} lacks {pointer}: {sentence}"
+                );
+            }
+        }
     }
 
     /// D-05: a decisions reason that itself names an answer word (the agent's
@@ -7220,7 +7413,10 @@ mod tests {
                 let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
             },
         );
-        let answer = format!("answer with `devflow gate reject {phase} --note");
+        let answer = format!(
+            "answer with `devflow gate reject {phase} --stage validate --gate-id <this gate's id> \
+             --note"
+        );
         for (which, gate) in [("first", &gates[0]), ("reopened", &gates[1])] {
             assert_eq!(gate["gate_kind"], "human_needed", "{which}: {gate}");
             let context = gate["context"].as_str().unwrap();
@@ -9832,7 +10028,7 @@ mod tests {
                     let route =
                         reject_route(&parity_gate(PhaseId::new(number), stage, kind), None, NOTE);
                     assert!(
-                        matches!(&route, RejectRoute::Verification(Step::Quick(note)) if note == NOTE),
+                        matches!(&route, RejectRoute::Verification { step: Step::Quick(note), .. } if note == NOTE),
                         "{row}: {route:?}"
                     );
                     let dir = tempfile::tempdir().unwrap();
@@ -10973,7 +11169,7 @@ mod tests {
             }
             PropTrigger::Reject(note) => {
                 match reject_route(&input.gate(), input.canary.as_deref(), note) {
-                    RejectRoute::Verification(step) => step.name().to_string(),
+                    RejectRoute::Verification { step, .. } => step.name().to_string(),
                     RejectRoute::StatusLess(step) => step.name().to_string(),
                     RejectRoute::Refused(_) => "refused".to_string(),
                 }
@@ -11196,7 +11392,7 @@ mod tests {
         );
         let reject = reject_route(&clean_pass, None, NOTE);
         assert!(
-            matches!(&reject, RejectRoute::Verification(Step::Quick(note)) if note == NOTE),
+            matches!(&reject, RejectRoute::Verification { step: Step::Quick(note), .. } if note == NOTE),
             "control: {reject:?}"
         );
 
@@ -11435,5 +11631,519 @@ mod tests {
             matches!(&failure, ReaderFailure::MissingField { key } if key == "auto_pruned"),
             "auto_pruned absent: {failure:?}"
         );
+    }
+
+    // ---- #389 (Q2 = d): a stale read after a Validate-gate reject's quick pass ----
+
+    /// The note a post-run sign-off answers a `human_needed` gate with.
+    const SIGN_OFF_NOTE: &str = "sign-offs done: the separate-root build ran clean";
+
+    /// Whether `phase`'s state on disk carries the #389 mark.
+    fn mark_on_disk(root: &Path, phase: PhaseId) -> bool {
+        workflow::load_state(root, phase)
+            .unwrap()
+            .validate_reject_quick_pass
+    }
+
+    /// The `gate_kind` of each gate `phase` fired, in order.
+    fn fired_kinds(root: &Path, phase: PhaseId) -> Vec<String> {
+        events_named(root, phase, "gate_fired")
+            .iter()
+            .map(|event| event["gate_kind"].as_str().unwrap_or("<none>").to_string())
+            .collect()
+    }
+
+    /// A run of `phase` in `mode` whose Validate read GSD's `human_needed` and
+    /// opened that gate, which the operator rejected with a note; the quick
+    /// pass's Code then completed and moved to Validate. GSD answers `then` at
+    /// the next read. Returns the stub and the state on disk at Validate.
+    fn after_a_human_needed_reject(
+        root: &Path,
+        phase: PhaseId,
+        mode: Mode,
+        then: GsdStatus,
+    ) -> (GsdStub, State) {
+        let gsd = validate_evidence(
+            root,
+            phase,
+            &[gsd_says(GsdStatus::HumanNeeded), gsd_says(then)],
+        );
+        let mut state = validate_state(root, phase, mode);
+        preanswer_gate(root, phase, Stage::Validate, &reject_answer(SIGN_OFF_NOTE));
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(fired_kinds(root, phase), ["human_needed"], "premise");
+        let mut state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (state.stage, state.code_fix),
+            (Stage::Code, Some(FixType::Quick)),
+            "premise: the reject runs the quick pass"
+        );
+        // The quick pass's Code completed: its success moves the run to Validate.
+        let _ = transition(root, &mut state, Stage::Validate);
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.stage, Stage::Validate, "premise: {state:?}");
+        (gsd, state)
+    }
+
+    /// Move a run whose loop-back left it at Code on to Validate, as the Code
+    /// pass's success does, and return the state on disk there.
+    fn code_completes(root: &Path, phase: PhaseId) -> State {
+        let mut state = workflow::load_state(root, phase).unwrap();
+        let _ = transition(root, &mut state, Stage::Validate);
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.stage, Stage::Validate, "premise: {state:?}");
+        state
+    }
+
+    /// #389 (Q2 = d, D-13): after a reject at a `human_needed` Validate gate
+    /// whose `/gsd-quick` pass completed, a `stale` read goes straight to the
+    /// re-verify pass with no gate.
+    #[test]
+    fn a_stale_read_after_a_validate_gate_reject_reverifies_without_a_gate() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_stale_read_after_a_validate_gate_reject_reverifies_without_a_gate",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5490);
+        let (_gsd, mut state) =
+            after_a_human_needed_reject(root, phase, Mode::Supervise, GsdStatus::Stale);
+        // A gate opened here would take this abort.
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["human_needed"],
+            "the stale read after the reject's quick pass opens no gate: {:?}",
+            phase_events(root, phase)
+        );
+        assert!(!Gates::gate_path(root, phase, Stage::Validate).exists());
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.stage, Stage::Code, "{after:?}");
+        assert_eq!(after.code_fix, Some(FixType::StaleReverify), "{after:?}");
+        assert_eq!(
+            last_loop_back_fix(root, phase).as_deref(),
+            Some("StaleReverify"),
+            "the route is the re-verify pass"
+        );
+    }
+
+    /// Control (D-04): a `stale` read after a plain supervise Validate still
+    /// opens the Validate gate.
+    #[test]
+    fn a_stale_read_after_a_plain_validate_still_opens_a_gate_in_supervise() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_stale_read_after_a_plain_validate_still_opens_a_gate_in_supervise",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5491);
+        let _gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::Stale)]);
+        let mut state = validate_state(root, phase, Mode::Supervise);
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["reverify_needed"],
+            "{:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// Control: after the reject's quick pass, a `passed` read still opens the
+    /// Validate gate.
+    #[test]
+    fn a_passed_read_after_a_validate_gate_reject_still_opens_the_validate_gate() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_passed_read_after_a_validate_gate_reject_still_opens_the_validate_gate",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5492);
+        let (_gsd, mut state) =
+            after_a_human_needed_reject(root, phase, Mode::Supervise, GsdStatus::Passed);
+        assert!(
+            state.validate_reject_quick_pass,
+            "premise: the reject armed"
+        );
+        let (_, at_gate) = at_the_validate_gate(root, phase, &abort_answer(), || {
+            let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        });
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["human_needed", "clean_pass"],
+            "{:?}",
+            phase_events(root, phase)
+        );
+        assert!(
+            !at_gate.validate_reject_quick_pass,
+            "the gated outcome consumed the mark before its gate opened"
+        );
+    }
+
+    /// M5: a reject at a gaps-Plan verification gate takes the quick pass too,
+    /// but sets no mark, so the following `stale` read opens its gate.
+    #[test]
+    fn a_reject_at_a_gaps_plan_gate_sets_no_mark() {
+        if !in_bounded_child("pipeline_outcomes::tests::a_reject_at_a_gaps_plan_gate_sets_no_mark")
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5493);
+        let _gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::Stale)]);
+        let mut state = validate_state(root, phase, Mode::Supervise);
+        state.stage = Stage::Plan;
+        state.gap_closure_pass = true;
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(root, phase, Stage::Plan, &reject_answer(SIGN_OFF_NOTE));
+        open_and_dispatch(
+            root,
+            &mut state,
+            Stage::Plan,
+            GateKind::NoGapClosurePlan.into(),
+            false,
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (after.stage, after.code_fix),
+            (Stage::Code, Some(FixType::Quick)),
+            "premise: the gaps-Plan reject runs the quick pass"
+        );
+        assert!(
+            !mark_on_disk(root, phase),
+            "a reject at a gaps-Plan gate set the mark: {after:?}"
+        );
+        let mut state = code_completes(root, phase);
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["no_gap_closure_plan", "reverify_needed"],
+            "the stale read after a gaps-Plan reject opens its gate: {:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// R2-M3: a reject with a note at a stage_failure Validate gate relaunches
+    /// Validate with the note and sets no mark, so the following `stale` read
+    /// routes as it does today.
+    #[test]
+    fn a_reject_at_a_stage_failure_validate_gate_does_not_arm() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_reject_at_a_stage_failure_validate_gate_does_not_arm",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5494);
+        let _gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::Stale)]);
+        let mut state = validate_state(root, phase, Mode::Supervise);
+        preanswer_gate(root, phase, Stage::Validate, &reject_answer(SIGN_OFF_NOTE));
+        let _ = handle_stage_failure(
+            root,
+            &mut state,
+            Stage::Validate,
+            Some("the Validate agent exited".into()),
+        );
+        assert!(
+            !mark_on_disk(root, phase),
+            "a reject at a stage_failure gate set the mark"
+        );
+        let mut state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.stage, Stage::Validate, "premise: {state:?}");
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["stage_failure", "reverify_needed"],
+            "the stale read after a stage_failure reject opens its gate: {:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// R2-M3: a reject at a Validate gate of another verification kind runs the
+    /// quick pass, as a `human_needed` reject does, but sets no mark: only the
+    /// gate that offers the sign-off route arms it.
+    #[test]
+    fn a_reject_at_a_reverify_needed_validate_gate_does_not_arm() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_reject_at_a_reverify_needed_validate_gate_does_not_arm",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5495);
+        let _gsd = validate_evidence(root, phase, &[gsd_says(GsdStatus::Stale)]);
+        let mut state = validate_state(root, phase, Mode::Supervise);
+        preanswer_gate(root, phase, Stage::Validate, &reject_answer(SIGN_OFF_NOTE));
+        open_and_dispatch(
+            root,
+            &mut state,
+            Stage::Validate,
+            GateKind::ReverifyNeeded.into(),
+            false,
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (after.stage, after.code_fix),
+            (Stage::Code, Some(FixType::Quick)),
+            "premise: the reject runs the quick pass"
+        );
+        assert!(
+            !mark_on_disk(root, phase),
+            "a reject at a reverify_needed gate set the mark: {after:?}"
+        );
+        let mut state = code_completes(root, phase);
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["reverify_needed", "reverify_needed"],
+            "the stale read after a reverify_needed reject opens its gate: {:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// A Validate state of `phase` in `mode` carrying the #389 mark, saved, with
+    /// GSD answering each of `reads`.
+    fn marked_validate_state(
+        root: &Path,
+        phase: PhaseId,
+        mode: Mode,
+        reads: &[GsdStatus],
+    ) -> (GsdStub, State) {
+        let replies: Vec<&str> = reads.iter().map(|status| gsd_says(*status)).collect();
+        let gsd = validate_evidence(root, phase, &replies);
+        let mut state = validate_state(root, phase, mode);
+        state.validate_reject_quick_pass = true;
+        workflow::save_state(&state).unwrap();
+        (gsd, state)
+    }
+
+    /// Assert `phase` took the re-verify pass with no gate and consumed the mark.
+    fn assert_reverified_without_a_gate(root: &Path, phase: PhaseId, row: &str) {
+        assert_eq!(
+            fired_kinds(root, phase),
+            Vec::<String>::new(),
+            "{row}: no gate: {:?}",
+            phase_events(root, phase)
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (after.stage, after.code_fix),
+            (Stage::Code, Some(FixType::StaleReverify)),
+            "{row}: {after:?}"
+        );
+        assert!(
+            !after.validate_reject_quick_pass,
+            "{row}: the mark outlived its outcome"
+        );
+    }
+
+    /// M5: route d is taken ahead of the ambiguous-verdict gate.
+    #[test]
+    fn a_stale_read_after_a_reject_with_an_ambiguous_verdict_reverifies() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_stale_read_after_a_reject_with_an_ambiguous_verdict_reverifies",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5498);
+        let (_gsd, mut state) =
+            marked_validate_state(root, phase, Mode::Supervise, &[GsdStatus::Stale]);
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(
+            root,
+            &mut state,
+            ValidateOutcome::Ambiguous("no verdict line".into()),
+        );
+        assert_reverified_without_a_gate(root, phase, "ambiguous verdict");
+    }
+
+    /// M5, T-54.3-32: route d is taken ahead of the failure-cap gate, and stays
+    /// bounded: the re-verify pass's own Validate over `stale` opens that gate.
+    #[test]
+    fn a_stale_read_after_a_reject_at_the_failure_cap_reverifies() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_stale_read_after_a_reject_at_the_failure_cap_reverifies",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5499);
+        let (_gsd, mut state) = marked_validate_state(
+            root,
+            phase,
+            Mode::Supervise,
+            &[GsdStatus::Stale, GsdStatus::Stale],
+        );
+        state.consecutive_failures = mode::MAX_CONSECUTIVE_FAILURES;
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_reverified_without_a_gate(root, phase, "counter at its cap");
+
+        let mut state = code_completes(root, phase);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["failure_cap"],
+            "the re-verify pass's Validate gates at the cap: {:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// The mark is consumed by the one outcome it routes: the Validate after the
+    /// re-verify pass, over `stale` again, opens the gate (no loop).
+    #[test]
+    fn the_mark_applies_to_one_validate_outcome() {
+        if !in_bounded_child("pipeline_outcomes::tests::the_mark_applies_to_one_validate_outcome") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5500);
+        let (_gsd, mut state) = marked_validate_state(
+            root,
+            phase,
+            Mode::Supervise,
+            &[GsdStatus::Stale, GsdStatus::Stale],
+        );
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_reverified_without_a_gate(root, phase, "the marked outcome");
+
+        let mut state = code_completes(root, phase);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["reverify_needed"],
+            "the next Validate over `stale` gates: {:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// R2-M3: auto mode takes the route too, ahead of the cap; the same state
+    /// without the mark opens the failure-cap gate.
+    #[test]
+    fn auto_mode_takes_the_route_ahead_of_the_cap() {
+        if !in_bounded_child("pipeline_outcomes::tests::auto_mode_takes_the_route_ahead_of_the_cap")
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5501);
+        let (_gsd, _) = after_a_human_needed_reject(root, phase, Mode::Auto, GsdStatus::Stale);
+        let mut state = workflow::load_state(root, phase).unwrap();
+        assert!(
+            state.validate_reject_quick_pass,
+            "premise: the reject armed"
+        );
+        state.consecutive_failures = mode::MAX_CONSECUTIVE_FAILURES;
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["human_needed"],
+            "auto takes the route with no gate: {:?}",
+            phase_events(root, phase)
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.code_fix, Some(FixType::StaleReverify), "{after:?}");
+
+        // Control: no mark, the same counter and read.
+        let control_dir = tempfile::tempdir().unwrap();
+        let control_root = control_dir.path();
+        let control = PhaseId::new(5502);
+        let _control_gsd = validate_evidence(control_root, control, &[gsd_says(GsdStatus::Stale)]);
+        let mut state = validate_state(control_root, control, Mode::Auto);
+        state.consecutive_failures = mode::MAX_CONSECUTIVE_FAILURES;
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(control_root, control, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(control_root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(control_root, control),
+            ["failure_cap"],
+            "control: without the mark the cap gates: {:?}",
+            phase_events(control_root, control)
+        );
+    }
+
+    /// R2-M3 (agy): the expected stale read counts no Validate failure, even
+    /// after an agent fail.
+    #[test]
+    fn a_stale_read_after_a_validate_gate_reject_counts_no_failure() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_stale_read_after_a_validate_gate_reject_counts_no_failure",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5503);
+        let (_gsd, mut state) =
+            marked_validate_state(root, phase, Mode::Supervise, &[GsdStatus::Stale]);
+        state.consecutive_failures = 1;
+        state.phase_validate_failures = 1;
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Failed);
+        assert_reverified_without_a_gate(root, phase, "agent fail");
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (after.consecutive_failures, after.phase_validate_failures),
+            (1, 1),
+            "the route counts no failure"
+        );
+    }
+
+    /// R3-M6: a runner killed between route d's selection and the loop-back
+    /// commit that persists it resumes at Validate with the mark and takes the
+    /// route again.
+    #[test]
+    fn a_runner_killed_after_route_d_is_selected_still_reverifies() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_runner_killed_after_route_d_is_selected_still_reverifies",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5504);
+        let (_gsd, mut state) = marked_validate_state(
+            root,
+            phase,
+            Mode::Supervise,
+            &[GsdStatus::Stale, GsdStatus::Stale],
+        );
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        crate::pipeline_gate::LOOP_BACK_FAILS_BEFORE_COMMIT.set(true);
+        let died = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        crate::pipeline_gate::LOOP_BACK_FAILS_BEFORE_COMMIT.set(false);
+        assert!(died.is_err(), "premise: the fault stops the outcome");
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert!(
+            on_disk.stage == Stage::Validate && on_disk.validate_reject_quick_pass,
+            "the runner's death lost route d's authorisation: {on_disk:?}"
+        );
+
+        let mut state = on_disk;
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_reverified_without_a_gate(root, phase, "the rerun");
     }
 }

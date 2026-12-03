@@ -26,9 +26,10 @@ use crate::pipeline_outcomes::{
     handle_rate_limited_outcome, handle_stage_failure, handle_validate_outcome, truncate_reason,
 };
 use crate::preflight::{
-    PreflightOutcome, agent_program, ensure_agent_binary, generic_preflight_checks,
-    print_fallback_notice, run_preflight, validate_fallback_agent, worktree_writable_roots,
+    PreflightOutcome, agent_program, ensure_agent_binary, print_fallback_notice_to, run_preflight,
+    validate_fallback_agent, worktree_writable_roots,
 };
+use crate::wait::StopKind;
 use devflow_core::config::capture_retention;
 use devflow_core::gates::{AwaitOutcome, ClaimedAnswer, CloseReport, GateAnswer, GateId, Gates};
 use devflow_core::mode::Mode;
@@ -387,7 +388,7 @@ pub(crate) fn repair_leaked_auto_chain_flag(
     let outcome = match gsd_config::force_clear_auto_chain(launch_root) {
         Ok(outcome) => outcome,
         Err(err) => {
-            println!(
+            eprintln!(
                 "warning: could not certify phase {phase}'s GSD chain flag clear at {} \
                  ({err}) — launching without the repair",
                 gsd_config::config_path(launch_root).display()
@@ -403,7 +404,7 @@ pub(crate) fn repair_leaked_auto_chain_flag(
         // said in the foreground and writes no `auto_chain_flag_repaired`
         // event. A clean launch has no note at all.
         if let Some(note) = note {
-            println!("{note}");
+            eprintln!("{note}");
         }
         return;
     }
@@ -421,10 +422,10 @@ pub(crate) fn repair_leaked_auto_chain_flag(
     );
 
     if let Some(note) = note {
-        println!("{note}");
+        eprintln!("{note}");
     }
     if let Some(reason) = &outcome.commit_refused {
-        println!("warning: {reason}");
+        eprintln!("warning: {reason}");
     }
 }
 
@@ -818,6 +819,12 @@ fn auto_chain_flag_eligible(stage: Stage, mode: Mode) -> bool {
 /// Holds GSD's `workflow._auto_chain_active` at a chosen value for the
 /// lifetime of a supervised child, and returns it to `false` on the way out.
 ///
+/// **Every launch shape engages it (54.3, #393).** `run_one_stage` builds it
+/// for a stream and a capture launch alike, and drops it in the same frame
+/// once the agent returns. It was once stream-only because, before 50-11, the
+/// capture arm was a detached shell script with no frame to hang a `Drop` on
+/// (`35.1-RESEARCH.md` Pitfall 4); today both shapes run in the runner.
+///
 /// **Symmetric by design (F-3).** [`Self::engage`] takes the value the launch
 /// requires — `true` when eligible, `false` when not — so an INELIGIBLE launch
 /// does not merely leave whatever it finds: it actively asserts `false`. That
@@ -926,10 +933,40 @@ impl Drop for AutoChainGuard {
     }
 }
 
+/// How long the notify hook of a stop, or of a failed `devflow resume` launch, may run
+/// before it is cancelled (54.3 C4, R3-M8, R3-M9). The runner's stop path is the agent's
+/// [`devflow_core::agent::TERMINATE_VERIFY_WAIT`] (3 s), monitor's reader drain wait of
+/// the same length (3 s) and this bound: 8 s, which leaves [`STOP_HEADROOM`] of the
+/// unit's [`crate::service::TIMEOUT_STOP_SEC`] (10 s) before the manager's SIGKILL.
+pub(crate) const STOP_NOTIFY_BOUND: Duration = Duration::from_secs(2);
+
+/// What the unit's stop timeout keeps beyond the runner's stop path (see
+/// [`STOP_NOTIFY_BOUND`]): time for process start-up, the state commit and the event
+/// appends.
+#[cfg(test)]
+const STOP_HEADROOM: Duration = Duration::from_secs(2);
+
 /// The stop reason an advance records when it stops at a safe point
 /// (50-13, R-2).
 pub(crate) const ADVANCE_STOP_REASON: &str =
     "stopped during advance: the runner was ended by its unit stop";
+
+/// Whether `state`'s recorded stop reason is one the operator's stop paths write: an
+/// advance stopped at a safe point ([`record_advance_stop`]) or the runner's own stop
+/// ([`record_runner_stop`]), built from the same constant and function. Any other
+/// stopped state that is not a cap or a pause is a failure (D-03, Q1 = A).
+pub(crate) fn operator_stop_recorded(state: &State) -> bool {
+    /// The highest signal number the runner's stop reason can name.
+    const LAST_SIGNAL: i32 = 64;
+    let Some(reason) = state.stop_reason.as_deref() else {
+        return false;
+    };
+    reason == ADVANCE_STOP_REASON
+        || [None, Some(StopSource::Socket), Some(StopSource::Ownership)]
+            .into_iter()
+            .chain((1..=LAST_SIGNAL).map(|signal| Some(StopSource::Signal(signal))))
+            .any(|source| runner_stop_reason(source) == reason)
+}
 
 /// What an advance reads on this thread (50-13): its stop token, for the advance's
 /// safe points. One runner per phase holds the runner lock for the whole run (D-07),
@@ -976,7 +1013,7 @@ impl Drop for StopTokenGuard {
 
 /// Run `f` on the engaged stop token, or return `None` when no supervisor's
 /// advance is running on this thread.
-fn with_stop_token<R>(f: impl FnOnce(&StopToken) -> R) -> Option<R> {
+pub(crate) fn with_stop_token<R>(f: impl FnOnce(&StopToken) -> R) -> Option<R> {
     let token = ENGAGED_ADVANCE.with(|slot| slot.borrow().as_ref().map(|e| e.token.clone()));
     token.map(|token| f(&token))
 }
@@ -1031,18 +1068,6 @@ pub(crate) fn record_relaunch_note(
     commit(state, |s| s.relaunch_note = Some(note))
 }
 
-/// CR-03 (49-REVIEW.md): commit the notify command this process's environment
-/// resolves to, where `resume` and the runner's advance read it, so it reaches the
-/// chain they launch whatever they do next. With no change, nothing is written: a
-/// runner whose unit carries no variable keeps the persisted command.
-fn commit_notify_env(state: &mut State) -> Result<(), CliError> {
-    let resolved = devflow_core::gates::apply_notify_env(state.gate_notify_cmd.clone());
-    if resolved == state.gate_notify_cmd {
-        return Ok(());
-    }
-    commit(state, |s| s.gate_notify_cmd = resolved)
-}
-
 /// An advance safe point (50-13, R-2): when a stop has been requested
 /// ([`stop_requested_at_safe_point`]), record the stop in `state` and return `true`, so
 /// the caller returns at once without launching anything (a supervisor's `finish` answers
@@ -1083,6 +1108,7 @@ pub(crate) fn record_advance_stop(state: &mut State, safe_point: u8) -> Result<(
             "stage": state.stage.to_string(),
             "safe_point": safe_point,
             "source": source,
+            "launch_id": state.launch_id,
         }),
     );
     info!("phase {}: {reason} (safe point {safe_point})", state.phase);
@@ -1366,13 +1392,72 @@ fn settled_by_finish_or_stop(
     }
     if token.stop_requested() {
         record_runner_stop(project_root, phase, token.stop_source());
+        notify_operator_stop(project_root, phase);
         return Some(Settled::Exit(STOPPED_EXIT_CODE));
     }
     None
 }
 
+/// The one Stopped notification (54.3 C4, D-10): once the stop is recorded, whether
+/// the gate wait recorded it ([`record_advance_stop`]) or the runner did
+/// ([`record_runner_stop`], which notifies nothing itself), a state whose stop is the
+/// operator's runs the hook once with [`StopKind::Stopped`], bounded by
+/// [`STOP_NOTIFY_BOUND`]. A state that does not load, or another stop, sends nothing.
+fn notify_operator_stop(project_root: &Path, phase: PhaseId) {
+    let Ok(state) = workflow::load_state(project_root, phase) else {
+        return;
+    };
+    if !operator_stop_recorded(&state) {
+        return;
+    }
+    let reason = state.stop_reason.as_deref().unwrap_or_default();
+    let context = format!(
+        "phase {phase} stopped at {}: {}",
+        state.stage,
+        devflow_core::gates::render_gate_context(
+            reason,
+            devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS
+        )
+    );
+    notify_within_stop_bound(
+        project_root,
+        phase,
+        state.stage,
+        StopKind::Stopped,
+        &context,
+    );
+}
+
+/// Run the notify hook once for `kind` at `stage`, cancelled once [`STOP_NOTIFY_BOUND`]
+/// has passed, then record `notify_fired` naming the stop. For the stops whose process
+/// is ending: the runner's stop, inside the unit's stop timeout, and a failed
+/// `devflow resume` launch (R3-M8). The command comes from this process's environment.
+pub(crate) fn notify_within_stop_bound(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    kind: StopKind,
+    context: &str,
+) {
+    let started = std::time::Instant::now();
+    let cancel = || started.elapsed() >= STOP_NOTIFY_BOUND;
+    devflow_core::gates::fire_gate_notify_with_fallback_cancellable(
+        phase, stage, context, false, None, &cancel,
+    );
+    events::emit(
+        project_root,
+        phase,
+        "notify_fired",
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "unexpected": false,
+            "stop": kind.name(),
+        }),
+    );
+}
+
 /// The stop reason the runner records for a stop from `source` (D-05).
-fn runner_stop_reason(source: Option<StopSource>) -> String {
+pub(crate) fn runner_stop_reason(source: Option<StopSource>) -> String {
     match source {
         Some(StopSource::Signal(signal)) if signal == libc::SIGTERM => {
             "stopped by SIGTERM to the runner".to_string()
@@ -1392,7 +1477,7 @@ fn runner_stop_reason(source: Option<StopSource>) -> String {
 /// way.
 fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSource>) {
     let reason = runner_stop_reason(source);
-    let stage = match workflow::load_state(project_root, phase) {
+    let (stage, launch_id) = match workflow::load_state(project_root, phase) {
         Ok(state) if state.stopped => {
             info!(
                 "phase {phase}: the stop is already recorded ({:?})",
@@ -1400,7 +1485,7 @@ fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSo
             );
             return;
         }
-        Ok(state) => state.stage,
+        Ok(state) => (state.stage, state.launch_id),
         Err(err) => {
             info!("phase {phase}: no state to record the stop in ({err})");
             return;
@@ -1419,7 +1504,11 @@ fn record_runner_stop(project_root: &Path, phase: PhaseId, source: Option<StopSo
         project_root,
         phase,
         "runner_stopped",
-        serde_json::json!({ "stage": stage.to_string(), "reason": reason }),
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "reason": reason,
+            "launch_id": launch_id,
+        }),
     );
     eprintln!("phase {phase}: {reason}");
 }
@@ -1445,17 +1534,21 @@ fn run_one_stage(
     let relaunch = launch.relaunch.clone();
     let run_started_at = launch.state.started_at.clone();
     let overrides = std::mem::take(&mut launch.overrides);
-    let auto_chain_guard = match launch.launch {
-        StageShape::Stream { .. } => Some(AutoChainGuard::engage(
-            launch
-                .state
-                .worktree_path
-                .as_deref()
-                .unwrap_or(&launch.state.project_root),
-            auto_chain_flag_eligible(stage, launch.state.mode),
-        )),
-        StageShape::Capture => None,
-    };
+    // Every launch shape engages the guard (54.3, #393): both run in this frame,
+    // so the drop below bounds the flag to the agent's lifetime either way.
+    let auto_chain_guard = AutoChainGuard::engage(
+        launch
+            .state
+            .worktree_path
+            .as_deref()
+            .unwrap_or(&launch.state.project_root),
+        auto_chain_flag_eligible(stage, launch.state.mode),
+    );
+    // D-10, D-12: the agent's question gates notify from here, the process whose
+    // environment carries the command; the `__ask` server runs no hook. Dropped with
+    // the guard, so the watch runs only while the stage does.
+    let question_watch =
+        crate::pipeline_gate::QuestionNotifyWatch::engage(&launch.state.project_root, phase, stage);
     let ran = monitor::run_stage(runner_stage_spec(launch), token).map_err(|err| match err {
         // `MonitorError::Io`'s text names a monitor spawn; here the agent is spawned.
         monitor::MonitorError::Io(io) => {
@@ -1463,8 +1556,9 @@ fn run_one_stage(
         }
         other => CliError::Message(other.to_string()),
     });
-    // Before the advance: the flag lives as long as the agent does.
+    // Before the advance: the flag and the question watch live as long as the agent does.
     drop(auto_chain_guard);
+    drop(question_watch);
     // D-17: the agent ran with the overrides in its prompt. A lost line makes the
     // next launch repeat them, which errs toward telling the agent twice.
     if ran.is_ok() && !overrides.is_empty() {
@@ -1506,6 +1600,11 @@ fn recover_failed_advance(
     phase: PhaseId,
     err: &CliError,
 ) -> Result<Option<StageLaunch>, CliError> {
+    // 54.3 R3-C4: an abort that could not be recorded left the run as it was; it ends the
+    // runner with its own error, never an infra failure, so the run stays resumable.
+    if let CliError::AbortNotRecorded(text) = err {
+        return Err(CliError::AbortNotRecorded(text.clone()));
+    }
     let mut state = workflow::load_state(project_root, phase).map_err(|load_err| {
         CliError::Message(format!(
             "phase {phase}: {err}; the runner could not read the state to gate it: {load_err}"
@@ -1580,15 +1679,16 @@ fn failed_advance(
 }
 
 /// The runner's exit code for the state on disk after its loop (review r2 agy-3): 0 for
-/// a run that reads finished, stopped at its `--until` stage (transition's clean stop
-/// leaves `stage` at the stage that completed, with `stop_until == Some(stage)`), or
+/// a run that reads finished, stopped by its own `--until` cap
+/// ([`until_cap_fired`](crate::pipeline_gate::until_cap_fired), its stop reason
+/// included, so a refused relaunch at the capped stage is 1, M1), or
 /// halted by a pause (#342, a clean stop, read from its stop reason because the
 /// loop-back halt leaves `stage` at Code); 1 when the state is absent (an abort cleared
 /// it), stopped any other way, or anything else.
-fn runner_exit_code(state: Option<&State>) -> i32 {
+pub(crate) fn runner_exit_code(state: Option<&State>) -> i32 {
     match state {
         Some(state) if state.finished => 0,
-        Some(state) if state.stopped && state.stop_until == Some(state.stage) => 0,
+        Some(state) if crate::pipeline_gate::until_cap_fired(state) => 0,
         Some(state) if crate::pipeline_gate::pause_fired(state) => 0,
         _ => 1,
     }
@@ -2012,9 +2112,10 @@ fn hand_off_agent(
     state: &mut State,
     to: AgentKind,
     reason: HandoffReason,
+    report: &mut dyn std::io::Write,
 ) -> Result<HandoffOutcome, CliError> {
     let from = state.agent;
-    if let Some(refusal) = handoff_refusal(project_root, state, to) {
+    if let Some(refusal) = handoff_refusal(project_root, state, to, report) {
         return Ok(HandoffOutcome::Refused(refusal));
     }
 
@@ -2061,10 +2162,18 @@ fn hand_off_agent(
 /// naming `to`: the full generic preflight bundle, the target's binary and ask
 /// registration, then its driver's health. `None` when all pass. Reads `state` only, so
 /// a resume can judge a handoff at the stage it is about to launch before any write.
-fn handoff_refusal(project_root: &Path, state: &State, to: AgentKind) -> Option<HandoffRefusal> {
+/// The unattended report goes to `report` (#376: a resume picks its stream).
+fn handoff_refusal(
+    project_root: &Path,
+    state: &State,
+    to: AgentKind,
+    report: &mut dyn std::io::Write,
+) -> Option<HandoffRefusal> {
     let mut candidate = state.clone();
     candidate.agent = to;
-    if let Err(why) = generic_preflight_checks(project_root, &candidate) {
+    if let Err(why) =
+        crate::preflight::generic_preflight_checks_reporting_to(project_root, &candidate, report)
+    {
         return Some(HandoffRefusal::Preflight(why));
     }
     if let Err(err) = ensure_agent_binary(agent_program(to))
@@ -2076,6 +2185,35 @@ fn handoff_refusal(project_root: &Path, state: &State, to: AgentKind) -> Option<
         .health(&candidate)
         .err()
         .map(HandoffRefusal::Unavailable)
+}
+
+/// The stream a resume writes a handoff's unattended report to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// Where a resume writes the unattended report of a handoff it judged (R3-C5, D-04):
+/// stdout when the handoff is refused, as before #376, since the resume then follows
+/// nothing; stderr when it passes, so the follow's line is the only one on stdout.
+fn handoff_report_stream(refused: bool) -> ReportStream {
+    if refused {
+        ReportStream::Stdout
+    } else {
+        ReportStream::Stderr
+    }
+}
+
+/// Write a handoff's captured unattended `report` to [`handoff_report_stream`]'s pick.
+fn write_handoff_report(report: &[u8], refused: bool) {
+    use std::io::Write as _;
+    let _ = match handoff_report_stream(refused) {
+        ReportStream::Stdout => std::io::stdout().write_all(report),
+        ReportStream::Stderr => std::io::stderr().write_all(report),
+    };
 }
 
 /// The error a resume reports for a handoff to `requested` refused at `stage`, the
@@ -2119,7 +2257,13 @@ fn fail_over_on_rate_limit(
     to: AgentKind,
     reason: Option<String>,
 ) -> Result<Option<StageLaunch>, CliError> {
-    match hand_off_agent(project_root, state, to, HandoffReason::RateLimited)? {
+    match hand_off_agent(
+        project_root,
+        state,
+        to,
+        HandoffReason::RateLimited,
+        &mut std::io::stdout(),
+    )? {
         HandoffOutcome::HandedOff { from } => {
             #[cfg(test)]
             test_hold("after_failover_commit");
@@ -2169,7 +2313,7 @@ pub(crate) fn resume(
     phase: PhaseId,
     agent: Option<AgentKind>,
 ) -> Result<(), CliError> {
-    resume_with_fallback(project_root, phase, agent, None, false, false)
+    resume_with_fallback(project_root, phase, agent, None, false, false).map(|_| ())
 }
 
 /// Resume a rate-limited or infra-paused phase from its saved stage (review
@@ -2222,7 +2366,7 @@ pub(crate) fn resume_with_fallback(
     fallback_agent: Option<AgentKind>,
     reviews: bool,
     no_triage: bool,
-) -> Result<(), CliError> {
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, so it prints even when the resume then refuses.
     if let Some(warning) = devflow_core::config::external_verify_env_warning_now() {
         eprintln!("{warning}");
@@ -2275,18 +2419,24 @@ pub(crate) fn resume_with_fallback(
     // The stopped stage's capture is archived here, under the holder, as the runner's
     // stage start would: until then `logs -f` would read its exit file as the resumed
     // stage's.
+    // D-05, R2-C1: the follow watches the fresh launch `resume_loaded` committed, from
+    // a cursor taken before the launch.
+    let follow = crate::wait::WaitFrom::After {
+        cursor: crate::wait::LogCursor::at_end(project_root),
+        launch: state.launch_id.clone(),
+        answered: None,
+    };
     let launched =
         crate::preflight::ensure_agent_binary(crate::preflight::agent_program(state.agent))
             .and_then(|()| crate::preflight::ensure_ask_registration(state.agent))
             .and_then(|()| archive_prior_capture(&state, archived_stage))
             .map_err(|err| crate::service::LaunchError::Failed(err.to_string()))
             .and_then(|()| crate::service::launch_runner_unit(project_root, phase));
-    let headline = format!("resumed phase {phase} at its {} stage", state.stage);
     match launched {
-        Ok(unit) => {
+        Ok(_unit) => {
             drop(phase_holder);
-            crate::commands::print_runner_launched(phase, &headline, &unit);
-            Ok(())
+            crate::commands::warn_if_lingering_is_off();
+            Ok(Some(follow))
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(re_mark_stopped_after_failed_launch(
             &mut state,
@@ -2297,13 +2447,13 @@ pub(crate) fn resume_with_fallback(
         )),
         // 999.244: systemd-run was killed at its bound, so the manager may have accepted
         // the unit; the runner is read once under the holder, which it never takes.
-        Err(crate::service::LaunchError::Unknown { unit, why }) => {
+        Err(crate::service::LaunchError::Unknown { unit: _, why }) => {
             match crate::commands::read_timed_out_launch(project_root, phase) {
                 crate::commands::TimedOutLaunch::Live => {
                     drop(phase_holder);
-                    crate::commands::print_runner_launched(phase, &headline, &unit);
+                    crate::commands::warn_if_lingering_is_off();
                     crate::commands::print_timed_out_live_note(&why);
-                    Ok(())
+                    Ok(Some(follow))
                 }
                 crate::commands::TimedOutLaunch::NotLive => {
                     Err(re_mark_stopped_after_failed_launch(
@@ -2321,6 +2471,10 @@ pub(crate) fn resume_with_fallback(
         }
     }
 }
+
+/// The longest launch error a state's `launch_failure` and a `resume_launch_failed`
+/// record carry.
+const LAUNCH_FAILURE_CHARS: usize = 300;
 
 /// The commit in [`resume`] cleared `stopped` so a reload mid-launch reads the run
 /// active; a launch that failed outright makes that a lie (44-CORE finding 2a), so the run
@@ -2346,15 +2500,19 @@ fn re_mark_stopped_after_failed_launch(
     written: Option<&serde_json::Value>,
 ) -> CliError {
     let err = CliError::Message(format!("resume: phase {phase} was not launched: {why}"));
+    let failure = devflow_core::gates::render_gate_context(why, LAUNCH_FAILURE_CHARS);
     let mut kept = false;
     let mut runner_stop: Option<String> = None;
-    let _ = commit(state, |s| {
+    let committed = commit(state, |s| {
         if s.stopped {
             runner_stop = Some(s.stop_reason.clone().unwrap_or_else(|| "no reason".into()));
             return;
         }
         let untouched = written.is_some() && written == serde_json::to_value(&*s).ok().as_ref();
         s.stopped = true;
+        // 54.3 R3-M1: the failure is written with the stop it restores, so `wait` reads
+        // a failed launch even when the restored reason is the Plan cap.
+        s.launch_failure = Some(failure.clone());
         if reviews && untouched {
             s.stop_reason = Some(crate::pipeline_gate::until_halt_reason(Stage::Plan));
             s.reviews_pass = false;
@@ -2363,6 +2521,28 @@ fn re_mark_stopped_after_failed_launch(
             kept = !untouched;
         }
     });
+    if committed.is_ok() && runner_stop.is_none() {
+        events::emit(
+            &state.project_root,
+            phase,
+            "resume_launch_failed",
+            serde_json::json!({
+                "launch_id": state.launch_id,
+                "reviews": reviews,
+                "error": failure,
+            }),
+        );
+        // D-10, M1, R3-M8: a failed launch, on both branches (the restored Plan cap is
+        // bookkeeping for the next resume), notified from this process's environment
+        // and cut off at STOP_NOTIFY_BOUND.
+        notify_within_stop_bound(
+            &state.project_root,
+            phase,
+            state.stage,
+            StopKind::Failed,
+            &format!("phase {phase} resume launch failed: {failure}"),
+        );
+    }
     if let Some(reason) = runner_stop {
         return CliError::Message(format!(
             "resume: phase {phase}'s unit launched, and its runner recorded its own stop \
@@ -2678,19 +2858,19 @@ fn resume_loaded(
     if let Some((from, to)) = advance {
         crate::pipeline_gate::enter_stage(&mut judged, from, to);
     }
-    // D-01, D-02, D-03: every fallback check runs here, BEFORE `commit_notify_env`
-    // below, so a refused resume commits nothing at all (review B-3).
+    // D-01, D-02, D-03: every fallback check runs here, BEFORE any commit below, so a
+    // refused resume commits nothing at all (review B-3).
     refuse_fallback_for_resume(&judged, agent, fallback_agent)?;
     refuse_recorded_canary_for_resume(&judged, agent)?;
     let handoff_to = agent.filter(|requested| *requested != state.agent);
-    if let Some(requested) = handoff_to
-        && let Some(refusal) = handoff_refusal(project_root, &judged, requested)
-    {
-        return Err(resume_handoff_refused(requested, judged.stage, refusal));
+    if let Some(requested) = handoff_to {
+        let mut report = Vec::new();
+        let refusal = handoff_refusal(project_root, &judged, requested, &mut report);
+        write_handoff_report(&report, refusal.is_some());
+        if let Some(refusal) = refusal {
+            return Err(resume_handoff_refused(requested, judged.stage, refusal));
+        }
     }
-    // CR-03 (49-REVIEW.md): an exported (or emptied) notify command reaches
-    // the chain this resume launches through the state file.
-    commit_notify_env(&mut state)?;
     if let Some((from, to)) = advance {
         // The cap is spent only by the advance its own halt asked for, so a later plain
         // resume after a raced handoff refusal below cannot re-halt on it. A pause halt
@@ -2716,13 +2896,20 @@ fn resume_loaded(
     if let Some(requested) = handoff_to {
         // The shared substitution (D-04): every check runs before anything is
         // mutated, so a refusal leaves the state byte-identical.
-        match hand_off_agent(
+        let mut report = Vec::new();
+        let handed = hand_off_agent(
             project_root,
             &mut state,
             requested,
             HandoffReason::ResumeAgent,
-        )? {
-            HandoffOutcome::HandedOff { from } => println!("handoff: {from} → {requested}"),
+            &mut report,
+        );
+        write_handoff_report(
+            &report,
+            !matches!(handed, Ok(HandoffOutcome::HandedOff { .. })),
+        );
+        match handed? {
+            HandoffOutcome::HandedOff { from } => eprintln!("handoff: {from} → {requested}"),
             HandoffOutcome::Refused(refusal) => {
                 return Err(resume_handoff_refused(requested, state.stage, refusal));
             }
@@ -2755,7 +2942,7 @@ fn resume_loaded(
     // resume leaves the gate as it found it.
     // The gate it closes is the halted stage's, so it reads the saved stage.
     for line in close_gates_for_resume(project_root, phase, saved_stage) {
-        println!("{line}");
+        eprintln!("{line}");
     }
     let mut cleared_pause = false;
     commit(&mut state, |s| {
@@ -2774,6 +2961,10 @@ fn resume_loaded(
             s.stopped = false;
             s.stop_reason = None;
         }
+        // 54.3 R2-C1: the launch this resume starts is its own, and an earlier launch's
+        // failure is not its (R3-M1).
+        s.launch_id = Some(devflow_core::liveness::new_launch_id());
+        s.launch_failure = None;
         if reviews {
             s.reviews_pass = true;
         }
@@ -2797,16 +2988,16 @@ fn resume_loaded(
             "pause_cleared",
             serde_json::json!({ "stage": state.stage.to_string(), "reason": "resume" }),
         );
-        println!("resume: phase {phase}'s pending pause was cleared");
+        eprintln!("resume: phase {phase}'s pending pause was cleared");
     }
     if reviews {
-        println!(
+        eprintln!(
             "resume: Plan reruns as a reviews pass (/gsd-plan-phase {phase} --reviews); the \
              --until plan cap still holds, so the run halts again after Plan"
         );
     }
     if let Some(fallback) = fallback_agent {
-        print_fallback_notice(fallback, state.agent);
+        print_fallback_notice_to(&mut std::io::stderr(), fallback, state.agent);
     }
     Ok(state)
 }
@@ -2826,7 +3017,7 @@ fn resume_loaded(
 ///
 /// A reviews resume (`resume --reviews`, D-04) never advances: it reruns the halted
 /// Plan as a reviews pass, so it is `None` too.
-fn resume_advance(state: &State, reviews: bool) -> Option<(Stage, Stage)> {
+pub(crate) fn resume_advance(state: &State, reviews: bool) -> Option<(Stage, Stage)> {
     if reviews {
         return None;
     }
@@ -3048,10 +3239,6 @@ pub(crate) fn advance_with(
             state.stop_reason.as_deref().unwrap_or("no reason recorded")
         )));
     }
-    // CR-03 (49-REVIEW.md): an advance whose environment sets the notify variable
-    // updates the run's notify command; with none set it keeps the persisted one.
-    commit_notify_env(&mut state)?;
-
     match stage {
         Some(expected) if expected != state.stage => {
             events::emit(
@@ -6201,6 +6388,12 @@ mod tests {
             "resume launched the runner unit"
         );
 
+        // 54.3 R2-C1: every resume is a new launch, so its id is the one other change.
+        let launch_id = after.as_object_mut().unwrap().remove("launch_id");
+        assert!(
+            launch_id.as_ref().is_some_and(serde_json::Value::is_string),
+            "resume wrote a launch id: {launch_id:?}"
+        );
         for value in [&mut before, &mut after] {
             value.as_object_mut().unwrap().remove("agent");
         }
@@ -7857,12 +8050,12 @@ mod tests {
         );
         assert!(
             matches!(launch, StageShape::Stream { .. }),
-            "premise: the launch shape is PipeOwning — the only arm run_monitor guards"
+            "premise: the launch shape is PipeOwning"
         );
         assert!(
             auto_chain_flag_eligible(Stage::Code, Mode::Auto),
-            "premise: the chain flag is eligible for auto Code — run_monitor engages \
-             the guard for ANY pipe-owning launch (Claude + Antigravity today)"
+            "premise: the chain flag is eligible for auto Code — run_one_stage engages \
+             the guard for every launch shape"
         );
     }
 
@@ -7892,6 +8085,57 @@ mod tests {
         );
         assert!(!error.contains("devflow resume"), "{error}");
         assert!(!error.contains("devflow stop"), "{error}");
+    }
+
+    /// D-03 (Q1 = A): only the reasons `record_advance_stop` and `record_runner_stop`
+    /// write read as an operator stop; a refused relaunch, a failed resume launch, the
+    /// finish, a pause, a cap and no reason do not.
+    #[test]
+    fn only_the_stop_paths_reasons_read_as_an_operator_stop() {
+        let with_reason = |reason: Option<String>| {
+            let mut state = State::new(
+                PhaseId::new(7641),
+                AgentKind::Claude,
+                Mode::Supervise,
+                std::path::PathBuf::from("/nonexistent"),
+            );
+            state.stopped = true;
+            state.stop_reason = reason;
+            state
+        };
+        for source in [
+            Some(StopSource::Signal(libc::SIGTERM)),
+            Some(StopSource::Signal(libc::SIGINT)),
+            Some(StopSource::Socket),
+            Some(StopSource::Ownership),
+            None,
+        ] {
+            assert!(
+                operator_stop_recorded(&with_reason(Some(runner_stop_reason(source)))),
+                "{source:?}"
+            );
+        }
+        assert!(operator_stop_recorded(&with_reason(Some(
+            ADVANCE_STOP_REASON.to_string()
+        ))));
+        for reason in [
+            Some(
+                "the code stage cannot relaunch under claude: the delivery canary recorded \
+                 for this run refuses it (x); run `devflow resume --phase 1 --agent <other>` \
+                 to continue on another agent"
+                    .to_string(),
+            ),
+            Some("resume launch failed: resume: phase 1 was not launched: x".to_string()),
+            Some(crate::pipeline_gate::FINISHED_STOP_REASON.to_string()),
+            Some(crate::pipeline_gate::pause_halt_reason(Stage::Code)),
+            Some(crate::pipeline_gate::until_halt_reason(Stage::Plan)),
+            None,
+        ] {
+            assert!(
+                !operator_stop_recorded(&with_reason(reason.clone())),
+                "{reason:?}"
+            );
+        }
     }
 
     /// D-17 (V-31): `resume` refuses while another process holds the phase, before it
@@ -7929,6 +8173,289 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|event| event["event"].as_str() == Some(name))
             .collect()
+    }
+
+    /// A Supervise Codex run of `phase` waiting at an open Code stage_failure gate whose
+    /// abort answer is unclaimed in its slot, with no runner: the run an abort answer whose
+    /// record failed leaves. Returns the state and the gate's id.
+    fn planted_unrecorded_abort(root: &Path, phase: PhaseId, launch: &str) -> (State, String) {
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.gate_pending = true;
+        state.infra_failures = 1;
+        state.launch_id = Some(launch.to_string());
+        workflow::save_state(&state).unwrap();
+        Gates::open_gate(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "g",
+        )
+        .unwrap();
+        let response = devflow_core::gates::GateResponse {
+            approved: false,
+            abort: true,
+            note: Some("operator ended it".to_string()),
+            responded_by: Some("test".to_string()),
+        };
+        answer_open_gate(root, phase, Stage::Code, &response).unwrap();
+        let gate_id = crate::pipeline_gate::read_gate_file(root, phase, Stage::Code)
+            .unwrap()
+            .gate_id;
+        (state, gate_id)
+    }
+
+    /// `settle_advance` of `result` on a fresh thread, `None` when it has not returned
+    /// within a bound (it recovered the error into a gate that waits).
+    fn settle_within(
+        root: &Path,
+        phase: PhaseId,
+        result: Result<Option<StageLaunch>, CliError>,
+    ) -> Option<Result<Settled, CliError>> {
+        const SETTLE_WITHIN: Duration = Duration::from_secs(10);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let settled = settle_advance(&root, phase, &StopToken::for_run(), result);
+            let _ = sender.send(settled);
+        });
+        receiver.recv_timeout(SETTLE_WITHIN).ok()
+    }
+
+    /// 54.3 R3-C4: an abort answer whose record failed ends the runner with that error:
+    /// no infra recovery, no stage_failure gate, the answer still unclaimed.
+    #[test]
+    fn an_abort_answer_record_failure_ends_the_runner_without_a_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5444);
+        let (_, gate_id) = planted_unrecorded_abort(root, phase, "00000000000000f5");
+        let err = CliError::AbortNotRecorded(format!(
+            "phase {phase}: the abort could not be recorded in the event log; nothing was consumed"
+        ));
+        let text = err.to_string();
+
+        let settled = settle_within(root, phase, Err(err))
+            .expect("settle_advance returned: it opened no gate to wait at");
+
+        let returned = match settled {
+            Err(returned) => returned,
+            Ok(Settled::Next(_)) => panic!("settle_advance recovered the error into a launch"),
+            Ok(Settled::Exit(code)) => panic!("settle_advance recovered the error: exit {code}"),
+        };
+        assert!(
+            matches!(returned, CliError::AbortNotRecorded(_)),
+            "{returned:?}"
+        );
+        assert_eq!(returned.to_string(), text);
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.infra_failures, 1, "the infra counter is unchanged");
+        assert_eq!(
+            crate::pipeline_gate::read_gate_file(root, phase, Stage::Code)
+                .map(|gate| gate.gate_id)
+                .as_deref(),
+            Some(gate_id.as_str()),
+            "the gate is still G"
+        );
+        let gate = devflow_core::gates::GateId::parse(&gate_id).unwrap();
+        assert!(!Gates::claim_path(root, phase, Stage::Code, &gate).exists());
+        assert!(matches!(
+            Gates::read_answer(root, phase, Stage::Code, &gate),
+            devflow_core::gates::AnswerRead::Bound(_)
+        ));
+    }
+
+    /// 54.3 R3-C4: a direct abort at the infra ceiling whose record failed ends the
+    /// runner with that error and leaves the state as it was, with no gate.
+    #[test]
+    fn a_direct_abort_record_failure_ends_the_runner_without_a_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5445);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.infra_failures = devflow_core::mode::MAX_INFRA_FAILURES;
+        state.launch_id = Some("00000000000000f6".to_string());
+        workflow::save_state(&state).unwrap();
+        std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
+        let bytes = std::fs::read(workflow::state_path(root, phase)).unwrap();
+
+        let err =
+            crate::pipeline_outcomes::gate_or_abort_infra(root, &mut state, Stage::Code, None)
+                .expect_err("an abort it could not record is refused");
+        assert!(matches!(err, CliError::AbortNotRecorded(_)), "{err:?}");
+        let settled = settle_within(root, phase, Err(err))
+            .expect("settle_advance returned: it opened no gate to wait at");
+
+        assert!(
+            matches!(settled, Err(CliError::AbortNotRecorded(_))),
+            "settle_advance did not return the unrecorded abort"
+        );
+        assert!(
+            !Gates::gate_path(root, phase, Stage::Code).exists(),
+            "no gate"
+        );
+        assert_eq!(
+            std::fs::read(workflow::state_path(root, phase)).unwrap(),
+            bytes,
+            "the state is unchanged"
+        );
+    }
+
+    /// 54.3 R2-M2, R3-M1: both failed-launch branches that write a stop persist the
+    /// failure in that commit and record `resume_launch_failed` after it; the branch that
+    /// keeps the runner's own stop does neither.
+    #[test]
+    fn a_failed_resume_launch_records_resume_launch_failed() {
+        for reviews in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(5446);
+            let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+            state.stop_until = Some(Stage::Plan);
+            state.reviews_pass = reviews;
+            state.launch_id = Some("00000000000000f7".to_string());
+            workflow::save_state(&state).unwrap();
+            let written = serde_json::to_value(&state).ok();
+
+            re_mark_stopped_after_failed_launch(
+                &mut state,
+                phase,
+                "no unit",
+                reviews,
+                written.as_ref(),
+            );
+
+            let on_disk = workflow::load_state(root, phase).unwrap();
+            assert!(on_disk.stopped, "reviews {reviews}");
+            if reviews {
+                assert_eq!(
+                    on_disk.stop_reason,
+                    Some(crate::pipeline_gate::until_halt_reason(Stage::Plan))
+                );
+            } else {
+                assert!(
+                    on_disk
+                        .stop_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("resume launch failed")),
+                    "{:?}",
+                    on_disk.stop_reason
+                );
+            }
+            assert!(
+                on_disk
+                    .launch_failure
+                    .as_deref()
+                    .is_some_and(|f| f.contains("no unit")),
+                "reviews {reviews}: {:?}",
+                on_disk.launch_failure
+            );
+            let failed = events_named(root, "resume_launch_failed");
+            assert_eq!(failed.len(), 1, "reviews {reviews}: {failed:?}");
+            assert_eq!(failed[0]["launch_id"], "00000000000000f7", "{}", failed[0]);
+            assert_eq!(failed[0]["reviews"], reviews, "{}", failed[0]);
+            assert!(
+                failed[0]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("no unit")),
+                "{}",
+                failed[0]
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5447);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.launch_id = Some("00000000000000f8".to_string());
+        workflow::save_state(&state).unwrap();
+        let written = serde_json::to_value(&state).ok();
+        workflow::update_state(root, phase, |on_disk| {
+            on_disk.stopped = true;
+            on_disk.stop_reason = Some("the runner's own stop".to_string());
+            Ok::<(), workflow::WorkflowError>(())
+        })
+        .unwrap();
+        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", false, written.as_ref());
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            on_disk.stop_reason.as_deref(),
+            Some("the runner's own stop")
+        );
+        assert_eq!(
+            on_disk.launch_failure, None,
+            "the runner's stop is kept as it is"
+        );
+        assert!(events_named(root, "resume_launch_failed").is_empty());
+    }
+
+    /// 54.3 R3-M1: a failed `resume --reviews` launch whose record is lost still leaves
+    /// its failure on disk, in the one state that also carries the restored Plan cap.
+    #[test]
+    fn a_failed_reviews_resume_launch_persists_its_failure_with_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5448);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stop_until = Some(Stage::Plan);
+        state.reviews_pass = true;
+        workflow::save_state(&state).unwrap();
+        std::fs::create_dir_all(devflow_core::events::events_path(root)).unwrap();
+        let written = serde_json::to_value(&state).ok();
+
+        re_mark_stopped_after_failed_launch(&mut state, phase, "no unit", true, written.as_ref());
+
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        assert!(
+            crate::pipeline_gate::until_cap_fired(&on_disk),
+            "{on_disk:?}"
+        );
+        assert!(
+            on_disk
+                .launch_failure
+                .as_deref()
+                .is_some_and(|f| f.contains("no unit")),
+            "{:?}",
+            on_disk.launch_failure
+        );
+    }
+
+    /// 54.3 R2-C1: an advance stop and a runner stop each name the launch that stopped.
+    #[test]
+    fn runner_and_advance_stops_carry_the_launch_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let advance_phase = PhaseId::new(5433);
+        let mut state = State::new(
+            advance_phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            root.into(),
+        );
+        state.launch_id = Some("00000000000000b1".to_string());
+        workflow::save_state(&state).unwrap();
+        record_advance_stop(&mut state, 2).unwrap();
+        let advance = events_named(root, "advance_stopped");
+        assert_eq!(advance.len(), 1, "{advance:?}");
+        assert_eq!(
+            advance[0]["launch_id"], "00000000000000b1",
+            "{}",
+            advance[0]
+        );
+        assert_eq!(advance[0]["safe_point"], 2, "{}", advance[0]);
+
+        let runner_phase = PhaseId::new(5434);
+        let mut state = State::new(runner_phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.launch_id = Some("00000000000000b2".to_string());
+        workflow::save_state(&state).unwrap();
+        record_runner_stop(root, runner_phase, None);
+        let runner = events_named(root, "runner_stopped");
+        assert_eq!(runner.len(), 1, "{runner:?}");
+        assert_eq!(runner[0]["launch_id"], "00000000000000b2", "{}", runner[0]);
+        assert!(runner[0]["reason"].is_string(), "{}", runner[0]);
     }
 
     /// D-10 (#324): an advance stop's reason and its `advance_stopped` event name the
@@ -8050,9 +8577,9 @@ mod tests {
     /// does. The fallback stays unconsumed, the agent unchanged and
     /// `infra_failures` untouched (D-20).
     ///
-    /// Supervise mode: under Auto the candidate preflight refuses Codex at
-    /// Code on the unattended launch shape before the binary check runs, and
-    /// the reason would not name the missing binary.
+    /// Supervise mode: under Auto the candidate's generic preflight, which runs
+    /// before the binary check, applies the unattended-launch check, and a
+    /// refusal of its own would hide the missing binary.
     #[test]
     fn a_refused_handoff_waits_at_the_gate_and_names_the_refusal() {
         const NAME: &str =
@@ -8229,6 +8756,7 @@ mod tests {
             &mut state,
             AgentKind::Claude,
             HandoffReason::RateLimited,
+            &mut std::io::stdout(),
         )
         .unwrap();
         assert_eq!(
@@ -8297,6 +8825,7 @@ mod tests {
             &mut state,
             AgentKind::Codex,
             HandoffReason::RateLimited,
+            &mut std::io::stdout(),
         )
         .unwrap();
         assert_eq!(
@@ -8642,6 +9171,7 @@ mod tests {
                 note.map(str::to_string),
                 None,
                 crate::pipeline_gate::LoopBackReason::GateResponse,
+                false,
             )
             .unwrap();
         }
@@ -9072,9 +9602,10 @@ mod tests {
             &mut copy,
             Stage::Validate,
             crate::pipeline_outcomes::Answer::Reject(
-                crate::pipeline_outcomes::RejectRoute::Verification(
-                    crate::pipeline_outcomes::Step::Quick("fix the gap".into()),
-                ),
+                crate::pipeline_outcomes::RejectRoute::Verification {
+                    step: crate::pipeline_outcomes::Step::Quick("fix the gap".into()),
+                    kind: Some(devflow_core::gates::GateKind::GapsFound),
+                },
             ),
             false,
         );
@@ -9192,9 +9723,10 @@ mod tests {
     /// A reject at a gaps Plan gate: run the gaps Plan pass again.
     fn gap_loop_reject() -> crate::pipeline_outcomes::Answer {
         crate::pipeline_outcomes::Answer::Reject(
-            crate::pipeline_outcomes::RejectRoute::Verification(
-                crate::pipeline_outcomes::Step::GapLoop,
-            ),
+            crate::pipeline_outcomes::RejectRoute::Verification {
+                step: crate::pipeline_outcomes::Step::GapLoop,
+                kind: Some(devflow_core::gates::GateKind::NoGapClosurePlan),
+            },
         )
     }
 
@@ -10380,16 +10912,14 @@ mod tests {
 
     // ---- 50-23 Task 3: a stop after safe point 3 is forwarded (RV-04) ----
 
-    /// CR-03 and WR-10's successor: a hand-run `advance` whose environment names a
-    /// notify command persists it where it reads it, so it survives an advance that
-    /// fails before any later write. With the variable unset nothing is written at
-    /// all: the file is the same inode with the same bytes, since every write
-    /// replaces it by rename.
+    /// D-12 (#321): a hand-run `advance` never writes the notify command, whether its
+    /// environment names one or not. In both children the failed advance leaves the
+    /// state file the same inode with the same bytes, since every write replaces it
+    /// by rename, and the planted command is still the one on disk.
     #[test]
-    fn advance_commits_a_changed_notify_command_where_it_sets_it() {
+    fn advance_never_writes_the_notify_command() {
         use std::os::unix::fs::MetadataExt;
-        const NAME: &str =
-            "pipeline_launch::tests::advance_commits_a_changed_notify_command_where_it_sets_it";
+        const NAME: &str = "pipeline_launch::tests::advance_never_writes_the_notify_command";
         const PERSISTED: &str = ": persisted";
         const EXPORTED: &str = ": exported";
         if !devflow_core::test_support::in_child_test(NAME) {
@@ -10425,23 +10955,131 @@ mod tests {
             .expect_err("the stage mismatch fails the advance before any later write");
         assert!(err.to_string().contains("stage mismatch"), "{err}");
 
-        if std::env::var_os(devflow_core::gates::GATE_NOTIFY_CMD_ENV).is_some() {
-            assert_eq!(
-                workflow::load_state(root, phase)
-                    .unwrap()
-                    .gate_notify_cmd
-                    .as_deref(),
-                Some(EXPORTED),
-                "the exported command is on disk despite the failed advance"
-            );
-        } else {
-            assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().ino(),
-                inode_before,
-                "no write happens when the command did not change"
-            );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().ino(),
+            inode_before,
+            "the advance must not rewrite the state file"
+        );
+        assert_eq!(
+            workflow::load_state(root, phase)
+                .unwrap()
+                .gate_notify_cmd
+                .as_deref(),
+            Some(PERSISTED)
+        );
+    }
+
+    /// 54.3 R2-C1: the commit `resume` makes before it launches carries a fresh launch
+    /// id, so the resumed launch's stops are not the stopped launch's.
+    #[test]
+    fn resume_records_a_new_launch_id_before_it_launches() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_records_a_new_launch_id_before_it_launches";
+        enter_agent_free_child!(NAME, "codex");
+        let _guard = env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5435);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some("stopped by the operator".to_string());
+        state.launch_id = Some("00000000000000c1".to_string());
+        workflow::save_state(&state).unwrap();
+
+        let resumed = resume_loaded(root, phase, state, None, None, false, false).unwrap();
+
+        let on_disk = workflow::load_state(root, phase).unwrap();
+        let fresh = on_disk
+            .launch_id
+            .clone()
+            .expect("the resume commit carries a launch id");
+        assert_ne!(
+            fresh, "00000000000000c1",
+            "the resume keeps the stopped launch's id"
+        );
+        assert_eq!(
+            resumed.launch_id, on_disk.launch_id,
+            "the committed state is the one returned"
+        );
+        assert!(!on_disk.stopped, "the same commit clears the stop");
+    }
+
+    /// 54.3 R3-M1: the commit `resume` makes before it launches clears a recorded launch
+    /// failure, so a later wait does not read the new launch as failed.
+    #[test]
+    fn resume_clears_a_recorded_launch_failure() {
+        const NAME: &str = "pipeline_launch::tests::resume_clears_a_recorded_launch_failure";
+        enter_agent_free_child!(NAME, "codex");
+        let _guard = env_lock();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5449);
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
+        state.verification_baseline_captured = true;
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some("resume launch failed: no unit".to_string());
+        state.launch_failure = Some("no unit".to_string());
+        workflow::save_state(&state).unwrap();
+
+        resume_loaded(root, phase, state, None, None, false, false).unwrap();
+
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().launch_failure,
+            None
+        );
+    }
+
+    /// 54.3 R2-M4: the retry for an abort answer whose record failed is `resume`: it sets
+    /// the unclaimed abort aside, closes the gate and reruns the stage under a new launch,
+    /// whose reopened gate takes the abort again; nothing records an abort.
+    #[test]
+    fn resume_reruns_the_stage_of_a_run_whose_abort_record_failed() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_reruns_the_stage_of_a_run_whose_abort_record_failed";
+        if run_resume_timeout_child(NAME).is_some() {
+            return;
         }
+        let _guard = env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5450);
+        planted_unrecorded_abort(root, phase, "00000000000000f9");
+
+        let resumed = resume_with_fallback(root, phase, None, None, false, false);
+        let _runners = crate::service::double::LaunchedRunners;
+        resumed.expect("resume reruns the stage");
+
+        assert_eq!(
+            Gates::quarantined(root).len(),
+            1,
+            "the abort answer is set aside"
+        );
+        assert!(
+            !Gates::gate_path(root, phase, Stage::Code).exists(),
+            "the gate is closed"
+        );
+        let state = workflow::load_state(root, phase).unwrap();
+        assert_eq!(state.stage, Stage::Code);
+        assert!(!state.gate_pending);
+        assert!(
+            state
+                .launch_id
+                .as_deref()
+                .is_some_and(|id| id != "00000000000000f9"),
+            "{:?}",
+            state.launch_id
+        );
+        assert!(events_named(root, "workflow_aborted").is_empty());
+        assert!(events_named(root, "abort_started").is_empty());
     }
 
     /// `resume` clears the stop and keeps a field another writer changed after it
@@ -11995,6 +12633,7 @@ mod tests {
         let until_halt = at(Stage::Code, &|s| {
             s.stopped = true;
             s.stop_until = Some(Stage::Code);
+            s.stop_reason = Some(crate::pipeline_gate::until_halt_reason(Stage::Code));
         });
         let stopped_no_until = at(Stage::Code, &|s| s.stopped = true);
         let stopped_other_until = at(Stage::Code, &|s| {
@@ -12564,5 +13203,317 @@ mod tests {
         let pending = devflow_core::history::pending_overrides(root, phase, &run);
         assert_eq!(pending.len(), 1, "{pending:?}");
         assert_eq!(pending[0].question_id, "q1");
+    }
+
+    /// The fns whose bodies write nothing to stdout before resume's follow (D-04).
+    const RESUME_BODIES: [&str; 3] = ["resume", "resume_with_fallback", "resume_loaded"];
+
+    /// Whether `code` calls `print!(` or `println!(` (not `eprint!(` / `eprintln!(`).
+    fn prints_to_stdout(code: &str) -> bool {
+        ["print!(", "println!("].iter().any(|needle| {
+            code.match_indices(needle)
+                .any(|(index, _)| !code[..index].ends_with('e'))
+        })
+    }
+
+    /// Each line of [`RESUME_BODIES`] in `source` that writes to stdout: a `print!(` or
+    /// `println!(` that is not an `eprint!(` or `eprintln!(`, or `io::stdout()`.
+    fn resume_stdout_writers(source: &str) -> Vec<String> {
+        let lines = non_test_code_lines(source);
+        let owners = enclosing_top_level_fns(&lines);
+        lines
+            .iter()
+            .zip(&owners)
+            .filter_map(|(line, owner)| {
+                let owner = owner.filter(|owner| RESUME_BODIES.contains(owner))?;
+                let code = code_part(line);
+                (prints_to_stdout(code) || code.contains("io::stdout()"))
+                    .then(|| format!("{owner}: {}", line.trim()))
+            })
+            .collect()
+    }
+
+    /// D-04, operator decision 4: resume's own bodies write no stdout line before its
+    /// follow; the follow's line is the only one.
+    #[test]
+    fn resume_writes_no_stdout_line_before_its_follow() {
+        let mut found = resume_stdout_writers(include_str!("pipeline_launch.rs"));
+        found.extend(resume_stdout_writers(include_str!("preflight.rs")));
+        assert!(found.is_empty(), "stdout writers in resume: {found:#?}");
+    }
+
+    #[test]
+    fn the_resume_stdout_scan_reports_a_planted_writer() {
+        let planted = |body: &str| format!("fn resume_loaded() {{\n    {body}\n}}\n");
+        assert_eq!(
+            resume_stdout_writers(&planted("println!(\"x\");")).len(),
+            1,
+            "a println! is reported"
+        );
+        assert_eq!(
+            resume_stdout_writers(&planted("let _ = writeln!(std::io::stdout(), \"x\");")).len(),
+            1,
+            "a stdout() writer is reported"
+        );
+        assert!(
+            resume_stdout_writers(&planted("eprintln!(\"x\");")).is_empty(),
+            "an eprintln! is not reported"
+        );
+        assert!(
+            resume_stdout_writers(&planted("// println!(\"x\");")).is_empty(),
+            "a commented println! is not reported"
+        );
+        assert!(
+            resume_stdout_writers("fn other() {\n    println!(\"x\");\n}\n").is_empty(),
+            "a writer outside resume's bodies is not reported"
+        );
+    }
+
+    /// R3-C5: a refused handoff keeps its report on stdout, as before this phase; one
+    /// that passes writes it to stderr, since the resume then follows.
+    #[test]
+    fn a_handoff_report_goes_to_stdout_on_refusal_and_stderr_when_it_passes() {
+        assert_eq!(handoff_report_stream(true), ReportStream::Stdout);
+        assert_eq!(handoff_report_stream(false), ReportStream::Stderr);
+    }
+
+    /// A state of `phase` at Code, saved stopped with `reason` and finished as given.
+    fn save_a_stopped_code_run(root: &Path, phase: PhaseId, reason: &str, finished: bool) {
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.stopped = true;
+        state.stop_reason = Some(reason.to_string());
+        state.finished = finished;
+        workflow::save_state(&state).unwrap();
+    }
+
+    /// A run token on which the operator's stop has been requested.
+    fn a_stopped_token() -> StopToken {
+        let token = StopToken::for_run();
+        token.request_stop(StopSource::Socket);
+        token
+    }
+
+    /// The `notify_fired` events naming stop `stopped`.
+    fn stop_notifications(root: &Path) -> Vec<serde_json::Value> {
+        events_named(root, "notify_fired")
+            .into_iter()
+            .filter(|event| event["stop"] == "stopped")
+            .collect()
+    }
+
+    /// C4: a stop the gate wait recorded (`record_advance_stop`), which
+    /// `record_runner_stop` leaves as it is, still notifies once at the runner's exit.
+    #[test]
+    fn a_stop_recorded_at_a_safe_point_notifies_once_at_exit() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_stop_recorded_at_a_safe_point_notifies_once_at_exit";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert_eq!(
+                lines,
+                vec![format!("phase 5551 stopped at code: {ADVANCE_STOP_REASON}")]
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5551);
+        save_a_stopped_code_run(root, phase, ADVANCE_STOP_REASON, false);
+
+        let settled = settled_by_finish_or_stop(root, phase, &a_stopped_token());
+
+        assert!(matches!(settled, Some(Settled::Exit(STOPPED_EXIT_CODE))));
+        let fired = stop_notifications(root);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0]["stage"], "code", "{fired:?}");
+    }
+
+    /// Control: a finished run with a stop requested exits 0 and sends no stop
+    /// notification, since the finish wins.
+    #[test]
+    fn a_finished_run_sends_no_stop_notification() {
+        const NAME: &str = "pipeline_launch::tests::a_finished_run_sends_no_stop_notification";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(notify_lines_from_a_child(NAME, ""), Vec::<String>::new());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5552);
+        save_a_stopped_code_run(root, phase, ADVANCE_STOP_REASON, true);
+
+        let settled = settled_by_finish_or_stop(root, phase, &a_stopped_token());
+
+        assert!(matches!(settled, Some(Settled::Exit(0))));
+        assert!(events_named(root, "notify_fired").is_empty());
+    }
+
+    /// The hook's process start, its 100 ms poll and its group's reap, over a bound.
+    const HOOK_CANCEL_SLACK: Duration = Duration::from_millis(500);
+
+    /// C4: a stop notification whose hook never exits is cancelled at
+    /// [`STOP_NOTIFY_BOUND`], so the runner's exit is not held by it, and the
+    /// notification is still recorded.
+    #[test]
+    fn a_stop_notification_is_cancelled_at_its_bound() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_notification_is_cancelled_at_its_bound";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "; sleep 600");
+            assert_eq!(lines.len(), 1, "the hook started: {lines:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5553);
+        save_a_stopped_code_run(root, phase, ADVANCE_STOP_REASON, false);
+
+        let started = std::time::Instant::now();
+        let settled = settled_by_finish_or_stop(root, phase, &a_stopped_token());
+        let took = started.elapsed();
+
+        assert!(matches!(settled, Some(Settled::Exit(STOPPED_EXIT_CODE))));
+        assert_eq!(stop_notifications(root).len(), 1);
+        assert!(
+            took < STOP_NOTIFY_BOUND + HOOK_CANCEL_SLACK,
+            "the stop notification held the exit for {took:?}"
+        );
+    }
+
+    /// R3-M9: the runner's stop path (the agent's terminate wait, monitor's reader
+    /// drain wait, the stop notification) leaves STOP_HEADROOM of the unit's stop
+    /// timeout.
+    #[test]
+    fn the_stop_notification_fits_inside_the_units_stop_timeout() {
+        assert_eq!(STOP_HEADROOM, Duration::from_secs(2));
+        assert!(
+            devflow_core::agent::TERMINATE_VERIFY_WAIT * 2 + STOP_NOTIFY_BOUND + STOP_HEADROOM
+                <= crate::service::TIMEOUT_STOP_SEC
+        );
+    }
+
+    /// A run of `phase` saved at Plan and not stopped, and the state as saved.
+    fn save_a_launching_plan_run(root: &Path, phase: PhaseId) -> (State, serde_json::Value) {
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Plan;
+        workflow::save_state(&state).unwrap();
+        let state = workflow::load_state(root, phase).unwrap();
+        let written = serde_json::to_value(&state).unwrap();
+        (state, written)
+    }
+
+    /// D-10: a failed `devflow resume` launch is a failure stop: the re-mark runs the
+    /// hook once, after its `resume_launch_failed` record, with stop `failed`.
+    #[test]
+    fn a_failed_resume_launch_fires_the_hook_naming_failed() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_resume_launch_fires_the_hook_naming_failed";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert_eq!(
+                lines,
+                vec!["phase 5571 resume launch failed: the unit did not start".to_string()]
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5571);
+        let (mut state, _) = save_a_launching_plan_run(root, phase);
+
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "the unit did not start",
+            false,
+            None,
+        );
+
+        let names: Vec<String> = std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .map(|event| event["event"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(names, ["resume_launch_failed", "notify_fired"]);
+        let fired = events_named(root, "notify_fired");
+        assert_eq!(fired[0]["stop"], "failed", "{fired:?}");
+    }
+
+    /// M1: the failed `resume --reviews` launch that restores the Plan cap's reason is
+    /// still a failed launch, so it fires `failed` and never `until_cap`.
+    #[test]
+    fn a_failed_reviews_resume_launch_fires_failed_not_until_cap() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_reviews_resume_launch_fires_failed_not_until_cap";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(notify_lines_from_a_child(NAME, "").len(), 1);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5572);
+        let (mut state, written) = save_a_launching_plan_run(root, phase);
+
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "the unit did not start",
+            true,
+            Some(&written),
+        );
+
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().stop_reason,
+            Some(crate::pipeline_gate::until_halt_reason(Stage::Plan)),
+            "precondition: the branch that restores the Plan cap"
+        );
+        let stops: Vec<serde_json::Value> = events_named(root, "notify_fired")
+            .into_iter()
+            .map(|event| event["stop"].clone())
+            .collect();
+        assert_eq!(stops, [serde_json::json!("failed")]);
+    }
+
+    /// R3-M8: a failed resume launch's hook that never exits is cut off at
+    /// [`STOP_NOTIFY_BOUND`], so it holds the failing verb about 2 s, and the
+    /// notification is still recorded.
+    #[test]
+    fn a_failed_resume_launch_hook_is_cut_off_at_its_bound() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_resume_launch_hook_is_cut_off_at_its_bound";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(notify_lines_from_a_child(NAME, "; sleep 600").len(), 1);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5573);
+        let (mut state, _) = save_a_launching_plan_run(root, phase);
+
+        let started = std::time::Instant::now();
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "the unit did not start",
+            false,
+            None,
+        );
+        let took = started.elapsed();
+
+        let stops: Vec<serde_json::Value> = events_named(root, "notify_fired")
+            .into_iter()
+            .map(|event| event["stop"].clone())
+            .collect();
+        assert_eq!(stops, [serde_json::json!("failed")]);
+        assert!(
+            took < STOP_NOTIFY_BOUND + HOOK_CANCEL_SLACK,
+            "the failed launch's hook held the verb for {took:?}"
+        );
     }
 }
