@@ -19,7 +19,7 @@ use crate::pipeline_launch::single_active_phase;
 use crate::pipeline_outcomes::render_gate_context;
 use crate::preflight::{
     agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
-    print_fallback_notice, validate_fallback_agent,
+    print_fallback_notice_to, validate_fallback_agent,
 };
 use crate::staleness::{enforce_build_staleness, run_git_stdout};
 use devflow_core::agent;
@@ -228,6 +228,7 @@ pub(crate) fn ensure_base_is_a_local_branch(
 ///    Validate (operator decision, 2026-11-11). A stopped run that did not
 ///    finish still carries its total.
 pub(crate) fn fresh_state_carrying_phase_failures(
+    out: &mut dyn std::io::Write,
     project_root: &Path,
     phase: PhaseId,
     agent: AgentKind,
@@ -240,9 +241,22 @@ pub(crate) fn fresh_state_carrying_phase_failures(
     // 54.3 R2-C1: each start is its own launch.
     state.launch_id = Some(devflow_core::liveness::new_launch_id());
     if let Some(warning) = warning {
-        println!("{warning}");
+        let _ = writeln!(out, "{warning}");
     }
     state
+}
+
+/// The stream for the lines `start` writes before its dry-run branch (the
+/// carried-failures warning, the fallback notice and its devflow.toml note), chosen
+/// once (D-04 as confirmed by operator decision 4, R3-C5): stdout for a dry run, whose
+/// output is unchanged because it does not follow, and stderr for a start that
+/// launches, whose stdout is left to the follow's one line.
+fn pre_follow_out(dry_run: bool) -> Box<dyn std::io::Write> {
+    if dry_run {
+        Box::new(std::io::stdout())
+    } else {
+        Box::new(std::io::stderr())
+    }
 }
 
 /// The three-way carry-forward decision, split from its I/O so each case can
@@ -345,7 +359,9 @@ pub(crate) fn start(
     // 999.78/A-11: NOT a bare `State::new`. See
     // `fresh_state_carrying_phase_failures` for why one field survives a
     // forced restart and every other counter does not.
-    let mut state = fresh_state_carrying_phase_failures(project_root, phase, agent, mode);
+    let mut out = pre_follow_out(dry_run);
+    let mut state =
+        fresh_state_carrying_phase_failures(&mut *out, project_root, phase, agent, mode);
     state.stop_until = until;
     state.reviews_pass = reviews;
     // Persist the operator's gate notify hook for the processes that outlive
@@ -390,11 +406,12 @@ pub(crate) fn start(
             }
         })?;
         state.fallback_agent = Some(fallback);
-        print_fallback_notice(fallback, state.agent);
+        print_fallback_notice_to(&mut *out, fallback, state.agent);
         // A standing default is never a silent one: name the key when it alone
         // supplied the fallback.
         if from_config {
-            println!(
+            let _ = writeln!(
+                out,
                 "note: fallback agent {fallback} set by devflow.toml (fallback_agent) — pass \
                  --fallback-agent to choose another"
             );
@@ -697,7 +714,7 @@ pub(crate) fn read_timed_out_launch(project_root: &Path, phase: PhaseId) -> Time
 
 /// The note `start` and `resume` print on stderr when the launch timed out but the
 /// runner is live. Written to the stream, not through `eprintln!`, as
-/// [`crate::preflight::print_fallback_notice`] is, so a test's child shows it.
+/// [`crate::preflight::print_fallback_notice_to`] is, so a test's child shows it.
 pub(crate) fn print_timed_out_live_note(why: &str) {
     use std::io::Write as _;
     let _ = writeln!(
@@ -1033,7 +1050,7 @@ fn start_reserved(
             config::BaseBranchSource::ConfigFile => "devflow.toml (base_branch)",
             config::BaseBranchSource::Default => "built-in default",
         };
-        println!(
+        eprintln!(
             "note: base branch is `{base}` (from {source}) — phase worktrees fork from it \
              and phase work merges back into it (D-01, 45-CONTEXT.md)"
         );
@@ -1099,7 +1116,7 @@ fn start_reserved(
     if driver.interactivity_mode(Stage::Plan) == agents::InteractivityMode::RequiresExistingArtifact
         && !phase_artifact_on_base(project_root, phase, "-PLAN.md", base)
     {
-        println!(
+        eprintln!(
             "warning: phase {phase} has no PLAN.md on `{base}` — headless {} \
              planning is untested and may need input; pre-writing plans is safer",
             driver.name()
@@ -1118,7 +1135,7 @@ fn start_reserved(
 
     if worktree {
         let wt = ensure_phase_worktree(project_root, phase, base)?;
-        println!(
+        eprintln!(
             "created worktree: {} (branch {FEATURE_PREFIX}phase-{padded})",
             wt.display(),
             padded = phase.padded(),
@@ -1139,7 +1156,7 @@ fn start_reserved(
             return Err(leftover_refusal(phase, &format!("branch `{branch}`"), base));
         }
         let branch = git.feature_start(phase)?;
-        println!("created feature branch: {branch}");
+        eprintln!("created feature branch: {branch}");
     }
     // #285 (D-13): a warning, never a refusal, after every refusal above so a refused start
     // prints none, and read from the tree the run forks from the base: its worktree, or the
@@ -1247,7 +1264,7 @@ fn start_reserved(
     crate::pipeline_outcomes::record_gsd_runtime(project_root, phase);
     // 52-27 (pi S3): `--until validate` halts nothing in v4, so say so once.
     if state.stop_until == Some(Stage::Validate) {
-        println!("{UNTIL_VALIDATE_NOTICE}");
+        eprintln!("{UNTIL_VALIDATE_NOTICE}");
         events::emit(
             project_root,
             phase,
@@ -7784,9 +7801,20 @@ mod tests {
     fn each_fresh_state_carries_a_new_launch_id() {
         let dir = tempfile::tempdir().unwrap();
         let (root, phase) = (dir.path(), PhaseId::new(5431));
-        let first = fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto);
-        let second =
-            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto);
+        let first = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
+        let second = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
         let (first_id, second_id) = (
             first.launch_id.expect("a fresh state carries a launch id"),
             second.launch_id.expect("a fresh state carries a launch id"),
@@ -12015,7 +12043,13 @@ mod tests {
         persisted.stop_until = Some(Stage::Code);
         workflow::save_state(&persisted).unwrap();
 
-        let fresh = fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto);
+        let fresh = fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
+            root,
+            phase,
+            AgentKind::Claude,
+            Mode::Auto,
+        );
 
         assert_eq!(
             fresh.phase_validate_failures, 6,
@@ -12055,8 +12089,14 @@ mod tests {
         persisted.phase_validate_failures = 8;
         workflow::save_state(&persisted).unwrap();
         assert_eq!(
-            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto)
-                .phase_validate_failures,
+            fresh_state_carrying_phase_failures(
+                &mut std::io::stdout(),
+                root,
+                phase,
+                AgentKind::Claude,
+                Mode::Auto
+            )
+            .phase_validate_failures,
             8,
             "premise: while the state file exists, the total IS carried — otherwise the \
              assertion below proves nothing about completion"
@@ -12066,8 +12106,14 @@ mod tests {
         workflow::clear_state(root, phase).unwrap();
 
         assert_eq!(
-            fresh_state_carrying_phase_failures(root, phase, AgentKind::Claude, Mode::Auto)
-                .phase_validate_failures,
+            fresh_state_carrying_phase_failures(
+                &mut std::io::stdout(),
+                root,
+                phase,
+                AgentKind::Claude,
+                Mode::Auto
+            )
+            .phase_validate_failures,
             0,
             "phase completion cleared the state, so the next start begins with a full budget"
         );

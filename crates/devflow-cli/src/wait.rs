@@ -2211,12 +2211,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, phase) = (dir.path(), PhaseId::new(7674));
         let first = commands::fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
             root,
             phase,
             AgentKind::Claude,
             Mode::Auto,
         );
         let mut second = commands::fresh_state_carrying_phase_failures(
+            &mut std::io::stdout(),
             root,
             phase,
             AgentKind::Claude,
