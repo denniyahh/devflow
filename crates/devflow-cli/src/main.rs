@@ -609,6 +609,7 @@ fn run() -> Result<(), CliError> {
                 commands::FallbackSource::FlagOrConfig(fallback_agent),
                 no_triage,
             )
+            .map(|_| ())
         }
         Command::Runner { project, phase } => {
             match pipeline_launch::run_runner(&project_root(project)?, phase)? {

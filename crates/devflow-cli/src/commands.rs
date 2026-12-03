@@ -349,7 +349,7 @@ pub(crate) fn start(
     reviews: bool,
     fallback: FallbackSource,
     no_triage: bool,
-) -> Result<(), CliError> {
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, before any other output, a refusal or the dry-run
     // return. The detached supervisor that reads the value has no foreground.
     if let Some(warning) = config::external_verify_env_warning_now() {
@@ -426,7 +426,7 @@ pub(crate) fn start(
     state.triage_off = no_triage;
 
     if dry_run {
-        return start_dry_run(project_root, &state);
+        return start_dry_run(project_root, &state).map(|()| None);
     }
 
     // D-03: no launch without an answering user manager, and no fallback launch.
@@ -465,7 +465,7 @@ pub(crate) fn start(
                 &format!("started phase {phase} in {mode} mode"),
                 &unit,
             );
-            Ok(())
+            Ok(None)
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(clear_after_failed_launch(
             project_root,
@@ -486,7 +486,7 @@ pub(crate) fn start(
                         &unit,
                     );
                     print_timed_out_live_note(&why);
-                    Ok(())
+                    Ok(None)
                 }
                 TimedOutLaunch::NotLive => Err(not_live_after_timed_out_launch(
                     project_root,
@@ -15899,6 +15899,7 @@ mod tests {
             FallbackSource::FlagOrConfig(None),
             false,
         )
+        .map(|_| ())
         .map_err(|err| err.to_string())
     }
 
@@ -15936,6 +15937,7 @@ mod tests {
             FallbackSource::FlagOrConfig(fallback),
             false,
         )
+        .map(|_| ())
     }
 
     /// The lock a holder child of `every_verb_follows_the_lock_and_state_table` takes:
@@ -16441,6 +16443,42 @@ mod tests {
     /// fallback line and the devflow.toml note stay on stdout beside the dry-run report,
     /// and stderr holds neither. Runs in a child with libtest's capture off, so the
     /// report's `println!` lines reach the child's stdout.
+    /// D-09: a dry run launches nothing, so it has nothing to follow.
+    #[test]
+    fn a_dry_run_start_returns_no_follow() {
+        const NAME: &str = "commands::tests::a_dry_run_start_returns_no_follow";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            let output =
+                crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5144);
+        init_start_repo(root, phase);
+        let follow = start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(None),
+            false,
+        )
+        .expect("the dry run succeeds");
+        assert_eq!(follow, None, "a dry run follows nothing");
+    }
+
     #[test]
     fn a_fallback_dry_run_keeps_its_notices_on_stdout() {
         const NAME: &str = "commands::tests::a_fallback_dry_run_keeps_its_notices_on_stdout";
@@ -17176,6 +17214,7 @@ mod tests {
             FallbackSource::FlagOrConfig(None),
             false,
         )
+        .map(|_| ())
         .map_err(|err| err.to_string())
     }
 

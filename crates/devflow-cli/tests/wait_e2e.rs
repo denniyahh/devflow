@@ -7,10 +7,11 @@
 
 mod common;
 
+use common::HermeticPath;
 use devflow_core::gates::{GateKind, Gates};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::stage::Stage;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// D-02: the fixed bound `wait` returns within.
@@ -453,4 +454,210 @@ fn killing_wait_leaves_the_run_untouched() {
         "control: the run is still the running one"
     );
     assert_eq!(status_line(&home, &root, phase), status_before);
+}
+
+/// Hermetic `git` invocation for fixture setup (999.37).
+fn git(root: &Path, args: &[&str]) {
+    let output = devflow_core::test_support::git_command(root)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A repository on `develop` with a roadmap entry for `phase`.
+fn init_repo(root: &Path, phase: PhaseId) {
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "devflow@example.com"]);
+    git(root, &["config", "user.name", "DevFlow Tests"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    git(root, &["config", "core.hooksPath", "/dev/null"]);
+    git(root, &["checkout", "-q", "-b", "develop"]);
+    std::fs::create_dir_all(root.join(".planning")).unwrap();
+    std::fs::write(root.join("README.md"), "base\n").unwrap();
+    std::fs::write(
+        root.join(".planning/ROADMAP.md"),
+        format!("# Roadmap\n\n### Phase {phase}: wait fixture\n"),
+    )
+    .unwrap();
+    git(root, &["add", "README.md", ".planning/ROADMAP.md"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+}
+
+/// A fake `claude` that answers its health check and delivery canary, then parks in its
+/// stage turn until the run is ended.
+const PARKED_CLAUDE: &str = r#"if [ "$1" = "--version" ]; then echo "2.1.220 (Claude Code)"; exit 0; fi
+read -r turn
+case "$turn" in
+  *DEVFLOW_DELIVERY_CANARY_*)
+    token=$(printf '%s' "$turn" | grep -o 'DEVFLOW_DELIVERY_CANARY_[0-9a-f]*' | head -1)
+    printf '{"type":"result","subtype":"success","is_error":false,"session_id":"s-fake","result":"%s"}\n' "$token"
+    exit 0
+    ;;
+esac
+exec sleep 600"#;
+
+/// A repo for `phase` with a parked fake `claude` first on the `PATH` a launching
+/// command gets, and the reaper that ends what it launches. The reaper is declared
+/// first so it drops before the home and the repo.
+struct LaunchRig {
+    _reaper: common::LaunchedRunReaper,
+    home: common::HermeticHome,
+    _repo: tempfile::TempDir,
+    fake_bin: common::FakeBin,
+    root: PathBuf,
+    phase: PhaseId,
+}
+
+impl LaunchRig {
+    fn new(phase: PhaseId) -> Self {
+        let home = common::HermeticHome::new();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let fake_bin = common::fake_bin_dir(PARKED_CLAUDE);
+        let reaper = common::LaunchedRunReaper::for_home(&home, &root, phase);
+        init_repo(&root, phase);
+        Self {
+            _reaper: reaper,
+            home,
+            _repo: repo,
+            fake_bin,
+            root,
+            phase,
+        }
+    }
+
+    /// `devflow <args> ROOT` with the parked agent on `PATH`, run to its end within the
+    /// harness window plus a margin (killed and reaped past it), with how long it took.
+    fn run(&self, args: &[&str]) -> (std::process::Output, Duration) {
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let path = format!(
+            "{}:{}",
+            self.fake_bin.path.display(),
+            existing.to_string_lossy()
+        );
+        let started = Instant::now();
+        let mut child = common::hermetic_devflow(&self.home)
+            .args(args)
+            .arg(&self.root)
+            .current_dir(&self.root)
+            .hermetic_path(path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn devflow");
+        while child.try_wait().expect("poll devflow").is_none() {
+            if started.elapsed() > HARNESS_WINDOW * 3 {
+                common::kill_and_reap(&mut child);
+                panic!(
+                    "devflow {args:?} did not end within {:?}",
+                    HARNESS_WINDOW * 3
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().expect("collect devflow output");
+        (output, started.elapsed())
+    }
+
+    /// `devflow start --phase N --agent claude --mode supervise --no-worktree`.
+    fn start(&self) -> (std::process::Output, Duration) {
+        let phase = self.phase.to_string();
+        self.run(&[
+            "start",
+            "--phase",
+            &phase,
+            "--agent",
+            "claude",
+            "--mode",
+            "supervise",
+            "--no-worktree",
+        ])
+    }
+}
+
+/// D-04, operator decision 4: `output`'s stdout is exactly one line, the still-running
+/// line naming `devflow wait --phase N`, with no launch report; the line.
+fn only_the_still_running_line(output: &std::process::Output, phase: PhaseId) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", describe(output));
+    let line = lines[0];
+    assert!(
+        line.starts_with(&format!("phase {phase}: still running in ")),
+        "{}",
+        describe(output)
+    );
+    assert!(
+        line.contains(&format!("devflow wait --phase {phase}")),
+        "{}",
+        describe(output)
+    );
+    for report in [&format!("started phase {phase}"), "status:", "watch live:"] {
+        assert!(!stdout.contains(report), "{}", describe(output));
+    }
+    line.to_string()
+}
+
+/// D-09, D-02, D-04: `start` launches, follows its run and, while the agent works,
+/// exits 75 inside the harness window with the still-running line as its only stdout
+/// line.
+#[test]
+fn start_returns_75_within_the_bound_while_its_agent_runs() {
+    let rig = LaunchRig::new(PhaseId::new(383));
+    let (output, elapsed) = rig.start();
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    only_the_still_running_line(&output, rig.phase);
+    assert!(elapsed < HARNESS_WINDOW, "took {elapsed:?}");
+}
+
+/// Operator decision 3: the follow's bound starts after the launch, so a launch that
+/// takes 2 s still gets the whole follow.
+#[test]
+fn a_slow_launch_still_gets_the_whole_follow_bound() {
+    const LAUNCH_DELAY: Duration = Duration::from_secs(2);
+    let rig = LaunchRig::new(PhaseId::new(384));
+    let marker = Marker::new();
+    let service_bin = rig.home.service_bin();
+    let fake = service_bin.join("systemd-run");
+    let hermetic = service_bin.join("systemd-run.hermetic");
+    std::fs::rename(&fake, &hermetic).unwrap();
+    devflow_core::test_support::write_executable(
+        &fake,
+        &format!(
+            "#!/bin/sh\necho call >> {}\nsleep {}\nexec {} \"$@\"\n",
+            marker.quoted(),
+            LAUNCH_DELAY.as_secs(),
+            common::sh_quote(hermetic.to_str().expect("a UTF-8 service-bin path"))
+        ),
+    );
+    let (output, elapsed) = rig.start();
+    assert!(
+        !marker.lines().is_empty(),
+        "the slow systemd-run was never reached"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    only_the_still_running_line(&output, rig.phase);
+    assert!(
+        elapsed >= LAUNCH_DELAY + WAIT_BOUND,
+        "the follow was shortened by the launch: {elapsed:?}"
+    );
+    assert!(
+        elapsed < LAUNCH_DELAY + WAIT_BOUND + Duration::from_secs(2),
+        "took {elapsed:?}"
+    );
 }
