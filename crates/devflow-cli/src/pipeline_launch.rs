@@ -29,6 +29,7 @@ use crate::preflight::{
     PreflightOutcome, agent_program, ensure_agent_binary, print_fallback_notice_to, run_preflight,
     validate_fallback_agent, worktree_writable_roots,
 };
+use crate::wait::StopKind;
 use devflow_core::config::capture_retention;
 use devflow_core::gates::{AwaitOutcome, ClaimedAnswer, CloseReport, GateAnswer, GateId, Gates};
 use devflow_core::mode::Mode;
@@ -1012,7 +1013,7 @@ impl Drop for StopTokenGuard {
 
 /// Run `f` on the engaged stop token, or return `None` when no supervisor's
 /// advance is running on this thread.
-fn with_stop_token<R>(f: impl FnOnce(&StopToken) -> R) -> Option<R> {
+pub(crate) fn with_stop_token<R>(f: impl FnOnce(&StopToken) -> R) -> Option<R> {
     let token = ENGAGED_ADVANCE.with(|slot| slot.borrow().as_ref().map(|e| e.token.clone()));
     token.map(|token| f(&token))
 }
@@ -1391,9 +1392,68 @@ fn settled_by_finish_or_stop(
     }
     if token.stop_requested() {
         record_runner_stop(project_root, phase, token.stop_source());
+        notify_operator_stop(project_root, phase);
         return Some(Settled::Exit(STOPPED_EXIT_CODE));
     }
     None
+}
+
+/// The one Stopped notification (54.3 C4, D-10): once the stop is recorded, whether
+/// the gate wait recorded it ([`record_advance_stop`]) or the runner did
+/// ([`record_runner_stop`], which notifies nothing itself), a state whose stop is the
+/// operator's runs the hook once with [`StopKind::Stopped`], bounded by
+/// [`STOP_NOTIFY_BOUND`]. A state that does not load, or another stop, sends nothing.
+fn notify_operator_stop(project_root: &Path, phase: PhaseId) {
+    let Ok(state) = workflow::load_state(project_root, phase) else {
+        return;
+    };
+    if !operator_stop_recorded(&state) {
+        return;
+    }
+    let reason = state.stop_reason.as_deref().unwrap_or_default();
+    let context = format!(
+        "phase {phase} stopped at {}: {}",
+        state.stage,
+        devflow_core::gates::render_gate_context(
+            reason,
+            devflow_core::gates::GATE_CONTEXT_DISPLAY_CHARS
+        )
+    );
+    notify_within_stop_bound(
+        project_root,
+        phase,
+        state.stage,
+        StopKind::Stopped,
+        &context,
+    );
+}
+
+/// Run the notify hook once for `kind` at `stage`, cancelled once [`STOP_NOTIFY_BOUND`]
+/// has passed, then record `notify_fired` naming the stop. For the stops whose process
+/// is ending: the runner's stop, inside the unit's stop timeout, and a failed
+/// `devflow resume` launch (R3-M8). The command comes from this process's environment.
+pub(crate) fn notify_within_stop_bound(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    kind: StopKind,
+    context: &str,
+) {
+    let started = std::time::Instant::now();
+    let cancel = || started.elapsed() >= STOP_NOTIFY_BOUND;
+    devflow_core::gates::fire_gate_notify_with_fallback_cancellable(
+        phase, stage, context, false, None, &cancel,
+    );
+    events::emit(
+        project_root,
+        phase,
+        "notify_fired",
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "unexpected": false,
+            "stop": kind.name(),
+        }),
+    );
 }
 
 /// The stop reason the runner records for a stop from `source` (D-05).
