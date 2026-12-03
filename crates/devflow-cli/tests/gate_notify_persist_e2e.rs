@@ -349,7 +349,6 @@ fn resume_without_the_variable_runs_no_hook() {
         sentinel.exists(),
         "control: the started run's gate ran the variable's command"
     );
-    fs::remove_file(&sentinel).unwrap();
     let stop = common::hermetic_devflow(&home)
         .args(["stop", "--phase", &phase.to_string(), "--root"])
         .arg(root)
@@ -360,6 +359,13 @@ fn resume_without_the_variable_runs_no_hook() {
         "devflow stop failed: {}",
         String::from_utf8_lossy(&stop.stderr)
     );
+    // D-10: the stopped runner notifies its stop too, before its unit is down.
+    assert_eq!(
+        events_named(root, "notify_fired"),
+        2,
+        "the gate's and the stop's"
+    );
+    fs::remove_file(&sentinel).unwrap();
 
     let existing = std::env::var_os("PATH").unwrap_or_default();
     let path = format!("{}:{}", fake_bin.path.display(), existing.to_string_lossy());
@@ -379,7 +385,7 @@ fn resume_without_the_variable_runs_no_hook() {
         line.starts_with(&format!("phase {phase}: waiting at its plan gate — ")),
         "{line}"
     );
-    wait_for_notify_fired_count(root, 2);
+    wait_for_notify_fired_count(root, 3);
 
     assert!(!sentinel.exists(), "the resumed run must run no hook");
 }
