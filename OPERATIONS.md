@@ -14,7 +14,11 @@ Plan → Code → Validate
 ```
 
 - **Plan / Code** launch a headless coding agent with the stage's
-  GSD command.
+  GSD command. A Plan that reports success moves on to Code only when every
+  `NN-*-PLAN.md` of the phase is committed in the run's tree: an untracked
+  or changed plan, or git failing to answer, stops at Plan's
+  `stage_failure` gate naming the files. Plans under a `.planning/` that
+  git ignores are not checked.
 - **Validate** passes only when the agent reports an explicit
   `verdict: pass` **and** GSD's own reader, `gsd query verification status`,
   reports `passed` for the phase ([How Validate decides](#how-validate-decides)).

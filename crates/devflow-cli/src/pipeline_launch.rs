@@ -3327,10 +3327,8 @@ pub(crate) fn advance_with(
         Action::Advance => match stage {
             // GATE-03 (Pitfall 5): a gaps Plan pass must have written a new
             // gap-closure plan before the gaps-only Code pass runs.
-            Stage::Plan if state.gap_closure_pass => {
-                crate::pipeline_outcomes::handle_gaps_plan_outcome(project_root, &mut state)
-            }
-            Stage::Plan => transition(project_root, &mut state, Stage::Code),
+            // #305: only once its plan files are committed.
+            Stage::Plan => crate::pipeline_outcomes::handle_plan_success(project_root, &mut state),
             Stage::Code => transition(project_root, &mut state, Stage::Validate),
             Stage::Validate => {
                 // 13b verdict-vs-ran + 18e: the Validate prompt now REQUIRES
@@ -7479,6 +7477,33 @@ mod tests {
         std::fs::write(agent_result::stdout_path(root, phase), stdout).unwrap();
     }
 
+    /// A Claude stream capture whose first turn declares the blocking-human
+    /// checkpoint on its marker and whose last turn, a wake-up, states nothing
+    /// (#292), with a clean exit.
+    fn write_checkpoint_then_silent_turn_capture(root: &Path, phase: PhaseId) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let result_event = |text: &str| {
+            serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "result": text,
+                "session_id": "sess-silent-turn",
+            })
+            .to_string()
+        };
+        let init = serde_json::json!({"type": "system", "subtype": "init", "session_id": "sess-silent-turn"});
+        let declared = result_event(&format!(
+            "Plan 01 stopped at Task 1.\n\nDEVFLOW_RESULT: {{\"status\": \"failed\", \"checkpoint\": \"{HUMAN_GATE_VALUE_FOR_TEST}\"}}"
+        ));
+        let silent = result_event("Acknowledged; nothing to report.");
+        std::fs::write(
+            agent_result::stdout_path(root, phase),
+            format!("{init}\n{declared}\n{silent}\n"),
+        )
+        .unwrap();
+        std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
+    }
+
     /// Pre-write a rejected gate response so `run_gate`'s poll (invoked by
     /// the fall-through path's `handle_stage_failure`) returns immediately
     /// instead of blocking — mirrors
@@ -7692,14 +7717,25 @@ mod tests {
         declared: bool,
         phase: PhaseId,
     ) -> FailedStageAdvance {
+        let write_capture = if declared {
+            write_marker_declared_checkpoint_capture
+        } else {
+            write_unreported_failure_capture
+        };
+        advance_stage_with_capture(agent, stage, phase, write_capture)
+    }
+
+    /// [`advance_failed_stage`] with the capture `write_capture` writes.
+    fn advance_stage_with_capture(
+        agent: AgentKind,
+        stage: Stage,
+        phase: PhaseId,
+        write_capture: fn(&Path, PhaseId),
+    ) -> FailedStageAdvance {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write_declared_checkpoint_plan(root, phase);
-        if declared {
-            write_marker_declared_checkpoint_capture(root, phase);
-        } else {
-            write_unreported_failure_capture(root, phase);
-        }
+        write_capture(root, phase);
         let mut state = State::new(phase, agent, Mode::Auto, root.to_path_buf());
         state.stage = stage;
         state.session_id = Some("sess-declared-checkpoint".to_string());
@@ -7782,6 +7818,28 @@ mod tests {
                 "{agent}: exactly the one stage_launched the runner recorded"
             );
         }
+    }
+
+    /// #292: a Code stage whose earlier turn declared the blocking-human
+    /// checkpoint and whose last turn stated nothing opens the failure gate
+    /// naming the unasked checkpoint, and relaunches nothing.
+    #[test]
+    fn a_checkpoint_before_a_silent_last_turn_opens_the_failure_gate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_checkpoint_before_a_silent_last_turn_opens_the_failure_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_stage_with_capture(
+            AgentKind::Claude,
+            Stage::Code,
+            PhaseId::new(2921),
+            write_checkpoint_then_silent_turn_capture,
+        );
+        let gates = run.gates_at(Stage::Code);
+        assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+        assert_eq!(gates[0]["gate_kind"], "stage_failure", "{gates:?}");
+        let context = gates[0]["context"].as_str().expect("the gate's context");
+        assert!(context.contains(UNASKED_CHECKPOINT_TEXT), "{context}");
+        assert!(run.launches.is_empty(), "relaunched {:?}", run.launches);
     }
 
     /// Control for the D-13 sentence: the same Code failure with no declaration
@@ -9273,6 +9331,8 @@ mod tests {
         for stopped in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
+            // A Plan success advances only in a repository (#305).
+            repo_with_head(root);
             let phase = PhaseId::new(1307);
             let mut state = State::new(
                 phase,
@@ -9309,6 +9369,68 @@ mod tests {
         }
     }
 
+    /// #305: a Plan success over a plan file git reports untracked opens the
+    /// stage-failure gate at Plan naming that file, instead of advancing.
+    /// Control: the same success over the committed plan reaches its
+    /// `--until plan` stop with no gate.
+    #[test]
+    fn a_plan_success_over_an_uncommitted_plan_opens_the_plan_failure_gate() {
+        let _guard = env_lock();
+        for committed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phase = PhaseId::new(3059);
+            repo_with_head(root);
+            let plan = format!("{p}-01-PLAN.md", p = phase.padded());
+            std::fs::write(
+                crate::test_support::phase_dir_fixture(root, phase).join(&plan),
+                "plan\n",
+            )
+            .unwrap();
+            if committed {
+                let git = |args: &[&str]| {
+                    let ok = devflow_core::test_support::git_command(root)
+                        .args(args)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success();
+                    assert!(ok, "git {args:?} failed");
+                };
+                git(&["add", ".planning"]);
+                git(&["commit", "-q", "-m", "plan"]);
+            }
+            let mut state = State::new(
+                phase,
+                AgentKind::Claude,
+                Mode::Supervise,
+                root.to_path_buf(),
+            );
+            state.stop_until = Some(Stage::Plan);
+            workflow::save_state(&state).unwrap();
+            write_success_capture(root, phase);
+            preanswer_gate(root, phase, Stage::Plan, &abort_response("test cleanup"));
+
+            advance_with(root, phase, Some(Stage::Plan)).expect("the advance returns");
+            let gates = events_named(root, "gate_fired");
+            if committed {
+                assert!(gates.is_empty(), "control: {gates:?}");
+                assert_eq!(
+                    events_named(root, "workflow_finished").len(),
+                    1,
+                    "control reaches its --until stop"
+                );
+            } else {
+                assert_eq!(gates.len(), 1, "{gates:?}");
+                assert_eq!(gates[0]["stage"], "plan", "{}", gates[0]);
+                assert_eq!(gates[0]["gate_kind"], "stage_failure", "{}", gates[0]);
+                let context = gates[0]["context"].as_str().expect("the gate's context");
+                assert!(context.contains("not committed"), "{context}");
+                assert!(context.contains(&plan), "{context}");
+            }
+        }
+    }
+
     /// D-10, review concern 5: an advance over a state carrying a question's
     /// abort request aborts the run before it routes the stage outcome, and the
     /// abort consumes the request: the state file is gone, so no later `start`
@@ -9321,6 +9443,8 @@ mod tests {
         for requested in [Some("stop"), None] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
+            // A Plan success advances only in a repository (#305).
+            repo_with_head(root);
             let phase = PhaseId::new(1308);
             let mut state = State::new(
                 phase,
@@ -9410,6 +9534,8 @@ mod tests {
         question: bool,
         pause: bool,
     ) -> (bool, Vec<(Stage, AgentKind)>) {
+        // A Plan success advances only in a repository (#305).
+        repo_with_head(root);
         let _runner = save_live_supervise_run(root, phase, Stage::Plan);
         let opened = question.then(|| {
             let spec = devflow_core::question::QuestionSpec::from_arguments(&serde_json::json!({
@@ -10060,6 +10186,8 @@ mod tests {
         for answered in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
+            // A Plan success advances only in a repository (#305).
+            repo_with_head(root);
             let phase = PhaseId::new(1310);
             let mut state = State::new(
                 phase,
