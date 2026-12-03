@@ -227,17 +227,8 @@ fn wait_for_event(fixture: &AskFixture, event: &str) -> Vec<Value> {
     }
 }
 
-/// The index of the first `event` line on the fixture's log.
-fn position_of(fixture: &AskFixture, event: &str) -> usize {
-    fixture
-        .events()
-        .iter()
-        .position(|line| line["event"] == event)
-        .unwrap_or_else(|| panic!("no `{event}` on events.jsonl"))
-}
-
 #[test]
-fn a_question_fires_the_notify_hook_and_records_notify_fired() {
+fn the_ask_server_runs_no_notify_command_from_the_state_file() {
     let scratch = tempfile::tempdir().expect("scratch dir");
     let marker = scratch.path().join("notified");
     let fixture = AskFixture::new(Stage::Code);
@@ -245,38 +236,24 @@ fn a_question_fires_the_notify_hook_and_records_notify_fired() {
     let mut client = AskClient::spawn(&fixture);
     client.handshake();
     client.ask(CALL_ID, "Pick a budget", &OPTIONS);
-    fixture.wait_for_gate_id();
-    let started = Instant::now();
-    while !marker.exists() && started.elapsed() < REPLY_WAIT {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let notified = std::fs::read_to_string(&marker).expect("notify marker written by the hook");
-    assert!(
-        notified.contains("Pick a budget"),
-        "the notify marker holds the question: {notified:?}"
-    );
+    let gate_id = fixture.wait_for_gate_id();
     let fired = wait_for_event(&fixture, "gate_fired");
+    assert_eq!(fired.len(), 1, "one gate_fired: {fired:?}");
     assert_eq!(fired[0]["gate_kind"], "question", "gate_kind: {fired:?}");
-    wait_for_event(&fixture, "notify_fired");
-    assert!(
-        position_of(&fixture, "gate_fired") < position_of(&fixture, "notify_fired"),
-        "gate_fired precedes notify_fired: {:?}",
-        fixture.events()
-    );
-    drop(client);
+    assert_eq!(fired[0]["gate_id"], gate_id.as_str(), "gate_id: {fired:?}");
 
-    // Control: with no notify command the hook writes nothing, and both
-    // events are still recorded.
-    let scratch = tempfile::tempdir().expect("scratch dir");
-    let marker = scratch.path().join("notified");
-    let control = AskFixture::new(Stage::Code);
-    let mut client = AskClient::spawn(&control);
-    client.handshake();
-    client.ask(CALL_ID, "Pick a budget", &OPTIONS);
-    control.wait_for_gate_id();
-    wait_for_event(&control, "gate_fired");
-    wait_for_event(&control, "notify_fired");
-    assert!(!marker.exists(), "no hook ran, so no notify marker");
+    answer(&fixture, &gate_id, "budget-120");
+    assert_eq!(chosen_option(&client), "budget-120");
+    assert!(
+        !marker.exists(),
+        "the __ask server ran the state file's notify command: {:?}",
+        std::fs::read_to_string(&marker)
+    );
+    let notified = fixture.events_named("notify_fired");
+    assert!(
+        notified.is_empty(),
+        "the __ask server recorded notify_fired: {notified:?}"
+    );
 }
 
 #[test]
