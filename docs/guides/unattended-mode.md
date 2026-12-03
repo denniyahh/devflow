@@ -35,8 +35,10 @@ before it starts — see the next section.
 ## Walking away: the run is a user unit
 
 `devflow start` launches the run as a systemd user unit named from the project
-and the phase, and returns once the unit is ready, so closing your shell does
-not end the run. Watch it with `devflow logs --phase N -f` and `devflow
+and the phase, then waits up to 8 s for the run's next stop (the bound covers
+the wait, not the launch) and exits 0, 1 or 75 like `devflow wait`, printing
+that one line. The run keeps going after the shell closes, so closing your
+shell does not end the run. Watch it with `devflow logs --phase N -f` and `devflow
 status`, answer its gates with `devflow gate approve` or `devflow gate reject`
 from any shell, and end it with `devflow stop --phase N`, which stops the
 unit.
