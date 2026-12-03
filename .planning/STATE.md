@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-13-PLAN.md
-last_updated: "2026-12-03T00:27:13.247Z"
+stopped_at: Completed 54.3-04-PLAN.md
+last_updated: "2026-12-03T01:00:54.327Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: 7a640601858d2fa2a11ab0c270ed9e10769ba248
+state_head: 78e94637bdb3ab8f57fa469cf2c550023fc87a14
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 140
+  completed_plans: 141
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 6 of 13
+Plan: 7 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1144,6 +1144,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-12: launch_failure stores the launch error (why) through render_gate_context at 300 chars
 - [Phase 54.3]: 54.3-13: base-ref fetch bounded by BASE_REF_FETCH_BOUND (10 s), killed with its process group, expiry takes the fetch-failed path
 - [Phase 54.3]: 54.3-13: start's pre-follow lines go to stderr; pre_follow_out keeps a dry run's carried-failures warning, fallback notice and devflow.toml note on stdout
+- [Phase 54.3]: 54.3-04: a follow holds the answered gate as still running until gate_resolved, question_answered or question_closed names it; gate_answer_refused keeps it held until a gate with another id opens
+- [Phase 54.3]: 54.3-04: a followed launch's record whose state names a later launch is reported in its own line and code; a launch with no record and a later launch's state is superseded (exit 1)
 
 ## Roadmap Evolution
 
@@ -1393,11 +1395,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P03 | 37m | 3 tasks | 11 files |
 | Phase 54.3 P12 | 31m | 3 tasks | 8 files |
 | Phase 54.3 P13 | 16min | 2 tasks | 5 files |
+| Phase 54.3 P04 | 30m | 3 tasks | 10 files |
 
 ## Session
 
-**Last session:** 2026-12-03T00:27:09.314Z
-**Stopped at:** Completed 54.3-13-PLAN.md
+**Last session:** 2026-12-03T01:00:50.357Z
+**Stopped at:** Completed 54.3-04-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
