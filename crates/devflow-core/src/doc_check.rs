@@ -2233,6 +2233,150 @@ fn gate_notify_cmd_doc_cites_the_tests_that_pin_it() {
 }
 
 // ---------------------------------------------------------------------------
+// 54.3-11 (#321, D-12): no production code in either crate reads the run
+// state's notify command. The hook command comes only from the runner's
+// environment; devflow-core's pub notify helpers stay for semver, and every
+// caller passes `None` as their fallback.
+// ---------------------------------------------------------------------------
+
+/// The `devflow-core/src` files compiled only for tests, which the notify
+/// command scan skips. `doc_check.rs` plants a read as its own fixture and has
+/// no inner test module to strip. Each must carry a test cfg on its `mod`
+/// line in `lib.rs`, which `the_notify_scan_excludes_only_test_only_files`
+/// checks, so no file is skipped without one.
+const NOTIFY_SCAN_TEST_ONLY_FILES: &[&str] = &["doc_check.rs", "test_support.rs"];
+
+/// An access of the run state's notify command field.
+const STATE_NOTIFY_FIELD: &str = ".gate_notify_cmd";
+
+/// A planted read of the field, for the scan's controls.
+const PLANTED_NOTIFY_READ: &str = "    let cmd = state.gate_notify_cmd.as_deref();\n";
+
+/// The `.rs` files under `crates/devflow-cli/src` and
+/// `crates/devflow-core/src`, less [`NOTIFY_SCAN_TEST_ONLY_FILES`].
+fn notify_scan_paths() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let core_src = root.join("crates/devflow-core/src");
+    let cli_src = root.join("crates/devflow-cli/src");
+    let skipped: Vec<PathBuf> = NOTIFY_SCAN_TEST_ONLY_FILES
+        .iter()
+        .map(|name| core_src.join(name))
+        .collect();
+    rust_file_paths()
+        .into_iter()
+        .filter(|path| path.starts_with(&core_src) || path.starts_with(&cli_src))
+        .filter(|path| !skipped.contains(path))
+        .collect()
+}
+
+/// `path:line` of every [`STATE_NOTIFY_FIELD`] access in `files`, with
+/// comments, literal contents and `#[cfg(test)]` items removed.
+fn state_notify_reads(files: &[(PathBuf, String)]) -> Vec<String> {
+    let _ = files;
+    Vec::new()
+}
+
+/// Each of `files` whose `mod` line in `lib_rs` is not directly preceded by a
+/// `#[cfg(..)]` attribute naming `test`.
+fn exclusions_without_test_cfg(lib_rs: &str, files: &[&str]) -> Vec<String> {
+    let _ = (lib_rs, files);
+    Vec::new()
+}
+
+/// No production code in either crate reads `gate_notify_cmd`, so no caller
+/// can pass the state's value to a notify helper (#321, D-12).
+#[test]
+fn no_production_code_reads_the_state_notify_command() {
+    let files = read_labelled(notify_scan_paths());
+    let holds = |suffix: &str| files.iter().any(|(path, _)| path.ends_with(suffix));
+    assert!(
+        holds("devflow-cli/src/ask_server.rs"),
+        "the CLI crate is read"
+    );
+    assert!(holds("devflow-core/src/state.rs"), "the core crate is read");
+    assert!(
+        files
+            .iter()
+            .any(|(_, text)| text.contains(STATE_NOTIFY_FIELD)),
+        "the scanned files hold test-module accesses for the scan to strip"
+    );
+    let found = state_notify_reads(&files);
+    assert!(
+        found.is_empty(),
+        "production code reads the run state's notify command (#321, D-12):\n{}",
+        found.join("\n")
+    );
+}
+
+/// The scan reports a planted read outside test code, and only there.
+#[test]
+fn the_notify_command_scan_finds_a_planted_read() {
+    let scan = |text: String| state_notify_reads(&[(PathBuf::from("planted.rs"), text)]);
+    let in_fn = format!("fn run(state: &State) {{\n{PLANTED_NOTIFY_READ}}}\n");
+    assert_eq!(scan(in_fn), ["planted.rs:2"]);
+
+    // Negative controls: the same line in a test module or a comment.
+    let in_test_module = format!(
+        "#[cfg(test)]\nmod tests {{\n    fn t(state: &State) {{\n{PLANTED_NOTIFY_READ}    }}\n}}\n"
+    );
+    assert_eq!(scan(in_test_module), Vec::<String>::new());
+    let commented = format!("// {}", PLANTED_NOTIFY_READ.trim_start());
+    assert_eq!(scan(commented), Vec::<String>::new());
+
+    // Code after a test module is still read.
+    let after_test_module = format!(
+        "#[cfg(test)]\nmod tests {{\n}}\nfn run(state: &State) {{\n{PLANTED_NOTIFY_READ}}}\n"
+    );
+    assert_eq!(scan(after_test_module), ["planted.rs:5"]);
+}
+
+/// The scan skips exactly [`NOTIFY_SCAN_TEST_ONLY_FILES`], and each is
+/// declared in `lib.rs` under a cfg naming `test`.
+#[test]
+fn the_notify_scan_excludes_only_test_only_files() {
+    let root = workspace_root();
+    let scanned = notify_scan_paths();
+    let skipped: Vec<String> = rust_file_paths()
+        .into_iter()
+        .filter(|path| {
+            path.starts_with(root.join("crates/devflow-core/src"))
+                || path.starts_with(root.join("crates/devflow-cli/src"))
+        })
+        .filter(|path| !scanned.contains(path))
+        .map(|path| path.strip_prefix(&root).unwrap().display().to_string())
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "crates/devflow-core/src/doc_check.rs",
+            "crates/devflow-core/src/test_support.rs"
+        ]
+    );
+
+    let lib_rs = std::fs::read_to_string(root.join("crates/devflow-core/src/lib.rs"))
+        .expect("lib.rs must be readable");
+    let found = exclusions_without_test_cfg(&lib_rs, NOTIFY_SCAN_TEST_ONLY_FILES);
+    assert!(found.is_empty(), "skipped without a test cfg: {found:?}");
+
+    // Negative controls: an attribute-less declaration, and a cfg that does
+    // not name `test`.
+    let test_support_cfg = "#[cfg(any(test, feature = \"test-support\"))]\n";
+    let declaration = "pub mod test_support;";
+    let planted = lib_rs.replace(&format!("{test_support_cfg}{declaration}"), declaration);
+    assert_ne!(planted, lib_rs, "the attribute-less control applies");
+    assert_eq!(
+        exclusions_without_test_cfg(&planted, NOTIFY_SCAN_TEST_ONLY_FILES),
+        ["test_support.rs"]
+    );
+    let feature_only = lib_rs.replace(test_support_cfg, "#[cfg(feature = \"test-support\")]\n");
+    assert_ne!(feature_only, lib_rs, "the feature-only control applies");
+    assert_eq!(
+        exclusions_without_test_cfg(&feature_only, NOTIFY_SCAN_TEST_ONLY_FILES),
+        ["test_support.rs"]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 52-18 (CUT-04, criterion 2, D-40): no literal of the removed v3 surface
 // remains in comment-stripped Rust under `crates/` and `tools/`, in
 // HTML-comment-stripped Markdown under `docs/` and the top-level docs, or in
