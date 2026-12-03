@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-07-PLAN.md
-last_updated: "2026-12-03T02:20:32.516Z"
+stopped_at: Completed 54.3-11-PLAN.md
+last_updated: "2026-12-03T02:38:51.549Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: d14b5c9d57c58ac46210a937bd51ce8a2f00c703
+state_head: 9bfee1cdcc901f5b9b4a24ba9da720abba041f7e
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 144
+  completed_plans: 145
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 10 of 13
+Plan: 11 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1151,6 +1151,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-06: an answer on AskFixture with a queued question stops at that question's gate (exit 0) and is asserted directly, not via follow_to_a_stop
 - [Phase 54.3]: 54.3-06: suites passing with a bare success() on a following answer were adapted anyway (the plan's first truth wins over 'unchanged stays unchanged')
 - [Phase 54.3]: 54.3-07: the runner's gates, run end and stale-build block take the notify command only from DEVFLOW_GATE_NOTIFY_CMD; start/resume/advance never write gate_notify_cmd (#321 still open until Plan 11 removes the __ask read)
+- [Phase 54.3]: 54.3-11: the __ask server records a question gate's gate_fired only; Notifier removed, no state-file read, no hook (D-12, #321)
+- [Phase 54.3]: 54.3-11: doc_check scan fails any production .gate_notify_cmd access in either crate's src, skipping only devflow-core's test-only doc_check.rs and test_support.rs
 
 ## Roadmap Evolution
 
@@ -1404,11 +1406,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P05 | 34m | 3 tasks | 14 files |
 | Phase 54.3 P06 | 18m | 2 tasks | 8 files |
 | Phase 54.3 P07 | 22m | 2 tasks | 8 files |
+| Phase 54.3 P11 | 25m | 2 tasks | 7 files |
 
 ## Session
 
-**Last session:** 2026-12-03T02:20:29.113Z
-**Stopped at:** Completed 54.3-07-PLAN.md
+**Last session:** 2026-12-03T02:38:47.862Z
+**Stopped at:** Completed 54.3-11-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
