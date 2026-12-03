@@ -359,15 +359,36 @@ fn a_blocking_human_checkpoint_continues_in_the_same_session() {
     let gate_id = gate["gate_id"]
         .as_str()
         .unwrap_or_else(|| panic!("the gate names no id: {gate}"));
-    fixture.run(&[
-        "gate",
-        "answer",
-        &fixture.phase.to_string(),
-        "--gate-id",
-        gate_id,
-        "--option",
-        CHOSEN,
-    ]);
+    // The answering call follows the run to its `--until code` cap (exit 0, the
+    // cap line as its one stdout line), never to the question it answered (#376).
+    let phase = fixture.phase.to_string();
+    let answered = fixture
+        .devflow()
+        .args([
+            "gate",
+            "answer",
+            &phase,
+            "--gate-id",
+            gate_id,
+            "--option",
+            CHOSEN,
+        ])
+        .output()
+        .expect("run devflow gate answer");
+    let (code, line) = common::follow_to_a_stop(
+        &fixture.home,
+        &fixture.root,
+        &phase,
+        answered,
+        Some(gate_id),
+    );
+    assert_eq!(code, 0, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase {phase}: stopped after code completed (--until code) — "
+        )),
+        "{line}"
+    );
     let output = runner.wait();
     let shown_run = format!(
         "{}\nserver said: {}",
