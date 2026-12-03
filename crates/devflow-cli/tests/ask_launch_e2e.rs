@@ -331,16 +331,33 @@ impl Fixture {
     }
 
     /// Answer the stage's question with [`CHOSEN`] and return the runner's output.
+    /// The answering call follows the run to its `--until plan` cap (exit 0, the
+    /// cap line as its one stdout line), never to the question it answered (#376).
     fn answer_and_finish(&self, mut runner: Runner) -> Output {
         let gate_id = self.wait_for_gate_id(&mut runner);
-        self.gate(&[
-            "answer",
-            &self.phase.to_string(),
-            "--gate-id",
-            &gate_id,
-            "--option",
-            CHOSEN,
-        ]);
+        let phase = self.phase.to_string();
+        let answered = self
+            .devflow()
+            .args([
+                "gate",
+                "answer",
+                &phase,
+                "--gate-id",
+                &gate_id,
+                "--option",
+                CHOSEN,
+            ])
+            .output()
+            .expect("run devflow gate answer");
+        let (code, line) =
+            common::follow_to_a_stop(&self.home, &self.root, &phase, answered, Some(&gate_id));
+        assert_eq!(code, 0, "{line}");
+        assert!(
+            line.starts_with(&format!(
+                "phase {phase}: stopped after plan completed (--until plan) — "
+            )),
+            "{line}"
+        );
         runner.wait()
     }
 
