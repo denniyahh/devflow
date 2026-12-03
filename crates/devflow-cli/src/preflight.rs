@@ -414,20 +414,56 @@ fn base_ref_currency_to(
     base_ref_currency_within(out, project_root, base, BASE_REF_FETCH_BOUND)
 }
 
+/// How often a bounded fetch is polled for its exit.
+const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Run `git fetch --quiet origin <base>` and report whether it succeeded within
+/// `bound`. Only the exit status is read, so every stream is null and no pipe can
+/// hold the call. The fetch runs in its own process group, so on expiry the group
+/// (git and the ssh or helper it spawned) is killed and reaped, and the fetch counts
+/// as failed. A spawn error is a failed fetch.
+fn fetch_within(project_root: &Path, base: &str, bound: Duration) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    let spawned = git_command(project_root)
+        .args(["fetch", "--quiet", ORIGIN, base])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(FETCH_POLL_INTERVAL);
+            }
+            _ => break,
+        }
+    }
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: killpg has no memory preconditions. The group is the fetch's own
+        // (`process_group(0)` made git its leader), and git is not reaped yet, so
+        // the id cannot name another group.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
+    let _ = child.wait();
+    false
+}
+
 /// [`base_ref_currency_to`] with the fetch bounded by `bound`.
 fn base_ref_currency_within(
     out: &mut dyn std::io::Write,
     project_root: &Path,
     base: &str,
-    _bound: Duration,
+    bound: Duration,
 ) -> BaseRefCurrency {
     let remote_ref = format!("{ORIGIN}/{base}");
 
-    let fetch_ok = git_command(project_root)
-        .args(["fetch", "--quiet", ORIGIN, base])
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false);
+    let fetch_ok = fetch_within(project_root, base, bound);
     if !fetch_ok {
         let _ = writeln!(
             out,
