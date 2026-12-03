@@ -43,7 +43,8 @@ const REASON_CHARS: usize = 300;
 const STILL_EXITING: &str = " (its runner is still exiting)";
 
 /// The one list of a run's stop points (D-10), read by `wait` and by the notify hook
-/// sites.
+/// sites. Each stop whose hook fires names the test that proves its notification in
+/// the test module's `kind_proof`, an exhaustive match a new variant must join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopKind {
     /// An approval gate whose kind takes an answer.
@@ -92,6 +93,17 @@ impl StopKind {
         StopKind::RunnerDead,
         StopKind::Superseded,
     ];
+
+    /// The stop an open approval gate of `kind` is, for `wait` and for the hook the
+    /// runner fires as it opens the gate: a question gate is read before this, by
+    /// its own path.
+    pub(crate) fn of_gate(kind: GateKind) -> StopKind {
+        match kind {
+            GateKind::StageFailure => StopKind::StageFailureGate,
+            GateKind::RateLimit => StopKind::RateLimitGate,
+            _ => StopKind::GateOpen,
+        }
+    }
 
     /// The exit code `wait` reports this stop with: the operator's map (Q1 = A,
     /// 2026-12-02; round-2 decision 1), and a failure stop is 1 by D-03.
@@ -742,12 +754,7 @@ fn live_stop(
             fired_kind(project_root, phase, stage, gate_id, reads)?
         }
     };
-    let stop = match kind {
-        None => StopKind::UnknownGate,
-        Some(GateKind::StageFailure) => StopKind::StageFailureGate,
-        Some(GateKind::RateLimit) => StopKind::RateLimitGate,
-        Some(_) => StopKind::GateOpen,
-    };
+    let stop = kind.map_or(StopKind::UnknownGate, StopKind::of_gate);
     let gate = PendingGate::Read {
         stage,
         kind,
@@ -3211,8 +3218,25 @@ mod tests {
     }
 
     /// The test that proves `kind`'s notification (C4, D-10).
-    fn kind_proof(_kind: StopKind) -> Option<&'static str> {
-        None
+    fn kind_proof(kind: StopKind) -> Option<&'static str> {
+        match kind {
+            StopKind::GateOpen | StopKind::StageFailureGate => {
+                Some("a_stage_failure_gate_notifies_as_stage_failure_gate")
+            }
+            StopKind::QuestionOpen => {
+                Some("the_question_watch_fires_the_hook_once_per_open_question")
+            }
+            StopKind::RateLimitGate => Some("a_rate_limit_gate_notifies_as_rate_limit_gate"),
+            StopKind::UnknownGate => None,
+            StopKind::Finished | StopKind::UntilCap | StopKind::Paused => {
+                Some("run_end_notifications_name_their_stop_kind")
+            }
+            StopKind::Stopped => Some("a_runner_stopped_at_an_open_gate_notifies_once"),
+            StopKind::Failed => Some("a_failed_resume_launch_fires_the_hook_naming_failed"),
+            StopKind::Aborted => Some("an_abort_fires_the_hook_naming_aborted"),
+            StopKind::RunnerDead => None,
+            StopKind::Superseded => None,
+        }
     }
 
     /// The sources that declare the proofs [`kind_proof`] names.
