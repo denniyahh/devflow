@@ -437,13 +437,7 @@ fn finish_pause_note(pause_cleared: bool) -> &'static str {
 /// record `notify_fired` with the end's `reason` (D-06, D-29). Called after
 /// `workflow_finished`, by each site that emits it.
 fn notify_run_end(project_root: &Path, state: &State, stage: Stage, reason: &str, context: &str) {
-    gates::fire_gate_notify_with_fallback(
-        state.phase,
-        stage,
-        context,
-        false,
-        state.gate_notify_cmd.as_deref(),
-    );
+    gates::fire_gate_notify_with_fallback(state.phase, stage, context, false, None);
     events::emit(
         project_root,
         state.phase,
@@ -1082,7 +1076,7 @@ fn open_and_await(
             label.kind,
             gate_id.as_str(),
             unexpected,
-            state.gate_notify_cmd.as_deref(),
+            None,
             &|| false,
         );
         let wait_end =
@@ -1996,7 +1990,6 @@ mod tests {
         assert!(branch_created);
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Validate;
-        state.gate_notify_cmd = Some("true".to_string());
         workflow::save_state(&state).unwrap();
     }
 
@@ -2101,7 +2094,6 @@ mod tests {
         let phase = PhaseId::new(7640);
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Code;
-        state.gate_notify_cmd = Some("true".to_string());
         workflow::save_state(&state).unwrap();
 
         let root_owned = root.to_path_buf();
@@ -2143,168 +2135,6 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(event["gate_id"].as_str(), Some(gate_id.as_str()), "{event}");
         assert_eq!(event["gate_kind"], "stage_failure", "{event}");
-    }
-
-    /// WR-10 (49-REVIEW.md): an edit to the run's notify command made on disk
-    /// while a gate waits survives the gate's resolution save.
-    #[test]
-    fn gate_resolution_keeps_a_notify_cmd_edited_during_the_wait() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let phase = PhaseId::new(23);
-        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
-        state.stage = Stage::Code;
-        state.gate_notify_cmd = Some("true".to_string());
-        workflow::save_state(&state).unwrap();
-
-        let root_owned = root.to_path_buf();
-        let handle = std::thread::spawn(move || {
-            let mut state = workflow::load_state(&root_owned, phase).unwrap();
-            run_gate_with_timeout(
-                &root_owned,
-                &mut state,
-                Stage::Code,
-                GateKind::StageFailure,
-                "ctx",
-                30,
-            )
-            .unwrap();
-            state.gate_notify_cmd
-        });
-        let gate_path = Gates::gate_path(root, phase, Stage::Code);
-        for _ in 0..500 {
-            if gate_path.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(gate_path.exists(), "the gate must be written");
-
-        let mut on_disk = workflow::load_state(root, phase).unwrap();
-        on_disk.gate_notify_cmd = Some(": edited".to_string());
-        workflow::save_state(&on_disk).unwrap();
-        answer_open_gate(
-            root,
-            phase,
-            Stage::Code,
-            &GateResponse {
-                approved: true,
-                abort: false,
-                note: None,
-                responded_by: Some("test".into()),
-            },
-        )
-        .unwrap();
-
-        let in_memory = handle.join().unwrap();
-        assert_eq!(in_memory.as_deref(), Some(": edited"));
-        assert_eq!(
-            workflow::load_state(root, phase)
-                .unwrap()
-                .gate_notify_cmd
-                .as_deref(),
-            Some(": edited"),
-            "the resolution save must not overwrite the on-disk edit"
-        );
-    }
-
-    /// WR-12 (49-REVIEW.md), reproduced against the gate entry: an advance loads
-    /// its copy of the state, then the operator edits `gate_notify_cmd` on disk
-    /// before the gate opens. The gate fires the edited command, not the loaded
-    /// one, and the edit stays on disk. Its own child with the variable removed,
-    /// because `DEVFLOW_GATE_NOTIFY_CMD` in the runner's environment would replace
-    /// both commands.
-    #[test]
-    fn gate_entry_fires_a_notify_cmd_edited_after_the_advance_loaded() {
-        const NAME: &str =
-            "pipeline_gate::tests::gate_entry_fires_a_notify_cmd_edited_after_the_advance_loaded";
-        if !devflow_core::test_support::in_child_test(NAME) {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([NAME, "--exact", "--test-threads=1"])
-                .env(devflow_core::test_support::CHILD_TEST_ENV, NAME)
-                .env_remove(devflow_core::gates::GATE_NOTIFY_CMD_ENV)
-                .output()
-                .unwrap();
-            devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        init_repo(root);
-        let sentinels = tempfile::tempdir().unwrap();
-        let loaded_sentinel = sentinels.path().join("loaded-copy-fired");
-        let edited_sentinel = sentinels.path().join("on-disk-edit-fired");
-        let loaded_cmd = format!("touch {}", loaded_sentinel.display());
-        let edited_cmd = format!("touch {}", edited_sentinel.display());
-        let phase = PhaseId::new(5191);
-        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
-        state.stage = Stage::Code;
-        state.gate_notify_cmd = Some(loaded_cmd.clone());
-        workflow::save_state(&state).unwrap();
-
-        // The advance's copy, loaded before the edit.
-        let mut loaded = workflow::load_state(root, phase).unwrap();
-        let mut on_disk = workflow::load_state(root, phase).unwrap();
-        on_disk.gate_notify_cmd = Some(edited_cmd.clone());
-        workflow::save_state(&on_disk).unwrap();
-
-        let root_owned = root.to_path_buf();
-        let handle = std::thread::spawn(move || {
-            run_gate_with_timeout(
-                &root_owned,
-                &mut loaded,
-                Stage::Code,
-                GateKind::StageFailure,
-                "ctx",
-                30,
-            )
-            .map(|action| (action, loaded.gate_notify_cmd))
-        });
-        let gate_path = Gates::gate_path(root, phase, Stage::Code);
-        for _ in 0..500 {
-            if gate_path.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(gate_path.exists(), "the gate must be written");
-        answer_open_gate(
-            root,
-            phase,
-            Stage::Code,
-            &GateResponse {
-                approved: true,
-                abort: false,
-                note: None,
-                responded_by: Some("test".into()),
-            },
-        )
-        .unwrap();
-        let (action, in_memory) = handle.join().unwrap().expect("the gate resolves");
-
-        assert!(
-            matches!(action, crate::pipeline_outcomes::Answer::Approve(_)),
-            "{action:?}"
-        );
-        assert!(
-            edited_sentinel.exists(),
-            "the gate must fire the command edited on disk after the advance loaded"
-        );
-        assert!(
-            !loaded_sentinel.exists(),
-            "the gate must not fire the advance's stale copy"
-        );
-        assert_eq!(in_memory.as_deref(), Some(edited_cmd.as_str()));
-        assert_eq!(
-            workflow::load_state(root, phase)
-                .unwrap()
-                .gate_notify_cmd
-                .as_deref(),
-            Some(edited_cmd.as_str()),
-            "the gate's entry save must not overwrite the on-disk edit"
-        );
     }
 
     /// Runs the test `name` in its own child process whose
@@ -2426,7 +2256,6 @@ mod tests {
         let phase = PhaseId::new(5192);
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Code;
-        state.gate_notify_cmd = Some("true".to_string());
         workflow::save_state(&state).unwrap();
 
         let mut loaded = workflow::load_state(root, phase).unwrap();
@@ -2480,7 +2309,6 @@ mod tests {
     ) -> T {
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Code;
-        state.gate_notify_cmd = Some("true".to_string());
         edit(&mut state);
         workflow::save_state(&state).unwrap();
 
@@ -2617,7 +2445,6 @@ mod tests {
     ) -> std::thread::JoinHandle<Result<crate::pipeline_outcomes::Answer, CliError>> {
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Code;
-        state.gate_notify_cmd = Some("true".to_string());
         workflow::save_state(&state).unwrap();
         let root_owned = root.to_path_buf();
         std::thread::spawn(move || {
@@ -4202,36 +4029,26 @@ mod tests {
         );
     }
 
-    /// Runs `name` in its own child with the notify variable removed, as
-    /// `gate_entry_fires_a_notify_cmd_edited_after_the_advance_loaded` does, so the
-    /// state's notify command is the one that runs. Returns whether the caller is
-    /// the child and should run the test body.
-    fn in_a_child_without_the_notify_variable(name: &str) -> bool {
-        if devflow_core::test_support::in_child_test(name) {
-            return true;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--test-threads=1"])
-            .env(devflow_core::test_support::CHILD_TEST_ENV, name)
-            .env_remove(devflow_core::gates::GATE_NOTIFY_CMD_ENV)
-            .output()
-            .unwrap();
-        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
-        false
+    /// Runs the test `name` in its own child whose `DEVFLOW_GATE_NOTIFY_CMD` writes
+    /// the hook's `DEVFLOW_GATE_CONTEXT` to a file, and returns that context. The
+    /// parent sets the variable on the child's `Command`, so the child's runner
+    /// environment is the only source of the command (D-12).
+    fn the_finish_notify_context_from_a_child(name: &str) -> String {
+        let sentinels = tempfile::tempdir().unwrap();
+        let sentinel = sentinels.path().join("finish-context");
+        let cmd = format!(
+            "printf '%s' \"$DEVFLOW_GATE_CONTEXT\" > '{}'",
+            sentinel.display()
+        );
+        run_in_a_child(name, Some(&cmd));
+        std::fs::read_to_string(&sentinel).expect("the notify command ran")
     }
 
     /// Finishes a Validate state for `phase` saved with `pause_requested` set as
-    /// given, under a notify command that writes its context to a file; returns the
-    /// context the command received.
-    fn the_finish_notify_context(root: &Path, phase: PhaseId, pause_requested: bool) -> String {
-        let sentinels = tempfile::tempdir().unwrap();
-        let sentinel = sentinels.path().join("finish-context");
+    /// given.
+    fn finish_a_validate_run(root: &Path, phase: PhaseId, pause_requested: bool) {
         let mut state = noted_state(root, phase, Stage::Validate);
         state.pause_requested = pause_requested;
-        state.gate_notify_cmd = Some(format!(
-            "printf '%s' \"$DEVFLOW_GATE_CONTEXT\" > '{}'",
-            sentinel.display()
-        ));
         workflow::save_state(&state).unwrap();
         let inspect = planning_inspect_reply(root, &root.join(".planning"));
         let _gsd = GsdStub::answering(
@@ -4245,8 +4062,6 @@ mod tests {
         );
 
         finish_run(root, &mut state, test_permit()).unwrap();
-
-        std::fs::read_to_string(&sentinel).expect("the notify command ran")
     }
 
     /// D-07: a pause pending when Validate passes loses to the finish, which clears
@@ -4255,14 +4070,19 @@ mod tests {
     #[test]
     fn a_finish_clears_a_pending_pause_and_says_so() {
         const NAME: &str = "pipeline_gate::tests::a_finish_clears_a_pending_pause_and_says_so";
-        if !in_a_child_without_the_notify_variable(NAME) {
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let context = the_finish_notify_context_from_a_child(NAME);
+            assert!(
+                context.ends_with("; its pending pause was cleared because the run finished"),
+                "{context}"
+            );
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5433);
 
-        let context = the_finish_notify_context(root, phase, true);
+        finish_a_validate_run(root, phase, true);
 
         let after = workflow::load_state(root, phase).unwrap();
         assert!(after.finished, "the run finished");
@@ -4276,10 +4096,6 @@ mod tests {
                 < last_event_position(root, "workflow_finished"),
             "the clear precedes the run's end"
         );
-        assert!(
-            context.ends_with("; its pending pause was cleared because the run finished"),
-            "{context}"
-        );
     }
 
     /// The control for the test above with only the request removed: the finish's
@@ -4288,19 +4104,22 @@ mod tests {
     fn a_finish_with_no_pending_pause_says_nothing_of_one() {
         const NAME: &str =
             "pipeline_gate::tests::a_finish_with_no_pending_pause_says_nothing_of_one";
-        if !in_a_child_without_the_notify_variable(NAME) {
+        let phase = PhaseId::new(5434);
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let context = the_finish_notify_context_from_a_child(NAME);
+            assert_eq!(
+                context,
+                format!(
+                    "phase {phase} finished: Validate passed; the worktree and branch are kept"
+                )
+            );
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let phase = PhaseId::new(5434);
 
-        let context = the_finish_notify_context(root, phase, false);
+        finish_a_validate_run(root, phase, false);
 
-        assert_eq!(
-            context,
-            format!("phase {phase} finished: Validate passed; the worktree and branch are kept")
-        );
         assert!(
             !devflow_core::events::has_event_for_phase(root, phase, "pause_cleared"),
             "no pending pause, nothing cleared"
