@@ -672,7 +672,7 @@ fn origin_is_configured(project_root: &Path) -> Option<bool> {
 /// `Diverged` always refuses — a divergent base is never silently forked
 /// from.
 pub(crate) fn ensure_base_ref_current(project_root: &Path, base: &str) -> Result<(), CliError> {
-    ensure_base_ref_current_to(&mut std::io::stdout(), project_root, base)
+    ensure_base_ref_current_to(&mut std::io::stderr(), project_root, base)
 }
 
 /// [`ensure_base_ref_current`] with its operator output sent to `out`, so a
@@ -961,15 +961,19 @@ pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Res
 /// Print the line `start` and `resume` show when they arm a fallback (T-51-11): it
 /// names the fallback and the agent it stands behind.
 ///
-/// Written to [`std::io::stdout`] directly, as the unattended-launch report of
-/// [`preflight_unattended_launch_check`] is, not through `println!`: libtest captures
-/// `println!` from a test thread, and the tests that pin this line read it from a child
-/// test process's stdout. A failed write is ignored: the fallback is already in the run
-/// state, which is the record that counts.
-pub(crate) fn print_fallback_notice(fallback: AgentKind, agent: AgentKind) {
-    use std::io::Write as _;
+/// Written to `out`, a stream the caller picks (D-04 as confirmed by operator decision
+/// 4): stderr for a `start` that launches and follows and for `resume`, stdout for
+/// `start --dry-run`. Written to the stream directly, not through `println!` or
+/// `eprintln!`: libtest captures those from a test thread, and the tests that pin this
+/// line read it from a child test process's output. A failed write is ignored: the
+/// fallback is already in the run state, which is the record that counts.
+pub(crate) fn print_fallback_notice_to(
+    out: &mut dyn std::io::Write,
+    fallback: AgentKind,
+    agent: AgentKind,
+) {
     let _ = writeln!(
-        std::io::stdout(),
+        out,
         "fallback agent: {fallback} takes over the Code stage once if {agent} is rate-limited"
     );
 }

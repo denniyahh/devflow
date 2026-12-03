@@ -435,7 +435,7 @@ pub(crate) fn enforce_build_staleness(
     build_dirty: bool,
 ) -> Result<(), CliError> {
     enforce_build_staleness_to(
-        &mut std::io::stdout(),
+        &mut std::io::stderr(),
         project_root,
         state,
         embedded_commit,

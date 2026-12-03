@@ -27,7 +27,7 @@ use crate::pipeline_outcomes::{
 };
 use crate::preflight::{
     PreflightOutcome, agent_program, ensure_agent_binary, generic_preflight_checks,
-    print_fallback_notice, run_preflight, validate_fallback_agent, worktree_writable_roots,
+    print_fallback_notice_to, run_preflight, validate_fallback_agent, worktree_writable_roots,
 };
 use devflow_core::config::capture_retention;
 use devflow_core::gates::{AwaitOutcome, ClaimedAnswer, CloseReport, GateAnswer, GateId, Gates};
@@ -387,7 +387,7 @@ pub(crate) fn repair_leaked_auto_chain_flag(
     let outcome = match gsd_config::force_clear_auto_chain(launch_root) {
         Ok(outcome) => outcome,
         Err(err) => {
-            println!(
+            eprintln!(
                 "warning: could not certify phase {phase}'s GSD chain flag clear at {} \
                  ({err}) — launching without the repair",
                 gsd_config::config_path(launch_root).display()
@@ -403,7 +403,7 @@ pub(crate) fn repair_leaked_auto_chain_flag(
         // said in the foreground and writes no `auto_chain_flag_repaired`
         // event. A clean launch has no note at all.
         if let Some(note) = note {
-            println!("{note}");
+            eprintln!("{note}");
         }
         return;
     }
@@ -421,10 +421,10 @@ pub(crate) fn repair_leaked_auto_chain_flag(
     );
 
     if let Some(note) = note {
-        println!("{note}");
+        eprintln!("{note}");
     }
     if let Some(reason) = &outcome.commit_refused {
-        println!("warning: {reason}");
+        eprintln!("warning: {reason}");
     }
 }
 
@@ -2863,7 +2863,7 @@ fn resume_loaded(
         );
     }
     if let Some(fallback) = fallback_agent {
-        print_fallback_notice(fallback, state.agent);
+        print_fallback_notice_to(&mut std::io::stderr(), fallback, state.agent);
     }
     Ok(state)
 }
