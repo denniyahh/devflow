@@ -2272,15 +2272,73 @@ fn notify_scan_paths() -> Vec<PathBuf> {
 /// `path:line` of every [`STATE_NOTIFY_FIELD`] access in `files`, with
 /// comments, literal contents and `#[cfg(test)]` items removed.
 fn state_notify_reads(files: &[(PathBuf, String)]) -> Vec<String> {
-    let _ = files;
-    Vec::new()
+    let mut findings = Vec::new();
+    for (path, text) in files {
+        let code = blank_test_cfg_items(&strip_rust_comments(text));
+        let mask = strip_string_literal_contents(&code);
+        for (start, _) in mask.match_indices(STATE_NOTIFY_FIELD) {
+            let after = mask[start + STATE_NOTIFY_FIELD.len()..].chars().next();
+            if after.is_none_or(|ch| !is_identifier_char(ch)) {
+                findings.push(format!("{}:{}", path.display(), line_at(&mask, start)));
+            }
+        }
+    }
+    findings
+}
+
+/// Comment-free `code` with every item under `#[cfg(test)]` blanked, from
+/// the attribute to the item's closing `}` (or its `;` when no body comes
+/// first), newlines kept so line numbers still match.
+fn blank_test_cfg_items(code: &str) -> String {
+    const TEST_CFG: &str = "#[cfg(test)]";
+    let mask = strip_string_literal_contents(code);
+    let mask = mask.as_bytes();
+    let mut out = code.as_bytes().to_vec();
+    let mut from = 0;
+    while let Some(offset) = code[from..].find(TEST_CFG) {
+        let start = from + offset;
+        let after = start + TEST_CFG.len();
+        let end = match mask[after..].iter().position(|&b| b == b'{' || b == b';') {
+            Some(stop) if mask[after + stop] == b'{' => {
+                matching_close(mask, after + stop).unwrap_or(mask.len() - 1)
+            }
+            Some(stop) => after + stop,
+            None => mask.len() - 1,
+        };
+        for byte in &mut out[start..=end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        from = end + 1;
+    }
+    String::from_utf8(out).expect("blanking ASCII-bounded spans keeps UTF-8")
 }
 
 /// Each of `files` whose `mod` line in `lib_rs` is not directly preceded by a
 /// `#[cfg(..)]` attribute naming `test`.
 fn exclusions_without_test_cfg(lib_rs: &str, files: &[&str]) -> Vec<String> {
-    let _ = (lib_rs, files);
-    Vec::new()
+    let mask = strip_string_literal_contents(&strip_rust_comments(lib_rs));
+    let lines: Vec<&str> = mask.lines().map(str::trim).collect();
+    let names_test = |line: &str| {
+        line.starts_with("#[cfg(") && line.ends_with(")]") && holds_bounded_token(line, "test")
+    };
+    files
+        .iter()
+        .filter(|name| {
+            let stem = name.trim_end_matches(".rs");
+            let declared = |line: &&str| {
+                let item = line
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| line.strip_prefix("pub "))
+                    .unwrap_or(line);
+                item == format!("mod {stem};")
+            };
+            let at = lines.iter().position(&declared);
+            !at.is_some_and(|at| at > 0 && names_test(lines[at - 1]))
+        })
+        .map(|name| (*name).to_string())
+        .collect()
 }
 
 /// No production code in either crate reads `gate_notify_cmd`, so no caller
