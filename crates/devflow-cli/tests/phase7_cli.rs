@@ -89,6 +89,24 @@ fn path_with_fake_bin(fake_bin: &Path) -> String {
 }
 
 fn run_devflow(home: &common::HermeticHome, root: &Path, fake_bin: &Path, args: &[&str]) -> Output {
+    let output = devflow_output(home, root, fake_bin, args);
+    assert!(
+        output.status.success(),
+        "devflow {args:?} failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+/// [`run_devflow`] without its exit-0 assertion, for a verb that follows its run
+/// (#376) and whose code the caller asserts.
+fn devflow_output(
+    home: &common::HermeticHome,
+    root: &Path,
+    fake_bin: &Path,
+    args: &[&str],
+) -> Output {
     let mut command = common::hermetic_devflow(home);
     command
         .args(args)
@@ -105,14 +123,66 @@ fn run_devflow(home: &common::HermeticHome, root: &Path, fake_bin: &Path, args: 
     // at 10s), and the orphaned advances exit on their own once the gate
     // times out instead of accumulating across runs.
     command.env("DEVFLOW_GATE_TIMEOUT_SECS", "60");
-    let output = command.output().expect("run devflow");
+    command.output().expect("run devflow")
+}
+
+/// Rule case 3 (#376): `devflow start` with `args` for `phase`, followed to the run's
+/// next stop; that stop's code and line.
+fn start_to_a_stop(
+    home: &common::HermeticHome,
+    root: &Path,
+    fake_bin: &Path,
+    phase: PhaseId,
+    args: &[&str],
+) -> (i32, String) {
+    let output = devflow_output(home, root, fake_bin, args);
+    common::follow_to_a_stop(home, root, &phase.to_string(), output, None)
+}
+
+/// A `(code, line)` stop at `phase`'s open approval gate in `stage` (D-03): exit 0
+/// and the gate line naming its approve command with a `--gate-id` (Plan 02).
+fn assert_at_gate(phase: PhaseId, stage: &str, (code, line): (i32, String)) {
+    assert_eq!(code, 0, "{line}");
     assert!(
-        output.status.success(),
-        "devflow {args:?} failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        line.starts_with(&format!("phase {phase}: waiting at its {stage} gate — ")),
+        "{line}"
     );
-    output
+    assert!(
+        line.contains(&format!(
+            "`devflow gate approve {phase} --stage {stage} --gate-id "
+        )),
+        "{line}"
+    );
+}
+
+/// A `(code, line)` stop at `phase`'s stage-failure gate in `stage` (D-03): exit 1
+/// and the gate line naming its approve command with a `--gate-id` (Plan 02).
+fn assert_at_failure_gate(phase: PhaseId, stage: &str, (code, line): (i32, String)) {
+    assert_eq!(code, 1, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase {phase}: its {stage} stage failed and waits at its gate — "
+        )),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!(
+            "`devflow gate approve {phase} --stage {stage} --gate-id "
+        )),
+        "{line}"
+    );
+}
+
+/// A `(code, line)` stop at `phase`'s `--until <stage>` cap (D-03): exit 0 and the
+/// cap's line.
+fn assert_at_cap(phase: PhaseId, stage: &str, (code, line): (i32, String)) {
+    assert_eq!(code, 0, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase {phase}: stopped after {stage} completed (--until {stage}) — "
+        )),
+        "{line}"
+    );
 }
 
 /// The polling budget of this file's wait helpers off CI.
@@ -328,22 +398,27 @@ fn start_defaults_to_worktree() {
     // A capture-shape agent (codex) pinned deliberately (34-06b): the subject
     // is where `start` puts the phase, not which transport its agent is
     // launched over.
-    run_devflow(
-        &home,
-        root,
-        &fake_bin.path,
-        &[
-            // `supervise` (35.1-03): the capture shape pinned above is
-            // exactly what C2 refuses in `Mode::Auto`, and where `start` puts
-            // the phase is mode-independent.
-            "start",
-            "--phase",
-            "11",
-            "--agent",
-            "codex",
-            "--mode",
-            "supervise",
-        ],
+    assert_at_gate(
+        PhaseId::new(11),
+        "validate",
+        start_to_a_stop(
+            &home,
+            root,
+            &fake_bin.path,
+            PhaseId::new(11),
+            &[
+                // `supervise` (35.1-03): the capture shape pinned above is
+                // exactly what C2 refuses in `Mode::Auto`, and where `start` puts
+                // the phase is mode-independent.
+                "start",
+                "--phase",
+                "11",
+                "--agent",
+                "codex",
+                "--mode",
+                "supervise",
+            ],
+        ),
     );
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(11));
 
@@ -403,22 +478,27 @@ fn start_worktree_mode_ignores_main_checkout_divergence() {
     //
     // A capture-shape agent (codex) pinned deliberately (34-06b): the subject
     // is the divergence check's scope, not the launch transport.
-    run_devflow(
-        &home,
-        root,
-        &fake_bin.path,
-        &[
-            // `supervise` (35.1-03): same reason as phase 11 above — the
-            // capture shape is refused in `Mode::Auto`, and this test's
-            // subject (main-checkout divergence) is mode-independent.
-            "start",
-            "--phase",
-            "13",
-            "--agent",
-            "codex",
-            "--mode",
-            "supervise",
-        ],
+    assert_at_gate(
+        PhaseId::new(13),
+        "validate",
+        start_to_a_stop(
+            &home,
+            root,
+            &fake_bin.path,
+            PhaseId::new(13),
+            &[
+                // `supervise` (35.1-03): same reason as phase 11 above — the
+                // capture shape is refused in `Mode::Auto`, and this test's
+                // subject (main-checkout divergence) is mode-independent.
+                "start",
+                "--phase",
+                "13",
+                "--agent",
+                "codex",
+                "--mode",
+                "supervise",
+            ],
+        ),
     );
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(13));
 
@@ -443,23 +523,28 @@ fn start_no_worktree_uses_feature_branch() {
     // A capture-shape agent (codex) pinned deliberately (34-06b): the subject
     // is that `--no-worktree` keeps the phase on its feature branch, not which
     // transport its agent is launched over.
-    run_devflow(
-        &home,
-        root,
-        &fake_bin.path,
-        &[
-            "start",
-            "--phase",
-            "12",
-            "--agent",
-            "codex",
-            // `supervise` (35.1-03): same reason as phase 11 — the capture
-            // shape pinned above is refused in `Mode::Auto`, and
-            // `--no-worktree`'s branch placement is mode-independent.
-            "--mode",
-            "supervise",
-            "--no-worktree",
-        ],
+    assert_at_gate(
+        PhaseId::new(12),
+        "validate",
+        start_to_a_stop(
+            &home,
+            root,
+            &fake_bin.path,
+            PhaseId::new(12),
+            &[
+                "start",
+                "--phase",
+                "12",
+                "--agent",
+                "codex",
+                // `supervise` (35.1-03): same reason as phase 11 — the capture
+                // shape pinned above is refused in `Mode::Auto`, and
+                // `--no-worktree`'s branch placement is mode-independent.
+                "--mode",
+                "supervise",
+                "--no-worktree",
+            ],
+        ),
     );
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(12));
 
@@ -504,24 +589,29 @@ fn start_until_plan_halts_cleanly() {
     // is WHERE the `--until` cap halts the stage machine, not which transport
     // each stage's agent is launched over. Codex launches every stage, Plan
     // included, in the capture shape.
-    run_devflow(
-        &home,
-        root,
-        &fake_bin.path,
-        &[
-            // `supervise` (35.1-03): same reason as phase 11 above — the
-            // capture shape is refused in `Mode::Auto`, and the `--until` cap
-            // halts at Plan, well before supervise's Validate gate.
-            "start",
-            "--phase",
-            "44",
-            "--agent",
-            "codex",
-            "--mode",
-            "supervise",
-            "--until",
-            "plan",
-        ],
+    assert_at_cap(
+        PhaseId::new(44),
+        "plan",
+        start_to_a_stop(
+            &home,
+            root,
+            &fake_bin.path,
+            PhaseId::new(44),
+            &[
+                // `supervise` (35.1-03): same reason as phase 11 above — the
+                // capture shape is refused in `Mode::Auto`, and the `--until` cap
+                // halts at Plan, well before supervise's Validate gate.
+                "start",
+                "--phase",
+                "44",
+                "--agent",
+                "codex",
+                "--mode",
+                "supervise",
+                "--until",
+                "plan",
+            ],
+        ),
     );
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(44));
 
@@ -580,7 +670,7 @@ fn start_phase_44_in_place(home: &common::HermeticHome, root: &Path) -> String {
         "codex",
         "#!/bin/sh\nprintf 'DEVFLOW_RESULT: {\"status\":\"success\"}\\n'\n",
     )]);
-    let output = run_devflow(
+    let output = devflow_output(
         home,
         root,
         &fake_bin.path,
@@ -597,13 +687,19 @@ fn start_phase_44_in_place(home: &common::HermeticHome, root: &Path) -> String {
             "--no-worktree",
         ],
     );
-    let _reaper = common::LaunchedRunReaper::for_home(home, root, PhaseId::new(44));
-    wait_for_settled(root, PhaseId::new(44));
-    format!(
+    let printed = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    )
+    );
+    assert_at_cap(
+        PhaseId::new(44),
+        "plan",
+        common::follow_to_a_stop(home, root, "44", output, None),
+    );
+    let _reaper = common::LaunchedRunReaper::for_home(home, root, PhaseId::new(44));
+    wait_for_settled(root, PhaseId::new(44));
+    printed
 }
 
 /// 52.1 D-22 through `devflow start`: the committed config never had the chain
@@ -1614,7 +1710,7 @@ esac
     common::stub_gsd_run(&home, &[stale; 10], gsd_logs.path());
 
     // start — creates the phase worktree by default
-    let out = run_devflow(
+    let out = devflow_output(
         &home,
         root,
         &fake_bin.path,
@@ -1622,9 +1718,12 @@ esac
             "start", "--phase", "8", "--agent", "claude", "--mode", "auto",
         ],
     );
+    assert_at_gate(
+        PhaseId::new(8),
+        "validate",
+        common::follow_to_a_stop(&home, root, "8", out, None),
+    );
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(8));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("phase 8"));
     assert!(
         root.join(".worktrees/phase-08").is_dir(),
         "worktree not created"
@@ -2142,19 +2241,24 @@ fn codex_marker_less_run_does_not_advance() {
         &codex_stub("printf 'fake codex, no marker\\n'\nexit 0\n"),
     )]);
 
-    run_devflow(
-        &home,
-        root,
-        &fake_bin.path,
-        &[
-            "start",
-            "--phase",
-            "07",
-            "--agent",
-            "codex",
-            "--mode",
-            "supervise",
-        ],
+    assert_at_failure_gate(
+        PhaseId::new(7),
+        "plan",
+        start_to_a_stop(
+            &home,
+            root,
+            &fake_bin.path,
+            PhaseId::new(7),
+            &[
+                "start",
+                "--phase",
+                "07",
+                "--agent",
+                "codex",
+                "--mode",
+                "supervise",
+            ],
+        ),
     );
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(7));
 
@@ -2180,19 +2284,24 @@ fn codex_nonzero_exit_does_not_advance() {
         &codex_stub("printf 'fake codex, no marker\\n'\nexit 1\n"),
     )]);
 
-    run_devflow(
-        &home,
-        root,
-        &fake_bin.path,
-        &[
-            "start",
-            "--phase",
-            "07",
-            "--agent",
-            "codex",
-            "--mode",
-            "supervise",
-        ],
+    assert_at_failure_gate(
+        PhaseId::new(7),
+        "plan",
+        start_to_a_stop(
+            &home,
+            root,
+            &fake_bin.path,
+            PhaseId::new(7),
+            &[
+                "start",
+                "--phase",
+                "07",
+                "--agent",
+                "codex",
+                "--mode",
+                "supervise",
+            ],
+        ),
     );
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(7));
 
@@ -2219,7 +2328,8 @@ fn codex_hung_process_is_detected_not_left_running() {
     let fake_bin = fake_bin_dir(&[("codex", &codex_stub(&recording_sleeper(&pid_path)))]);
 
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, PhaseId::new(7));
-    run_devflow(
+    // Rule case 2 (#376): the agent hangs by design, so start follows to 75.
+    let output = devflow_output(
         &home,
         root,
         &fake_bin.path,
@@ -2233,6 +2343,7 @@ fn codex_hung_process_is_detected_not_left_running() {
             "supervise",
         ],
     );
+    common::the_still_running_line(&output, "7");
 
     let pid = wait_for_pid(&pid_path);
 
