@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-03-PLAN.md
-last_updated: "2026-12-02T23:31:05.329Z"
+stopped_at: Completed 54.3-12-PLAN.md
+last_updated: "2026-12-03T00:06:28.885Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: 17d21600377f80f148deb3f872c8570bf3b13f24
+state_head: 502313580b1124c4b5fbf3aea361b9db82d8118c
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 138
+  completed_plans: 139
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 4 of 13
+Plan: 5 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1139,6 +1139,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-03: wait finds an open question from the stage's own gate file, not open_question_of (which lists the gates directory)
 - [Phase 54.3]: 54.3-03: a gate whose answer or claim file is on disk reads as still running
 - [Phase 54.3]: 54.3-03: a liveness read that ran out of time never decides a stop; terminal state still wins, else 75 naming the service manager
+- [Phase 54.3]: 54.3-12: the no-record abort variant is a second function, abort_recorded; abort records abort_started then calls it
+- [Phase 54.3]: 54.3-12: wait's no-state branch holds every recorded end (not only an abort) while the runner still holds its lock
+- [Phase 54.3]: 54.3-12: launch_failure stores the launch error (why) through render_gate_context at 300 chars
 
 ## Roadmap Evolution
 
@@ -1386,11 +1389,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P01 | 11m | 2 tasks | 9 files |
 | Phase 54.3 P02 | 100m | 3 tasks | 4 files |
 | Phase 54.3 P03 | 37m | 3 tasks | 11 files |
+| Phase 54.3 P12 | 31m | 3 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-02T23:31:01.805Z
-**Stopped at:** Completed 54.3-03-PLAN.md
+**Last session:** 2026-12-03T00:06:25.441Z
+**Stopped at:** Completed 54.3-12-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
