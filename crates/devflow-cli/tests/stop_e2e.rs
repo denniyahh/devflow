@@ -213,11 +213,15 @@ fn gate_approve_takes_the_id_gate_list_shows_and_refuses_a_replaced_one() {
     assert!(gate_answer_files(root, phase, Stage::Validate).is_empty());
 
     let answered = approve_with(g2.as_str());
-    assert!(
-        answered.status.success(),
+    // Rule case 1 (#376): the approve writes its answer, then follows; this fixture
+    // plants a gate with no run state, so the follow reports no run (exit 1).
+    assert_eq!(
+        common::the_one_stdout_line(&answered),
+        format!("phase {phase}: no run and no record of one"),
         "{}",
         String::from_utf8_lossy(&answered.stderr)
     );
+    assert_eq!(answered.status.code(), Some(1));
     assert_eq!(gate_answer_files(root, phase, Stage::Validate).len(), 1);
     registration.finish();
 }
@@ -665,12 +669,8 @@ fn launch_unit_run(
         .hermetic_path(path)
         .output()
         .expect("run devflow start");
-    assert!(
-        output.status.success(),
-        "start failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Rule case 2 (#376): every caller's agent parks, so start follows to 75.
+    common::the_still_running_line(&output, &phase.to_string());
     std::fs::read_to_string(
         home.service_bin()
             .join(format!("{}.pid", unit_name(root, phase))),

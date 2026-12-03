@@ -21,22 +21,6 @@ const CALL_ID: u64 = 3;
 
 const OPTIONS: [&str; 3] = ["budget-30", "budget-120", "budget-300"];
 
-/// `devflow gate <args>` in the fixture root, asserting it exited 0.
-fn gate(fixture: &AskFixture, args: &[&str]) {
-    let output = fixture
-        .devflow()
-        .arg("gate")
-        .args(args)
-        .output()
-        .expect("run devflow gate");
-    assert!(
-        output.status.success(),
-        "devflow gate {args:?} failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 /// The option the reply to the call carries.
 fn chosen_option(client: &AskClient) -> String {
     let reply = client
@@ -60,17 +44,7 @@ fn a_call_blocks_until_answered_and_returns_the_option() {
         "reply arrived before the gate was answered"
     );
 
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-120",
-        ],
-    );
+    answer(&fixture, &gate_id, "budget-120");
 
     let reply = client
         .reply(CALL_ID, REPLY_WAIT)
@@ -129,17 +103,7 @@ fn gate_approve_on_a_question_gate_is_refused_and_writes_no_answer() {
     );
 
     // Control: the right verb resolves the same question.
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-30",
-        ],
-    );
+    answer(&fixture, &gate_id, "budget-30");
     assert_eq!(chosen_option(&client), "budget-30");
 }
 
@@ -263,17 +227,8 @@ fn wait_for_event(fixture: &AskFixture, event: &str) -> Vec<Value> {
     }
 }
 
-/// The index of the first `event` line on the fixture's log.
-fn position_of(fixture: &AskFixture, event: &str) -> usize {
-    fixture
-        .events()
-        .iter()
-        .position(|line| line["event"] == event)
-        .unwrap_or_else(|| panic!("no `{event}` on events.jsonl"))
-}
-
 #[test]
-fn a_question_fires_the_notify_hook_and_records_notify_fired() {
+fn the_ask_server_runs_no_notify_command_from_the_state_file() {
     let scratch = tempfile::tempdir().expect("scratch dir");
     let marker = scratch.path().join("notified");
     let fixture = AskFixture::new(Stage::Code);
@@ -281,38 +236,24 @@ fn a_question_fires_the_notify_hook_and_records_notify_fired() {
     let mut client = AskClient::spawn(&fixture);
     client.handshake();
     client.ask(CALL_ID, "Pick a budget", &OPTIONS);
-    fixture.wait_for_gate_id();
-    let started = Instant::now();
-    while !marker.exists() && started.elapsed() < REPLY_WAIT {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let notified = std::fs::read_to_string(&marker).expect("notify marker written by the hook");
-    assert!(
-        notified.contains("Pick a budget"),
-        "the notify marker holds the question: {notified:?}"
-    );
+    let gate_id = fixture.wait_for_gate_id();
     let fired = wait_for_event(&fixture, "gate_fired");
+    assert_eq!(fired.len(), 1, "one gate_fired: {fired:?}");
     assert_eq!(fired[0]["gate_kind"], "question", "gate_kind: {fired:?}");
-    wait_for_event(&fixture, "notify_fired");
-    assert!(
-        position_of(&fixture, "gate_fired") < position_of(&fixture, "notify_fired"),
-        "gate_fired precedes notify_fired: {:?}",
-        fixture.events()
-    );
-    drop(client);
+    assert_eq!(fired[0]["gate_id"], gate_id.as_str(), "gate_id: {fired:?}");
 
-    // Control: with no notify command the hook writes nothing, and both
-    // events are still recorded.
-    let scratch = tempfile::tempdir().expect("scratch dir");
-    let marker = scratch.path().join("notified");
-    let control = AskFixture::new(Stage::Code);
-    let mut client = AskClient::spawn(&control);
-    client.handshake();
-    client.ask(CALL_ID, "Pick a budget", &OPTIONS);
-    control.wait_for_gate_id();
-    wait_for_event(&control, "gate_fired");
-    wait_for_event(&control, "notify_fired");
-    assert!(!marker.exists(), "no hook ran, so no notify marker");
+    answer(&fixture, &gate_id, "budget-120");
+    assert_eq!(chosen_option(&client), "budget-120");
+    assert!(
+        !marker.exists(),
+        "the __ask server ran the state file's notify command: {:?}",
+        std::fs::read_to_string(&marker)
+    );
+    let notified = fixture.events_named("notify_fired");
+    assert!(
+        notified.is_empty(),
+        "the __ask server recorded notify_fired: {notified:?}"
+    );
 }
 
 #[test]
@@ -322,17 +263,7 @@ fn question_events_record_the_question_and_its_answer() {
     client.handshake();
     client.ask(CALL_ID, "Pick a budget", &OPTIONS);
     let gate_id = fixture.wait_for_gate_id();
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-120",
-        ],
-    );
+    answer(&fixture, &gate_id, "budget-120");
     assert_eq!(chosen_option(&client), "budget-120");
 
     let asked = wait_for_event(&fixture, "question_asked");
@@ -376,53 +307,6 @@ fn question_events_record_the_question_and_its_answer() {
     assert!(
         closed.is_empty(),
         "question_closed recorded for an answered question: {closed:?}"
-    );
-}
-
-#[test]
-fn a_hook_that_never_exits_does_not_delay_the_question() {
-    let scratch = tempfile::tempdir().expect("scratch dir");
-    let marker = scratch.path().join("hook-started");
-    let fixture = AskFixture::new(Stage::Code);
-    fixture.edit_state(|state| {
-        state.gate_notify_cmd = Some(format!(
-            "printf started > '{}'; sleep 600",
-            marker.display()
-        ));
-    });
-    let mut client = AskClient::spawn(&fixture);
-    client.handshake();
-    let asked_at = Instant::now();
-    client.ask(CALL_ID, "Pick a budget", &OPTIONS);
-    let gate_id = fixture.wait_for_gate_id();
-    assert!(
-        asked_at.elapsed() < Duration::from_secs(5),
-        "the gate took {:?} to appear",
-        asked_at.elapsed()
-    );
-    let started = Instant::now();
-    while !marker.exists() && started.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(marker.exists(), "the notify hook was started");
-
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-30",
-        ],
-    );
-    let answered_at = Instant::now();
-    let reply = client.reply(CALL_ID, Duration::from_secs(5));
-    assert!(
-        reply.is_some(),
-        "a call not resolved while the hook still sleeps (waited {:?})",
-        answered_at.elapsed()
     );
 }
 
@@ -651,11 +535,34 @@ fn open_gate_id(fixture: &AskFixture) -> Option<String> {
     gate["gate_id"].as_str().map(str::to_string)
 }
 
-/// Answer the question gate `gate_id` with `option`.
+/// `devflow gate answer` on the question gate `gate_id` with `option`.
+fn answer_output(fixture: &AskFixture, gate_id: &str, option: &str) -> std::process::Output {
+    fixture
+        .devflow()
+        .args([
+            "gate",
+            "answer",
+            "1",
+            "--gate-id",
+            gate_id,
+            "--option",
+            option,
+        ])
+        .output()
+        .expect("run devflow gate answer")
+}
+
+/// Answer the question gate `gate_id` with `option`. `AskFixture` holds the
+/// runner lock with no runner behind it, so nothing ever closes the answered
+/// question's stop: the answering call follows for its whole bound and exits
+/// 75 (still running) with that line as its one stdout line (rule case 2,
+/// #376), and the line never names the question it just answered.
 fn answer(fixture: &AskFixture, gate_id: &str, option: &str) {
-    gate(
-        fixture,
-        &["answer", "1", "--gate-id", gate_id, "--option", option],
+    let output = answer_output(fixture, gate_id, option);
+    let line = common::the_still_running_line(&output, "1");
+    assert!(
+        !line.contains(gate_id),
+        "the answering call reported the question it answered ({gate_id}): {line}"
     );
 }
 
@@ -702,7 +609,7 @@ fn wait_for_next_gate_id(fixture: &AskFixture, previous: &str) -> String {
 
 /// Answer the queued question's gate and check each reply carries its own answer.
 fn answer_both_in_turn(fixture: &AskFixture, first: &str, replies: [(&AskClient, u64); 2]) {
-    answer(fixture, first, "budget-120");
+    let answered = answer_output(fixture, first, "budget-120");
     let [(first_client, first_id), (second_client, second_id)] = replies;
     let reply = first_client
         .reply(first_id, REPLY_WAIT)
@@ -710,6 +617,20 @@ fn answer_both_in_turn(fixture: &AskFixture, first: &str, replies: [(&AskClient,
     assert_eq!(option_of(&reply), "budget-120", "{reply}");
     let second = wait_for_next_gate_id(fixture, first);
     assert_ne!(second, first, "a reused gate id");
+    // The queued question opens as soon as the first closes, so the answering
+    // call's follow stops at it (exit 0) and never reports the one it answered.
+    let line = common::the_one_stdout_line(&answered);
+    assert_eq!(answered.status.code(), Some(0), "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase 1: waiting at its code question gate {second} "
+        )),
+        "{line}"
+    );
+    assert!(
+        !line.contains(first),
+        "the answered question reported: {line}"
+    );
     answer(fixture, &second, "budget-300");
     let reply = second_client
         .reply(second_id, REPLY_WAIT)
@@ -1068,4 +989,351 @@ fn the_marker_hook_publishes_the_marker_whole() {
         notified.contains("Pick a budget"),
         "the notify marker holds the question: {notified:?}"
     );
+}
+
+/// A real runner whose `codex` stage agent asks [`RUN_QUESTION`] through its
+/// registered `devflow` server (ask_launch_e2e.rs's stub), with the notify command
+/// in the runner's environment, as a run started with it set carries it (D-12).
+/// The stub marks `asked` beside itself just before it starts the server, and
+/// writes the option it got back to `answer.txt`.
+struct AskingRun {
+    root: std::path::PathBuf,
+    phase: devflow_core::phase_id::PhaseId,
+    fake_bin: common::FakeBin,
+    runner: Option<std::process::Child>,
+    _gsd_logs: tempfile::TempDir,
+    _repo: tempfile::TempDir,
+    /// Declared last so it drops after the rest of the run.
+    home: common::HermeticHome,
+}
+
+/// The question the [`AskingRun`] stub asks.
+const RUN_QUESTION: &str = "Pick a budget";
+
+/// How long a run takes to reach its question, or to end after it.
+const RUN_WAIT: Duration = Duration::from_secs(90);
+
+/// How often an [`AskingRun`] test polls.
+const RUN_POLL: Duration = Duration::from_millis(25);
+
+/// The bound the server-side hook-delay test held the ask and the reply to.
+const NO_DELAY_BOUND: Duration = Duration::from_secs(5);
+
+const ASKING_CODEX: &str = r#"here=$(dirname "$0")
+cmd=''
+args=''
+for a in "$@"; do
+  case "$a" in
+    mcp_servers.devflow.command=*) cmd=$(printf '%s' "${a#mcp_servers.devflow.command=}" | sed 's/^"//; s/"$//') ;;
+    mcp_servers.devflow.args=*) args=$(printf '%s' "${a#mcp_servers.devflow.args=}" | sed 's/^\[//; s/\]$//; s/"//g; s/,/ /g') ;;
+  esac
+done
+if [ -z "$cmd" ] || [ -z "$args" ]; then echo "no mcp_servers.devflow in argv" >&2; exit 3; fi
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"stub-agent","version":"0"}}}'
+initialized='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+call='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"devflow_ask","arguments":{"question":"Pick a budget","options":[{"id":"budget-30","label":"thirty"},{"id":"budget-120","label":"one twenty"}],"kind":"decision"}}}'
+out="$here/server.out"
+: > "$out"
+: > "$here/asked"
+{
+  printf '%s\n%s\n%s\n' "$init" "$initialized" "$call"
+  i=0
+  while ! grep -q '"id":2[,}]' "$out" && [ "$i" -lt 3600 ]; do sleep 0.025; i=$((i+1)); done
+} | "$cmd" $args > "$out"
+sed -n 's/.*"option_id":"\([^"]*\)".*/\1/p' "$out" | head -n 1 > "$here/answer.tmp"
+mv "$here/answer.tmp" "$here/answer.txt"
+printf 'DEVFLOW_RESULT: {"status":"success"}\n'
+exit 0"#;
+
+impl AskingRun {
+    /// A Supervise run at Plan with `--until plan`, its runner started with `notify`
+    /// as its notify command.
+    fn start(notify: &str) -> Self {
+        let repo = tempfile::tempdir().unwrap();
+        // The binary canonicalizes `--project`, so the run must too.
+        let root = repo.path().canonicalize().unwrap();
+        let phase = devflow_core::phase_id::PhaseId::new(1);
+        init_asking_repo(&root, phase);
+        let fake_bin = common::fake_bin_dir_for("codex", ASKING_CODEX);
+        for path in [&root, &fake_bin.path] {
+            let text = path.to_string_lossy();
+            assert!(
+                !text.contains([' ', '"', '\'', '\\']),
+                "precondition: the stub's sed parsing needs paths with no space or quote: {text}"
+            );
+        }
+        let mut state = devflow_core::state::State::new(
+            phase,
+            devflow_core::state::AgentKind::Codex,
+            devflow_core::mode::Mode::Supervise,
+            root.clone(),
+        );
+        state.stage = Stage::Plan;
+        state.stop_until = Some(Stage::Plan);
+        devflow_core::workflow::save_state(&state).unwrap();
+        let mut run = Self {
+            root,
+            phase,
+            fake_bin,
+            runner: None,
+            _gsd_logs: tempfile::tempdir().unwrap(),
+            _repo: repo,
+            home: common::HermeticHome::new(),
+        };
+        let passed = devflow_core::test_support::gsd_status_json(
+            devflow_core::gsd_reader::GsdStatus::Passed,
+        );
+        common::stub_gsd_run(&run.home, &[passed; 4], run._gsd_logs.path());
+        let runner = run
+            .devflow()
+            .env_remove("NOTIFY_SOCKET")
+            .env(devflow_core::gates::GATE_NOTIFY_CMD_ENV, notify)
+            .arg("__runner")
+            .arg("--project")
+            .arg(&run.root)
+            .arg("--phase")
+            .arg(run.phase.to_string())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn devflow __runner");
+        run.runner = Some(runner);
+        run
+    }
+
+    /// A hermetic devflow child in the run's root, with the stub's dir on its `PATH`.
+    fn devflow(&self) -> std::process::Command {
+        use common::HermeticPath;
+        let parent = std::env::var_os("PATH").unwrap_or_default();
+        let mut command = common::hermetic_devflow(&self.home);
+        command
+            .hermetic_path(format!(
+                "{}:{}",
+                self.fake_bin.path.display(),
+                parent.to_string_lossy()
+            ))
+            .current_dir(&self.root);
+        command
+    }
+
+    fn beside_agent(&self, name: &str) -> std::path::PathBuf {
+        self.fake_bin.path.join(name)
+    }
+
+    fn gate_path(&self) -> std::path::PathBuf {
+        Gates::gate_path(&self.root, self.phase, Stage::Plan)
+    }
+
+    /// Waits until `predicate` holds while the runner still runs, failing with `what`.
+    fn wait_until(&mut self, what: &str, predicate: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + RUN_WAIT;
+        while !predicate(self) {
+            let runner = self.runner.as_mut().expect("a runner");
+            assert!(
+                runner.try_wait().expect("poll the runner").is_none(),
+                "the runner exited before {what}"
+            );
+            assert!(Instant::now() < deadline, "{what} not within {RUN_WAIT:?}");
+            std::thread::sleep(RUN_POLL);
+        }
+    }
+
+    /// The open question gate's id, once its file is there.
+    fn gate_id(&self) -> String {
+        let text = std::fs::read_to_string(self.gate_path()).expect("read the gate file");
+        let gate: Value = serde_json::from_str(&text).expect("the gate is JSON");
+        gate["gate_id"].as_str().expect("a gate id").to_string()
+    }
+
+    fn events_of(&self, kind: &str) -> Vec<Value> {
+        std::fs::read_to_string(devflow_core::events::events_path(&self.root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == kind)
+            .collect()
+    }
+
+    /// Starts `devflow gate answer` choosing `budget-120` for `gate_id`.
+    fn spawn_answer(&self, gate_id: &str) -> std::process::Child {
+        self.devflow()
+            .args([
+                "gate",
+                "answer",
+                &self.phase.to_string(),
+                "--gate-id",
+                gate_id,
+            ])
+            .args(["--option", "budget-120"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn devflow gate answer")
+    }
+
+    /// Follows the answering call to the run's `--until plan` cap and waits for the
+    /// runner's exit 0.
+    fn finish(&mut self, answering: std::process::Child, gate_id: &str) {
+        let answered = answering.wait_with_output().expect("collect gate answer");
+        let phase = self.phase.to_string();
+        let (code, line) =
+            common::follow_to_a_stop(&self.home, &self.root, &phase, answered, Some(gate_id));
+        assert_eq!(code, 0, "{line}");
+        let mut runner = self.runner.take().expect("a runner");
+        let deadline = Instant::now() + RUN_WAIT;
+        while runner.try_wait().expect("poll the runner").is_none() {
+            assert!(Instant::now() < deadline, "the runner did not exit");
+            std::thread::sleep(RUN_POLL);
+        }
+        let output = runner.wait_with_output().expect("collect the runner");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "runner: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+impl Drop for AskingRun {
+    fn drop(&mut self) {
+        if let Some(runner) = self.runner.as_mut() {
+            common::kill_and_reap(runner);
+        }
+    }
+}
+
+/// A `develop`-only repo carrying the phase's CONTEXT.md and one PLAN.md, and a GSD
+/// config (ask_launch_e2e.rs's repo).
+fn init_asking_repo(root: &std::path::Path, phase: devflow_core::phase_id::PhaseId) {
+    let git = |args: &[&str]| {
+        let output = devflow_core::test_support::git_command(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "devflow@example.com"]);
+    git(&["config", "user.name", "DevFlow Tests"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.hooksPath", "/dev/null"]);
+    git(&["checkout", "-q", "-b", "develop"]);
+    std::fs::write(root.join("README.md"), "base\n").unwrap();
+    let padded = phase.padded();
+    let dir = root.join(format!(".planning/phases/{padded}-test"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{padded}-CONTEXT.md")), "ctx\n").unwrap();
+    std::fs::write(dir.join(format!("{padded}-01-PLAN.md")), "plan\n").unwrap();
+    std::fs::write(
+        root.join(".planning/config.json"),
+        "{\n  \"workflow\": {\n    \"auto_advance\": false\n  }\n}\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+}
+
+/// The lines of `marker` that carry the run's question.
+fn question_lines(marker: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(marker)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with(RUN_QUESTION))
+        .map(str::to_string)
+        .collect()
+}
+
+/// D-10, D-12 (#321 follow-through): the `__ask` server runs no hook, so the runner,
+/// whose environment carries the command, runs it once for its agent's question gate
+/// and records `notify_fired` with stop `question_open` and the gate's id.
+#[test]
+fn the_runner_fires_the_hook_for_a_question_gate() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let marker = scratch.path().join("notified");
+    let mut run = AskingRun::start(&format!(
+        "printf '%s\\n' \"$DEVFLOW_GATE_CONTEXT\" >> '{}'",
+        marker.display()
+    ));
+    run.wait_until("the question gate opened", |run| run.gate_path().exists());
+    let gate_id = run.gate_id();
+    let opened_at = Instant::now();
+    while question_lines(&marker).is_empty() && opened_at.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(RUN_POLL);
+    }
+    assert_eq!(
+        question_lines(&marker).len(),
+        1,
+        "one hook run naming the question within a few polls of the gate opening: {:?}",
+        std::fs::read_to_string(&marker)
+    );
+
+    let answering = run.spawn_answer(&gate_id);
+    run.finish(answering, &gate_id);
+
+    assert_eq!(
+        question_lines(&marker).len(),
+        1,
+        "the question was notified once"
+    );
+    let notified: Vec<Value> = run
+        .events_of("notify_fired")
+        .into_iter()
+        .filter(|event| event["stop"] == "question_open")
+        .collect();
+    assert_eq!(notified.len(), 1, "{notified:?}");
+    assert_eq!(notified[0]["gate_id"], gate_id.as_str(), "{notified:?}");
+    let fired: Vec<Value> = run
+        .events_of("gate_fired")
+        .into_iter()
+        .filter(|event| event["gate_kind"] == "question")
+        .collect();
+    assert_eq!(fired.len(), 1, "{fired:?}");
+}
+
+/// A hook that never exits holds up neither the question nor its answer: the agent's
+/// ask reaches the gate file, and the answer file reaches the agent's reply, each
+/// within the bound the server-side test held them to. The answer is timed from
+/// before `gate answer` is spawned, never by that verb's wall time, which follows the
+/// run for up to 8 s.
+#[test]
+fn a_hook_that_never_exits_does_not_delay_the_question() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let started = scratch.path().join("hook-started");
+    let mut run = AskingRun::start(&format!(
+        "case \"$DEVFLOW_GATE_CONTEXT\" in '{RUN_QUESTION}'*) printf started > '{}'; sleep 600;; esac",
+        started.display()
+    ));
+    run.wait_until("the agent asked", |run| run.beside_agent("asked").exists());
+    let asked_at = Instant::now();
+    run.wait_until("the question gate opened", |run| run.gate_path().exists());
+    let to_gate = asked_at.elapsed();
+    assert!(
+        to_gate < NO_DELAY_BOUND,
+        "the gate took {to_gate:?} to appear"
+    );
+    run.wait_until("the notify hook started", |_| started.exists());
+
+    let gate_id = run.gate_id();
+    let answered_at = Instant::now();
+    let answering = run.spawn_answer(&gate_id);
+    run.wait_until("the agent got its reply", |run| {
+        run.beside_agent("answer.txt").exists()
+    });
+    let to_reply = answered_at.elapsed();
+    assert!(
+        to_reply < NO_DELAY_BOUND,
+        "the reply took {to_reply:?} while the hook slept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(run.beside_agent("answer.txt"))
+            .unwrap()
+            .trim(),
+        "budget-120"
+    );
+    run.finish(answering, &gate_id);
 }

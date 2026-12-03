@@ -449,22 +449,26 @@ fn auto_chain_flag_survives_sigkill_and_is_repaired_on_the_next_start() {
 
     let output = fixture.run_resume(path_dir.path());
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     assert_eq!(
         fixture.flag_now(),
         "false",
         "the next devflow resume must clear the leaked value before any agent \
-         is launched\nresume stdout:\n{stdout}\nresume stderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+         is launched\nresume stdout:\n{stdout}\nresume stderr:\n{stderr}"
     );
 
-    // D-03, channel 1: stdout. The notice must say what a stale flag MEANS —
-    // that a previous run for this phase was killed — not merely that a value
-    // changed.
+    // D-03, channel 1: stderr (Plan 13 moved the note there on both `start` and
+    // `resume`). The notice must say what a stale flag MEANS — that a previous run
+    // for this phase was killed — not merely that a value changed.
     assert!(
-        stdout.contains("was killed before it could clear it"),
-        "the repair must announce itself on stdout, saying what the stale flag \
-         means\nstdout:\n{stdout}"
+        stderr.contains("was killed before it could clear it"),
+        "the repair must announce itself on stderr, saying what the stale flag \
+         means\nstderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("was killed before it could clear it"),
+        "the repair note is not on stdout:\n{stdout}"
     );
 
     // D-03, channel 2: the event log, naming which entry point found it.
@@ -519,13 +523,14 @@ fn a_leak_that_reached_the_branch_tip_is_repaired_in_the_commit_too() {
 
     let output = fixture.run_resume(path_dir.path());
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     assert_eq!(
         fixture.flag_at_head(),
         "false",
         "a leak that reached the branch tip must be repaired in the commit too \
          — a working-tree-only repair leaves the branch → merge → develop → \
-         next-phase-chains path open\nresume stdout:\n{stdout}"
+         next-phase-chains path open\nresume stdout:\n{stdout}\nresume stderr:\n{stderr}"
     );
     assert_eq!(
         fixture.flag_now(),

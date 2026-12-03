@@ -222,6 +222,35 @@ fn answer_code_gate(
         .unwrap_or_else(|error| panic!("run gate {verb}: {error}"))
 }
 
+/// Rule case 3 (#376): `devflow gate reject <phase> --stage code --note <note>` on the
+/// live runner's Code gate, followed to the run's next stop. The loop-back relaunches
+/// the same failing stub, so that stop is a new Code stage-failure gate (exit 1), never
+/// the gate just answered.
+fn reject_and_follow(home: &common::HermeticHome, root: &Path, phase: PhaseId, note: &str) {
+    let gate: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(Gates::gate_path(root, phase, Stage::Code))
+            .expect("the open Code gate file"),
+    )
+    .expect("the Code gate file parses");
+    let answered = gate["gate_id"].as_str().expect("the answered gate's id");
+    let output = answer_code_gate(home, root, phase, "reject", note);
+    let (code, line) =
+        common::follow_to_a_stop(home, root, &phase.to_string(), output, Some(answered));
+    assert_eq!(code, 1, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase {phase}: its code stage failed and waits at its gate — "
+        )),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!(
+            "`devflow gate approve {phase} --stage code --gate-id "
+        )),
+        "{line}"
+    );
+}
+
 /// Every event line in `root`'s log named `event`, parsed.
 fn events_named(root: &Path, event: &str) -> Vec<serde_json::Value> {
     let Ok(contents) = fs::read_to_string(devflow_core::events::events_path(root)) else {
@@ -249,12 +278,7 @@ fn a_note_saying_do_not_abort_keeps_the_run_alive() {
     let _reaper = common::LaunchedRunReaper::for_home(&home, root, phase);
     let _runner = spawn_gated_runner(&home, root, phase);
 
-    let output = answer_code_gate(&home, root, phase, "reject", "do not abort, fix the test");
-    assert!(
-        output.status.success(),
-        "live reject failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    reject_and_follow(&home, root, phase, "do not abort, fix the test");
     common::wait_for(
         || !events_named(root, "gate_resolved").is_empty(),
         Duration::from_secs(20),
@@ -355,12 +379,7 @@ fn a_rejection_note_reaches_the_stream_prompt_verbatim() {
         "the first Code launch logged one turn"
     );
 
-    let output = answer_code_gate(&home, root, phase, "reject", REJECTION_NOTE);
-    assert!(
-        output.status.success(),
-        "reject failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    reject_and_follow(&home, root, phase, REJECTION_NOTE);
     common::wait_for(
         || logged_stream_prompts(logs.path()).len() > 1,
         Duration::from_secs(20),
@@ -416,12 +435,7 @@ fn a_rejection_note_reaches_the_capture_prompt_verbatim() {
     let argv_log = logs.path().join(common::AGENT_ARGV_LOG);
     let first_launch = fs::read_to_string(&argv_log).expect("the first launch logged its argv");
 
-    let output = answer_code_gate(&home, root, phase, "reject", REJECTION_NOTE);
-    assert!(
-        output.status.success(),
-        "reject failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    reject_and_follow(&home, root, phase, REJECTION_NOTE);
     common::wait_for(
         || {
             fs::read_to_string(&argv_log)
@@ -500,12 +514,7 @@ fn a_rate_limit_rejection_note_reaches_the_capture_prompt_verbatim() {
         "the first launch ran Code:\n{first_launch}"
     );
 
-    let output = answer_code_gate(&home, root, phase, "reject", REJECTION_NOTE);
-    assert!(
-        output.status.success(),
-        "reject failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    reject_and_follow(&home, root, phase, REJECTION_NOTE);
     common::wait_for(
         || {
             fs::read_to_string(&argv_log)
@@ -706,8 +715,9 @@ fn recorded_runner_pid(home: &common::HermeticHome, root: &Path, phase: PhaseId)
 }
 
 /// Runs `start` to its return (D-11: it launches the runner unit through the fake
-/// `systemd-run` and exits 0), then waits up to 20 s for the runner to park at the
-/// Plan preflight gate as its registered, live waiter. Returns the runner's pid.
+/// `systemd-run`, then follows the run to its Plan preflight gate and exits 0, #376),
+/// then waits up to 20 s for the runner to be that gate's registered, live waiter.
+/// Returns the runner's pid.
 fn start_parked_runner(
     home: &common::HermeticHome,
     root: &Path,
@@ -719,11 +729,15 @@ fn start_parked_runner(
         .env("DEVFLOW_GATE_TIMEOUT_SECS", gate_timeout_secs)
         .output()
         .expect("run start");
+    // Rule case 3 (#376): start follows its run to the Plan preflight gate (exit 0).
+    let (code, line) = common::follow_to_a_stop(home, root, &phase.to_string(), start, None);
+    assert_eq!(code, 0, "{line}");
     assert!(
-        start.status.success(),
-        "start must launch the runner and return 0\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr)
+        line.starts_with(&format!("phase {phase}: waiting at its plan gate — "))
+            && line.contains(&format!(
+                "`devflow gate approve {phase} --stage plan --gate-id "
+            )),
+        "{line}"
     );
     let runner = recorded_runner_pid(home, root, phase);
     let waited = Instant::now();
@@ -1284,12 +1298,7 @@ fn a_long_failure_reason_reaches_gate_show_whole() {
         |_| {},
     );
 
-    let output = answer_code_gate(&home, root, phase, "reject", "relaunch it");
-    assert!(
-        output.status.success(),
-        "reject failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    reject_and_follow(&home, root, phase, "relaunch it");
     common::wait_for(
         || events_named(root, "gate_fired").len() >= 2,
         Duration::from_secs(30),

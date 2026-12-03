@@ -119,11 +119,15 @@ impl Rig {
             .hermetic_path(path)
             .output()
             .expect("run devflow start");
-        assert!(
-            output.status.success(),
-            "start failed: {}",
+        // Rule case 2 (#376): the agent waits for its release, so start follows its
+        // run to 75 with the still-running line.
+        assert_eq!(
+            output.status.code(),
+            Some(common::STILL_RUNNING),
+            "start did not launch and follow its run: {}",
             describe(&output)
         );
+        common::the_still_running_line(&output, &phase.to_string());
         let runner_pid = std::fs::read_to_string(
             home.service_bin()
                 .join(format!("{}.pid", unit_name(&root, phase))),
@@ -395,7 +399,8 @@ fn last_stderr_line(output: &std::process::Output) -> String {
 }
 
 /// D-10: `logs -f` on a run whose agent exits at a failed stage ends with the run's
-/// state line, naming the pending gate and the positional `devflow gate approve N`.
+/// state line, naming the pending gate and `devflow gate approve N` with the gate's
+/// stage and id.
 #[test]
 fn logs_follow_ends_with_the_runs_state_line() {
     let rig = Rig::launch(PhaseId::new(186), FAILS);
@@ -411,7 +416,9 @@ fn logs_follow_ends_with_the_runs_state_line() {
         describe(&output)
     );
     assert!(
-        last.contains("gate") && last.contains(&format!("devflow gate approve {phase}`")),
+        last.contains(&format!(
+            "`devflow gate approve {phase} --stage plan --gate-id "
+        )),
         "no state line after follow ended: {}",
         describe(&output)
     );
