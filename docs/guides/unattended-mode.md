@@ -222,7 +222,7 @@ the stream shape (Claude `stream-json`) and the capture shape (`codex`, `pi`)
 alike, and it clears the flag once the stage's agent returns. Before 54.3 the
 guard was engaged only for a stream launch, and `--mode auto` refused every
 agent that launches on the capture shape. That restriction outlived its cause:
-before 50-11 the capture launch was a detached shell script with no stack
+before 50-11 the capture launch ran outside the runner, with no stack
 frame for the guard's `Drop`, while today both shapes run in the same runner
 frame. `opencode`, `hermes` and `antigravity` are still refused at launch in
 every mode, because they have no `devflow_ask` registration.
