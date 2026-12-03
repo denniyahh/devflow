@@ -389,3 +389,41 @@ fn a_valid_flag_does_not_mask_an_invalid_config_key() {
         }
     }
 }
+
+/// A fresh git repository nested below a directory holding `.devflow/` and a
+/// `devflow.toml` resolves to itself rather than crossing its git boundary
+/// into the outer project. Control: a plain subdirectory (no `.git`) under the
+/// same outer directory still resolves to the outer project and reads its
+/// `devflow.toml`.
+#[test]
+fn a_nested_fresh_repo_does_not_read_an_outer_devflow_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().join("outer");
+    fs::create_dir_all(outer.join(".devflow")).unwrap();
+    let phase = PhaseId::new(5157);
+    init_repo(&outer, phase);
+    fs::write(outer.join("devflow.toml"), "fallback_agent = \"nosuch\"\n").unwrap();
+
+    let inner = outer.join("scratch/nested-fresh");
+    fs::create_dir_all(&inner).unwrap();
+    init_repo(&inner, phase);
+    let fake = stub_dir(&[("claude", AGENT_STUB)]);
+
+    let inner_out = dry_run(&inner, phase, &fake, &[]);
+    assert_success(&inner_out, "nested fresh repo dry run");
+
+    let plain_sub = outer.join("plain-sub");
+    fs::create_dir_all(&plain_sub).unwrap();
+    let control = dry_run(&plain_sub, phase, &fake, &[]);
+    assert!(
+        !control.status.success(),
+        "control: plain subdir should resolve to outer project and hit its broken devflow.toml\nstdout: {}\nstderr: {}",
+        stdout(&control),
+        stderr(&control)
+    );
+    let control_err = stderr(&control);
+    assert!(
+        control_err.contains("fallback_agent") && control_err.contains("devflow.toml"),
+        "control: expected outer devflow.toml refusal\nstderr: {control_err}"
+    );
+}
