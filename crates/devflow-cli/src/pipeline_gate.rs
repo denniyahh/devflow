@@ -29,6 +29,7 @@ use devflow_core::phase_id::PhaseId;
 use devflow_core::prompt::{FixType, ReverifyReport};
 use devflow_core::stage::Stage;
 use devflow_core::state::State;
+use devflow_core::stop::StopToken;
 #[cfg(test)]
 use devflow_core::workflow;
 use devflow_core::{events, registry, reset_time};
@@ -800,6 +801,11 @@ fn wait_with_rate_limit_timer(
         let now = epoch_now();
         match due_gate_deadline(now, wake, lifetime) {
             Some(DueDeadline::Wake) => {
+                // Round 3: a stop already requested is seen before the timer answers,
+                // so a stopped run keeps its one automatic relaunch.
+                if crate::pipeline_launch::stop_requested_at_safe_point() {
+                    return Ok(GateWaitEnd::Stopped);
+                }
                 // Disarmed for the rest of this wait whatever the write did: the
                 // timer answers a gate at most once.
                 wake = None;
@@ -1211,6 +1217,7 @@ fn open_and_await(
                 state.mode
             );
         }
+        let runner_stop = crate::pipeline_launch::with_stop_token(StopToken::clone);
         fire_gate_notify_events(
             project_root,
             state.phase,
@@ -1221,7 +1228,9 @@ fn open_and_await(
             gate_id.as_str(),
             unexpected,
             None,
-            &|| false,
+            // R2-C2: a stop cuts the hook off within one hook poll, so the gate wait's
+            // stop arm below records the stop before the unit's stop timeout.
+            &|| runner_stop.as_ref().is_some_and(StopToken::stop_requested),
         );
         let wait_end =
             match wait_with_rate_limit_timer(project_root, state, stage, gate_id, timeout_secs) {
