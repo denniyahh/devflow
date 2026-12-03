@@ -1533,6 +1533,11 @@ fn recover_failed_advance(
     phase: PhaseId,
     err: &CliError,
 ) -> Result<Option<StageLaunch>, CliError> {
+    // 54.3 R3-C4: an abort that could not be recorded left the run as it was; it ends the
+    // runner with its own error, never an infra failure, so the run stays resumable.
+    if let CliError::AbortNotRecorded(text) = err {
+        return Err(CliError::AbortNotRecorded(text.clone()));
+    }
     let mut state = workflow::load_state(project_root, phase).map_err(|load_err| {
         CliError::Message(format!(
             "phase {phase}: {err}; the runner could not read the state to gate it: {load_err}"
@@ -2350,6 +2355,10 @@ pub(crate) fn resume_with_fallback(
     }
 }
 
+/// The longest launch error a state's `launch_failure` and a `resume_launch_failed`
+/// record carry.
+const LAUNCH_FAILURE_CHARS: usize = 300;
+
 /// The commit in [`resume`] cleared `stopped` so a reload mid-launch reads the run
 /// active; a launch that failed outright makes that a lie (44-CORE finding 2a), so the run
 /// is marked stopped again, naming what failed. A state on disk that already reads
@@ -2374,15 +2383,19 @@ fn re_mark_stopped_after_failed_launch(
     written: Option<&serde_json::Value>,
 ) -> CliError {
     let err = CliError::Message(format!("resume: phase {phase} was not launched: {why}"));
+    let failure = devflow_core::gates::render_gate_context(why, LAUNCH_FAILURE_CHARS);
     let mut kept = false;
     let mut runner_stop: Option<String> = None;
-    let _ = commit(state, |s| {
+    let committed = commit(state, |s| {
         if s.stopped {
             runner_stop = Some(s.stop_reason.clone().unwrap_or_else(|| "no reason".into()));
             return;
         }
         let untouched = written.is_some() && written == serde_json::to_value(&*s).ok().as_ref();
         s.stopped = true;
+        // 54.3 R3-M1: the failure is written with the stop it restores, so `wait` reads
+        // a failed launch even when the restored reason is the Plan cap.
+        s.launch_failure = Some(failure.clone());
         if reviews && untouched {
             s.stop_reason = Some(crate::pipeline_gate::until_halt_reason(Stage::Plan));
             s.reviews_pass = false;
@@ -2391,6 +2404,18 @@ fn re_mark_stopped_after_failed_launch(
             kept = !untouched;
         }
     });
+    if committed.is_ok() && runner_stop.is_none() {
+        events::emit(
+            &state.project_root,
+            phase,
+            "resume_launch_failed",
+            serde_json::json!({
+                "launch_id": state.launch_id,
+                "reviews": reviews,
+                "error": failure,
+            }),
+        );
+    }
     if let Some(reason) = runner_stop {
         return CliError::Message(format!(
             "resume: phase {phase}'s unit launched, and its runner recorded its own stop \
@@ -2802,8 +2827,10 @@ fn resume_loaded(
             s.stopped = false;
             s.stop_reason = None;
         }
-        // 54.3 R2-C1: the launch this resume starts is its own.
+        // 54.3 R2-C1: the launch this resume starts is its own, and an earlier launch's
+        // failure is not its (R3-M1).
         s.launch_id = Some(devflow_core::liveness::new_launch_id());
+        s.launch_failure = None;
         if reviews {
             s.reviews_pass = true;
         }

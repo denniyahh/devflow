@@ -14,8 +14,8 @@
 
 use crate::CliError;
 use crate::pipeline_gate::{
-    LoopBackReason, abort, finish_run, loop_back_to_code, pause_before_relaunch, run_gate,
-    run_gate_with_event_context, transition,
+    LoopBackReason, abort, abort_recorded, finish_run, loop_back_to_code, pause_before_relaunch,
+    run_gate, run_gate_with_event_context, transition,
 };
 use crate::pipeline_launch::{
     StageLaunch, close_gate, commit, launch_stage, record_relaunch_note, recorded_canary_refusal,
@@ -1985,7 +1985,8 @@ pub(crate) fn dispatch_answer(
     match answer {
         // No reset on abort: the phase is ending and `abort` clears its state
         // outright, so there is no budget left to restore.
-        Answer::Abort(reason) => abort(project_root, state, &reason).map(|()| None),
+        // The gate wait recorded `abort_started` before it claimed this answer.
+        Answer::Abort(reason) => abort_recorded(project_root, state, &reason).map(|()| None),
         Answer::Approve(ApproveRoute::Verification { step, evidence }) => {
             // Reset first: its `commit` replaces `state`.
             reset_phase_failures_at_ceiling(project_root, state, ceiling_gate)?;

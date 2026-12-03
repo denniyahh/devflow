@@ -14,7 +14,9 @@
 //! runner is still exiting.
 
 use crate::commands::{self, LivenessError, PendingGate, RunnerLiveness};
-use crate::pipeline_gate::{pause_fired, paused_after, read_gate_file, until_cap_fired};
+use crate::pipeline_gate::{
+    pause_fired, paused_after, read_gate_file, until_cap_fired, until_halt_reason,
+};
 use devflow_core::events;
 use devflow_core::gates::{GateId, GateKind, Gates, render_gate_context};
 use devflow_core::phase_id::PhaseId;
@@ -400,8 +402,14 @@ fn observe_reads(
     reads.begin(ReadPhase::State)?;
     if !workflow::state_path(project_root, phase).exists() {
         reads.begin(ReadPhase::EventLog)?;
+        // C2c: the record is read before the lock, so an abort whose runner still holds
+        // it is an abort; like every terminal stop it is held until the runner exits.
         if let Some(outcome) = recorded_end(project_root, phase, reads)? {
-            return Ok(Observation::Stop(outcome));
+            return Ok(if held {
+                Observation::Exiting(outcome)
+            } else {
+                Observation::Stop(outcome)
+            });
         }
         return Ok(match liveness {
             Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
@@ -451,6 +459,20 @@ fn terminal_stop(state: &State) -> Option<WaitOutcome> {
     }
     let resume = commands::resume_verb(state);
     let stage = state.stage;
+    // 54.3 R3-M1: a launch that failed to start is a failure, ahead of the Plan cap a
+    // failed `resume --reviews` restores.
+    if let Some(failure) = state.launch_failure.as_deref() {
+        let reviews = if state.stop_reason.as_deref() == Some(&until_halt_reason(Stage::Plan)) {
+            " --reviews"
+        } else {
+            ""
+        };
+        return Some(StopKind::Failed.outcome(format!(
+            "phase {phase}: its last launch failed to start ({failure}) — retry it with \
+             `{resume}{reviews}`, or remove it with {discard}",
+            failure = render_gate_context(failure, REASON_CHARS),
+        )));
+    }
     if until_cap_fired(state) {
         return Some(StopKind::UntilCap.outcome(format!(
             "phase {phase}: stopped after {stage} completed (--until {stage}) — continue it \
@@ -631,20 +653,18 @@ fn recorded_end(
     reads: &Reads<'_>,
 ) -> Result<Option<WaitOutcome>, Late> {
     let event = last_phase_event(project_root, phase, reads, |event| {
-        matches!(
-            event["event"].as_str(),
-            Some("workflow_finished" | "workflow_aborted" | "runner_stopped" | "advance_stopped")
-        )
+        terminal_kind(event).is_some()
     })?;
     Ok(event.map(|event| recorded_outcome(phase, &event)))
 }
 
-/// The stop a terminal event records for a phase whose state is gone.
+/// The stop a terminal event records for a phase whose state is gone. An
+/// `abort_started` with the state gone is an abort: the abort cleared it (C2c).
 fn recorded_outcome(phase: PhaseId, event: &serde_json::Value) -> WaitOutcome {
     let start = format!("`devflow start --phase {phase}`");
     let gone = "its run state is gone";
     match event["event"].as_str() {
-        Some("workflow_aborted") => {
+        Some("workflow_aborted" | "abort_started") => {
             let reason = render_gate_context(
                 event["reason"].as_str().unwrap_or("no reason recorded"),
                 REASON_CHARS,
@@ -664,6 +684,9 @@ fn recorded_outcome(phase: PhaseId, event: &serde_json::Value) -> WaitOutcome {
                 "phase {phase}: finished and {gone}; close the phase out"
             )),
         },
+        Some("gate_relaunch_refused" | "resume_launch_failed") => StopKind::Failed.outcome(
+            format!("phase {phase}: stopped by a failure and {gone}; start it again with {start}"),
+        ),
         _ => StopKind::Stopped.outcome(format!(
             "phase {phase}: stopped and {gone}; start it again with {start}"
         )),
@@ -806,6 +829,16 @@ pub(crate) struct TerminalRecord {
     pub(crate) record: serde_json::Value,
 }
 
+#[allow(dead_code, reason = "Plan 04's follow reads it")]
+impl TerminalRecord {
+    /// Whether this record is an intent, not a completion: `abort_started` alone. A
+    /// reader that finds an intent record while the run's state is present treats it as
+    /// no record (54.3 R3-C4): the abort may have been refused after it, leaving the run.
+    pub(crate) fn is_intent(&self) -> bool {
+        self.event == "abort_started"
+    }
+}
+
 /// The stop a terminal event records, `None` for an event that is not terminal.
 fn terminal_kind(event: &serde_json::Value) -> Option<StopKind> {
     Some(match event["event"].as_str()? {
@@ -814,9 +847,9 @@ fn terminal_kind(event: &serde_json::Value) -> Option<StopKind> {
             Some("paused") => StopKind::Paused,
             _ => StopKind::Finished,
         },
-        "workflow_aborted" => StopKind::Aborted,
+        "workflow_aborted" | "abort_started" => StopKind::Aborted,
         "runner_stopped" | "advance_stopped" => StopKind::Stopped,
-        "gate_relaunch_refused" => StopKind::Failed,
+        "gate_relaunch_refused" | "resume_launch_failed" => StopKind::Failed,
         _ => return None,
     })
 }

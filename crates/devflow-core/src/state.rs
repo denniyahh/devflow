@@ -442,8 +442,13 @@ pub struct State {
     /// `None` also means "the state was written by a binary predating this field".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_id: Option<String>,
-    /// The error of the last launch that failed to start.
-    #[serde(default)]
+    /// The error of the last launch that failed to start, written in the commit that
+    /// re-marks the run stopped, so `devflow wait` reads a failed launch even when the
+    /// restored stop reason is the Plan cap (#376, 54.3 R3-M1). Cleared by the next
+    /// resume's commit.
+    ///
+    /// `None` also means "the state was written by a binary predating this field".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_failure: Option<String>,
 }
 

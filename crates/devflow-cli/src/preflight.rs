@@ -16,7 +16,7 @@
 
 use crate::CliError;
 use crate::commands::phase_artifact_on_base;
-use crate::pipeline_gate::{abort, run_gate};
+use crate::pipeline_gate::{abort, abort_recorded, run_gate};
 use crate::pipeline_launch::close_gate;
 use crate::pipeline_launch::commit;
 use crate::pipeline_outcomes::truncate_reason;
@@ -1258,8 +1258,9 @@ pub(crate) fn run_preflight(
                 })?;
                 Ok(PreflightOutcome::Approved)
             }
+            // The gate wait recorded `abort_started` before it claimed this answer.
             Answer::Abort(reason) => {
-                abort(project_root, state, &reason)?;
+                abort_recorded(project_root, state, &reason)?;
                 Ok(PreflightOutcome::Stop)
             }
             // D-39 (52-29): a reject is not an answer to this gate. The answer
