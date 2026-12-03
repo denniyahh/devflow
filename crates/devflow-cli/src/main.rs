@@ -706,7 +706,8 @@ fn run() -> Result<(), CliError> {
                 GateAnswerKind::Approve,
                 note,
                 gate_id,
-            ),
+            )
+            .map(|_| ()),
             GateCmd::Reject {
                 phase,
                 stage,
@@ -720,7 +721,8 @@ fn run() -> Result<(), CliError> {
                 GateAnswerKind::Reject,
                 Some(note),
                 gate_id,
-            ),
+            )
+            .map(|_| ()),
             GateCmd::Abort {
                 phase,
                 stage,
@@ -734,7 +736,8 @@ fn run() -> Result<(), CliError> {
                 GateAnswerKind::Abort,
                 note,
                 gate_id,
-            ),
+            )
+            .map(|_| ()),
             GateCmd::Answer {
                 phase,
                 stage,
@@ -748,7 +751,8 @@ fn run() -> Result<(), CliError> {
                 stage,
                 &gate_id,
                 &answer_choice(option, text)?,
-            ),
+            )
+            .map(|_| ()),
             GateCmd::Show {
                 phase,
                 stage,

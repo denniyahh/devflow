@@ -2977,4 +2977,156 @@ mod tests {
             "reads after the deadline: {after_stall:?}"
         );
     }
+
+    /// A follow of launch L1 from `cursor` that answered `gate`.
+    fn answered_follow(cursor: &LogCursor, gate: &GateId) -> WaitFrom {
+        WaitFrom::After {
+            cursor: cursor.clone(),
+            launch: Some("L1".to_string()),
+            answered: Some(gate.clone()),
+        }
+    }
+
+    /// Append an event `name` of `phase` at `stage` naming `gate`.
+    fn gate_event(root: &Path, phase: PhaseId, stage: Stage, name: &str, gate: &GateId) {
+        events::emit(
+            root,
+            phase,
+            name,
+            serde_json::json!({ "stage": stage.to_string(), "gate_id": gate.as_str() }),
+        );
+    }
+
+    /// A live run of launch L1 at `stage` with `gate_pending`.
+    fn live_pending_run(root: &Path, phase: PhaseId, stage: Stage) -> liveness::Hold {
+        live_run(root, phase, stage, |s| {
+            s.launch_id = Some("L1".to_string());
+            s.gate_pending = true;
+        })
+    }
+
+    #[test]
+    fn the_gate_just_answered_is_not_reported_as_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7700));
+        let _hold = live_pending_run(root, phase, Stage::Validate);
+        let id = gate_of(root, phase, Stage::Validate, GateKind::HumanNeeded);
+        let cursor = LogCursor::at_end(root);
+        let from = answered_follow(&cursor, &id);
+        let held = wait(root, phase, &from, Instant::now() + SHORT);
+        assert_eq!(held.code, STILL_RUNNING_EXIT_CODE, "{}", held.line);
+        assert!(!held.line.contains(id.as_str()), "{}", held.line);
+
+        gate_event(root, phase, Stage::Validate, "gate_resolved", &id);
+        save_run(root, phase, Stage::Code, |s| {
+            s.launch_id = Some("L1".to_string());
+            s.gate_pending = true;
+        });
+        let next = gate_of(root, phase, Stage::Code, GateKind::HumanNeeded);
+        let moved = wait(root, phase, &from, Instant::now() + SHORT);
+        assert_eq!(moved.code, 0, "{}", moved.line);
+        names_approve_and_reject(&moved.line, phase, Stage::Code, &next);
+    }
+
+    /// The refusal sequence at a `kind` gate: G1 answered, refused, then G2 reopened at
+    /// the same stage; the outcomes while G1 is refused and once G2 is open.
+    fn refused_then_reopened(
+        phase: PhaseId,
+        kind: GateKind,
+    ) -> (WaitOutcome, WaitOutcome, GateId, GateId) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _hold = live_pending_run(root, phase, Stage::Code);
+        let first = gate_of(root, phase, Stage::Code, kind);
+        let cursor = LogCursor::at_end(root);
+        let from = answered_follow(&cursor, &first);
+        gate_event(root, phase, Stage::Code, "gate_answer_refused", &first);
+        let refused = wait(root, phase, &from, Instant::now() + SHORT);
+        let second = gate_of(root, phase, Stage::Code, kind);
+        assert_ne!(first, second, "premise: the reopened gate has a fresh id");
+        let reopened = wait(root, phase, &from, Instant::now() + SHORT);
+        (refused, reopened, first, second)
+    }
+
+    #[test]
+    fn a_refused_answer_reports_only_the_reopened_gate() {
+        let (refused, reopened, first, second) =
+            refused_then_reopened(PhaseId::new(7701), GateKind::HumanNeeded);
+        assert_eq!(refused.code, STILL_RUNNING_EXIT_CODE, "{}", refused.line);
+        assert!(!refused.line.contains(first.as_str()), "{}", refused.line);
+        assert_eq!(reopened.code, 0, "{}", reopened.line);
+        names_approve_and_reject(&reopened.line, PhaseId::new(7701), Stage::Code, &second);
+    }
+
+    #[test]
+    fn a_refused_answer_at_a_stage_failure_gate_reports_the_reopened_gate_with_one() {
+        let (refused, reopened, first, second) =
+            refused_then_reopened(PhaseId::new(7702), GateKind::StageFailure);
+        assert_eq!(refused.code, STILL_RUNNING_EXIT_CODE, "{}", refused.line);
+        assert!(!refused.line.contains(first.as_str()), "{}", refused.line);
+        assert_eq!(reopened.code, 1, "{}", reopened.line);
+        names_approve_and_reject(&reopened.line, PhaseId::new(7702), Stage::Code, &second);
+    }
+
+    #[test]
+    fn an_answered_question_is_reported_only_after_its_question_answered_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7703));
+        let _hold = live_run(root, phase, Stage::Code, |s| {
+            s.launch_id = Some("L1".to_string())
+        });
+        let (question, registration) = open_question(root, phase, Stage::Code);
+        let cursor = LogCursor::at_end(root);
+        let from = answered_follow(&cursor, &question.gate_id);
+        let held = wait(root, phase, &from, Instant::now() + SHORT);
+        assert_eq!(held.code, STILL_RUNNING_EXIT_CODE, "{}", held.line);
+        registration.finish();
+
+        gate_event(
+            root,
+            phase,
+            Stage::Code,
+            events::QUESTION_ANSWERED,
+            &question.gate_id,
+        );
+        let (next, next_registration) = open_question(root, phase, Stage::Code);
+        let reported = wait(root, phase, &from, Instant::now() + SHORT);
+        assert_eq!(reported.code, 0, "{}", reported.line);
+        assert!(
+            reported.line.contains(next.gate_id.as_str()),
+            "{}",
+            reported.line
+        );
+        next_registration.finish();
+    }
+
+    #[test]
+    fn a_closed_question_is_no_longer_held_as_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7704));
+        let _hold = live_run(root, phase, Stage::Code, |s| {
+            s.launch_id = Some("L1".to_string())
+        });
+        let (question, registration) = open_question(root, phase, Stage::Code);
+        let cursor = LogCursor::at_end(root);
+        let from = answered_follow(&cursor, &question.gate_id);
+        let held = wait(root, phase, &from, Instant::now() + SHORT);
+        assert_eq!(held.code, STILL_RUNNING_EXIT_CODE, "control: {}", held.line);
+
+        gate_event(
+            root,
+            phase,
+            Stage::Code,
+            events::QUESTION_CLOSED,
+            &question.gate_id,
+        );
+        let closed = wait(root, phase, &from, Instant::now() + SHORT);
+        assert_ne!(closed.code, STILL_RUNNING_EXIT_CODE, "{}", closed.line);
+        assert!(
+            closed.line.contains(question.gate_id.as_str()),
+            "the run's next state is its question gate as on disk: {}",
+            closed.line
+        );
+        registration.finish();
+    }
 }
