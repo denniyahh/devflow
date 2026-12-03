@@ -445,9 +445,11 @@ pub(crate) fn start(
     let mut created = reserved.created;
     #[cfg(test)]
     crate::pipeline_launch::launch_test_hold("holder_claimed");
+    // D-05, R2-C1: the follow watches this launch, by the id the fresh state carries.
+    let launch = state.launch_id.clone();
     let result = start_reserved(project_root, state, worktree, &mut created);
     crate::pipeline_launch::abandon_reservation(project_root, phase, created);
-    let mode = result?;
+    result?;
     // #258 (D-11): the state as `create_run_state` wrote it, read back from disk, so a
     // timed-out launch can tell a run that progressed from one that never ran.
     let written = workflow::load_state(project_root, phase)
@@ -457,15 +459,18 @@ pub(crate) fn start(
     // logged a launch and wrote no state is not read as one that never ran.
     let launched_before =
         devflow_core::events::last_event_of_kind_for_phase(project_root, phase, "stage_launched");
+    // D-05, M2: the follow reads from here, before the launch, so a stop the runner
+    // reaches before the follow starts is still reported.
+    let follow = crate::wait::WaitFrom::After {
+        cursor: crate::wait::LogCursor::at_end(project_root),
+        launch,
+        answered: None,
+    };
     match crate::service::launch_runner_unit(project_root, phase) {
-        Ok(unit) => {
+        Ok(_unit) => {
             drop(phase_holder);
-            print_runner_launched(
-                phase,
-                &format!("started phase {phase} in {mode} mode"),
-                &unit,
-            );
-            Ok(None)
+            warn_if_lingering_is_off();
+            Ok(Some(follow))
         }
         Err(crate::service::LaunchError::Failed(why)) => Err(clear_after_failed_launch(
             project_root,
@@ -476,17 +481,13 @@ pub(crate) fn start(
         // 999.244: systemd-run was killed at its bound, so the manager may have accepted
         // the unit. The runner takes only its runner lock, never the phase holder, so it
         // is read once under the holder, as the guards read it (D-07a).
-        Err(crate::service::LaunchError::Unknown { unit, why }) => {
+        Err(crate::service::LaunchError::Unknown { unit: _, why }) => {
             match read_timed_out_launch(project_root, phase) {
                 TimedOutLaunch::Live => {
                     drop(phase_holder);
-                    print_runner_launched(
-                        phase,
-                        &format!("started phase {phase} in {mode} mode"),
-                        &unit,
-                    );
+                    warn_if_lingering_is_off();
                     print_timed_out_live_note(&why);
-                    Ok(None)
+                    Ok(Some(follow))
                 }
                 TimedOutLaunch::NotLive => Err(not_live_after_timed_out_launch(
                     project_root,
@@ -988,12 +989,19 @@ pub(crate) fn wait_out_a_stopping_unit(
     }
 }
 
-/// What `start` and `resume` print once systemd-run started the runner's unit (D-01),
-/// plus the logout warning when lingering is off (D-04c).
+/// What `resume` prints once systemd-run started the runner's unit (D-01), plus the
+/// logout warning when lingering is off (D-04c).
 pub(crate) fn print_runner_launched(phase: PhaseId, headline: &str, unit: &str) {
     println!("{headline} as user service {unit}");
     println!("  status:     devflow status");
     println!("  watch live: devflow logs --phase {phase} -f");
+    warn_if_lingering_is_off();
+}
+
+/// The logout warning `start` and `resume` print on stderr once systemd-run started
+/// the runner's unit, when lingering is off (D-04c). The launch itself is reported by
+/// the follow's one stdout line (#376, D-04, operator decision 4).
+pub(crate) fn warn_if_lingering_is_off() {
     match crate::service::lingering_enabled() {
         Ok(true) => {}
         Ok(false) => eprintln!(
@@ -1018,8 +1026,8 @@ fn start_reserved(
     mut state: State,
     worktree: bool,
     created: &mut bool,
-) -> Result<Mode, CliError> {
-    let (phase, agent, mode) = (state.phase, state.agent, state.mode);
+) -> Result<(), CliError> {
+    let (phase, agent) = (state.phase, state.agent);
     set_aside_leftover_gates(project_root, phase, &mut std::io::stderr());
 
     // 14-CR-05: fail on a missing agent binary BEFORE any branch/worktree is
@@ -1272,7 +1280,7 @@ fn start_reserved(
             serde_json::json!({ "until": Stage::Validate.to_string() }),
         );
     }
-    Ok(mode)
+    Ok(())
 }
 
 /// Whether `start` must find the phase's CONTEXT.md on the base before launching `driver`:

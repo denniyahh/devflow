@@ -102,14 +102,14 @@ impl StopKind {
             | StopKind::Finished
             | StopKind::UntilCap
             | StopKind::Paused
-            | StopKind::Stopped
-            | StopKind::Superseded => 0,
+            | StopKind::Stopped => 0,
             StopKind::StageFailureGate
             | StopKind::RateLimitGate
             | StopKind::UnknownGate
             | StopKind::Failed
             | StopKind::Aborted
-            | StopKind::RunnerDead => 1,
+            | StopKind::RunnerDead
+            | StopKind::Superseded => 1,
         }
     }
 
@@ -329,7 +329,6 @@ fn wait_noting(
     on_read: &mut dyn FnMut(ReadPhase),
     on_note: &mut dyn FnMut(&str),
 ) -> WaitOutcome {
-    let _ = from;
     let mut carried = Carried::default();
     let mut noted = false;
     let mut reads = Reads {
@@ -349,7 +348,7 @@ fn wait_noting(
                     on_note(&note);
                     noted = true;
                 }
-                observe(project_root, phase, &liveness, &mut reads)
+                observe(project_root, phase, from, &liveness, &mut reads)
             }
         };
         let at_deadline = Instant::now() >= deadline;
@@ -396,68 +395,178 @@ fn unloadable(phase: PhaseId, error: &str) -> WaitOutcome {
 fn observe(
     project_root: &Path,
     phase: PhaseId,
+    from: &WaitFrom,
     liveness: &Result<RunnerLiveness, LivenessError>,
     reads: &mut Reads<'_>,
 ) -> Observation {
-    observe_reads(project_root, phase, liveness, reads).unwrap_or(Observation::Late)
+    let observed = match from {
+        WaitFrom::Now => observe_reads(project_root, phase, liveness, reads),
+        WaitFrom::After { cursor, launch, .. } => follow_reads(
+            project_root,
+            phase,
+            cursor,
+            launch.as_deref(),
+            liveness,
+            reads,
+        ),
+    };
+    observed.unwrap_or(Observation::Late)
 }
 
-/// [`observe`], ended by [`Late`] between two reads.
+/// Whether `liveness` shows the runner holding its lock or its unit stopping.
+fn runner_held(liveness: &Result<RunnerLiveness, LivenessError>) -> bool {
+    matches!(
+        liveness,
+        Ok(RunnerLiveness::Live { .. } | RunnerLiveness::Stopping { .. })
+    )
+}
+
+/// `outcome` now, or held as [`Observation::Exiting`] while the runner still holds its
+/// lock or unit (C2c).
+fn once_exited(held: bool, outcome: WaitOutcome) -> Observation {
+    if held {
+        Observation::Exiting(outcome)
+    } else {
+        Observation::Stop(outcome)
+    }
+}
+
+/// [`observe`] from now, ended by [`Late`] between two reads.
 fn observe_reads(
     project_root: &Path,
     phase: PhaseId,
     liveness: &Result<RunnerLiveness, LivenessError>,
     reads: &mut Reads<'_>,
 ) -> Result<Observation, Late> {
-    let held = matches!(
-        liveness,
-        Ok(RunnerLiveness::Live { .. } | RunnerLiveness::Stopping { .. })
-    );
-    let slow = matches!(liveness, Err(LivenessError::OutOfTime(_)));
     reads.begin(ReadPhase::State)?;
     if !workflow::state_path(project_root, phase).exists() {
         reads.begin(ReadPhase::EventLog)?;
         // C2c: the record is read before the lock, so an abort whose runner still holds
         // it is an abort; like every terminal stop it is held until the runner exits.
         if let Some(outcome) = recorded_end(project_root, phase, reads)? {
-            return Ok(if held {
-                Observation::Exiting(outcome)
-            } else {
-                Observation::Stop(outcome)
-            });
+            return Ok(once_exited(runner_held(liveness), outcome));
         }
-        return Ok(match liveness {
-            Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
-            _ if held || slow => Observation::Running { stage: None, slow },
-            _ => Observation::Stop(WaitOutcome {
-                code: 1,
-                line: format!("phase {phase}: no run and no record of one"),
-            }),
-        });
+        return Ok(no_run(phase, liveness));
     }
-    let state = match workflow::load_state(project_root, phase) {
-        Ok(state) => state,
-        Err(error) => return Ok(Observation::Unloadable(error.to_string())),
+    match workflow::load_state(project_root, phase) {
+        Ok(state) => state_observation(project_root, &state, liveness, reads),
+        Err(error) => Ok(Observation::Unloadable(error.to_string())),
+    }
+}
+
+/// [`observe`] following `launch` from `cursor` (D-09, D-05): that launch's own
+/// terminal record after the cursor, else the state while it is that launch's, else
+/// [`StopKind::Superseded`]. "Its own" is a state whose `launch_id` is `launch`, `None`
+/// included (R3-C3). An intent record with the state present is no record (R3-C4). A
+/// record of a launch whose state is gone or still its own waits for the runner to exit;
+/// one whose state names a later launch is reported at once (R3-C2).
+fn follow_reads(
+    project_root: &Path,
+    phase: PhaseId,
+    cursor: &LogCursor,
+    launch: Option<&str>,
+    liveness: &Result<RunnerLiveness, LivenessError>,
+    reads: &mut Reads<'_>,
+) -> Result<Observation, Late> {
+    reads.begin(ReadPhase::State)?;
+    let state = if workflow::state_path(project_root, phase).exists() {
+        match workflow::load_state(project_root, phase) {
+            Ok(state) => Some(state),
+            Err(error) => return Ok(Observation::Unloadable(error.to_string())),
+        }
+    } else {
+        None
     };
-    if let Some(outcome) = terminal_stop(&state) {
-        return Ok(if held {
-            Observation::Exiting(outcome)
-        } else {
-            Observation::Stop(outcome)
-        });
+    reads.begin(ReadPhase::EventLog)?;
+    let record = terminal_record_within(project_root, phase, cursor, launch, &|| reads.check())?
+        .filter(|record| !(record.is_intent() && state.is_some()));
+    let own = state
+        .as_ref()
+        .is_none_or(|state| state.launch_id.as_deref() == launch);
+    Ok(match (record, &state) {
+        (Some(record), Some(_)) if !own => Observation::Stop(launch_record_outcome(phase, &record)),
+        (Some(record), state) => {
+            let outcome = match state {
+                Some(state) => {
+                    terminal_stop(state).unwrap_or_else(|| launch_record_outcome(phase, &record))
+                }
+                None => recorded_outcome(phase, &record.record),
+            };
+            once_exited(runner_held(liveness), outcome)
+        }
+        (None, Some(_)) if !own => Observation::Stop(superseded(phase)),
+        (None, Some(state)) => state_observation(project_root, state, liveness, reads)?,
+        (None, None) => no_run(phase, liveness),
+    })
+}
+
+/// The observation of a phase with no state and no terminal record to report.
+fn no_run(phase: PhaseId, liveness: &Result<RunnerLiveness, LivenessError>) -> Observation {
+    let slow = matches!(liveness, Err(LivenessError::OutOfTime(_)));
+    match liveness {
+        Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
+        _ if runner_held(liveness) || slow => Observation::Running { stage: None, slow },
+        _ => Observation::Stop(WaitOutcome {
+            code: 1,
+            line: format!("phase {phase}: no run and no record of one"),
+        }),
+    }
+}
+
+/// The observation of `state` with `liveness`: its terminal stop (C2c), the stop a live
+/// run waits at, a dead runner, or still running.
+fn state_observation(
+    project_root: &Path,
+    state: &State,
+    liveness: &Result<RunnerLiveness, LivenessError>,
+    reads: &mut Reads<'_>,
+) -> Result<Observation, Late> {
+    let phase = state.phase;
+    if let Some(outcome) = terminal_stop(state) {
+        return Ok(once_exited(runner_held(liveness), outcome));
     }
     let running = Observation::Running {
         stage: Some(state.stage),
-        slow,
+        slow: matches!(liveness, Err(LivenessError::OutOfTime(_))),
     };
     Ok(match liveness {
         Err(LivenessError::OutOfTime(_)) | Ok(RunnerLiveness::Stopping { .. }) => running,
         Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
-        Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(&state)),
+        Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(state)),
         Ok(RunnerLiveness::Live { .. }) => {
-            live_stop(project_root, &state, reads)?.map_or(running, Observation::Stop)
+            live_stop(project_root, state, reads)?.map_or(running, Observation::Stop)
         }
     })
+}
+
+/// The line of a followed launch whose state was replaced by a later launch's and that
+/// left no terminal record after the cursor (R3-C3): never the later launch's stop.
+fn superseded(phase: PhaseId) -> WaitOutcome {
+    StopKind::Superseded.outcome(format!(
+        "phase {phase}: the launch this command followed was replaced by a later launch — \
+         call `devflow wait --phase {phase}` to follow the run now"
+    ))
+}
+
+/// The stop a followed launch's own terminal `record` reports while the run's state is
+/// present and records no terminal stop of that launch.
+fn launch_record_outcome(phase: PhaseId, record: &TerminalRecord) -> WaitOutcome {
+    let reason = record.record["reason"]
+        .as_str()
+        .map(|reason| format!(" ({})", render_gate_context(reason, REASON_CHARS)))
+        .unwrap_or_default();
+    let what = match record.stop {
+        StopKind::UntilCap => "stopped at its --until cap".to_string(),
+        StopKind::Paused => "paused".to_string(),
+        StopKind::Finished => "finished".to_string(),
+        StopKind::Aborted => format!("was aborted{reason}"),
+        StopKind::Stopped => format!("was stopped{reason}"),
+        _ => format!("stopped by a failure{reason}"),
+    };
+    record.stop.outcome(format!(
+        "phase {phase}: the launch this command followed {what} — call \
+         `devflow wait --phase {phase}` to follow the run now"
+    ))
 }
 
 /// The stop a finished or stopped state records, `None` for a run that is neither.
@@ -758,7 +867,6 @@ fn last_phase_event(
 /// before the offset. A log that was replaced, shortened or changed anywhere before the
 /// offset no longer matches, and is read from its start. The digest detects change; it
 /// does not authenticate, since any local writer can append a record anyway (T-54.3-28).
-#[allow(dead_code, reason = "Plan 04's follow reads it")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogCursor {
     offset: u64,
@@ -766,7 +874,6 @@ pub(crate) struct LogCursor {
     prefix_digest: u64,
 }
 
-#[allow(dead_code, reason = "Plan 04's follow reads it")]
 impl LogCursor {
     /// The cursor at the end of `project_root`'s event log as it is now; offset 0, no
     /// identity and the empty digest when there is no log.
@@ -774,7 +881,7 @@ impl LogCursor {
         let empty = LogCursor {
             offset: 0,
             file_id: None,
-            prefix_digest: prefix_digest(&mut std::io::empty(), 0).unwrap_or_default(),
+            prefix_digest: unchecked_digest(&mut std::io::empty(), 0).unwrap_or_default(),
         };
         let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
             return empty;
@@ -783,7 +890,7 @@ impl LogCursor {
             return empty;
         };
         let offset = metadata.len();
-        match prefix_digest(&mut file, offset) {
+        match unchecked_digest(&mut file, offset) {
             Ok(prefix_digest) => LogCursor {
                 offset,
                 file_id: Some(file_id(&metadata)),
@@ -794,11 +901,18 @@ impl LogCursor {
     }
 
     /// Whether `file`, with `metadata`, is still the log this cursor was taken on, with
-    /// every byte before the offset unchanged.
-    fn still_holds(&self, file: &mut std::fs::File, metadata: &std::fs::Metadata) -> bool {
-        self.file_id == Some(file_id(metadata))
-            && metadata.len() >= self.offset
-            && prefix_digest(file, self.offset).is_ok_and(|digest| digest == self.prefix_digest)
+    /// every byte before the offset unchanged; [`Late`] when `check` ends the digest.
+    fn still_holds(
+        &self,
+        file: &mut std::fs::File,
+        metadata: &std::fs::Metadata,
+        check: &dyn Fn() -> Result<(), Late>,
+    ) -> Result<bool, Late> {
+        if self.file_id != Some(file_id(metadata)) || metadata.len() < self.offset {
+            return Ok(false);
+        }
+        Ok(prefix_digest(file, self.offset, check)?
+            .is_ok_and(|digest| digest == self.prefix_digest))
     }
 }
 
@@ -808,9 +922,19 @@ fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-/// The digest of the first `len` bytes of `source`, read in [`EVENT_LOG_CHUNK`]s; an
-/// error when it holds fewer.
-fn prefix_digest(source: &mut dyn std::io::Read, len: u64) -> std::io::Result<u64> {
+/// [`prefix_digest`] with no deadline.
+fn unchecked_digest(source: &mut dyn std::io::Read, len: u64) -> std::io::Result<u64> {
+    prefix_digest(source, len, &|| Ok(()))
+        .unwrap_or_else(|Late| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+/// The digest of the first `len` bytes of `source`, read in [`EVENT_LOG_CHUNK`]s with
+/// `check` run after each; an error when it holds fewer, [`Late`] when `check` says so.
+fn prefix_digest(
+    source: &mut dyn std::io::Read,
+    len: u64,
+    check: &dyn Fn() -> Result<(), Late>,
+) -> Result<std::io::Result<u64>, Late> {
     use std::hash::Hasher as _;
     use std::io::Read as _;
     let mut hasher = std::hash::DefaultHasher::new();
@@ -818,22 +942,25 @@ fn prefix_digest(source: &mut dyn std::io::Read, len: u64) -> std::io::Result<u6
     let mut left = source.take(len);
     let mut read_total = 0;
     loop {
-        let read = left.read(&mut chunk)?;
+        let read = match left.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) => return Ok(Err(error)),
+        };
         if read == 0 {
             break;
         }
         hasher.write(&chunk[..read]);
         read_total += read as u64;
+        check()?;
     }
     if read_total < len {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
+        return Ok(Err(std::io::ErrorKind::UnexpectedEof.into()));
     }
     hasher.write_u64(len);
-    Ok(hasher.finish())
+    Ok(Ok(hasher.finish()))
 }
 
 /// One terminal record of the event log: a record that ends, or means to end, a launch.
-#[allow(dead_code, reason = "Plan 04's follow reads it")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TerminalRecord {
     /// The record's event name.
@@ -844,7 +971,6 @@ pub(crate) struct TerminalRecord {
     pub(crate) record: serde_json::Value,
 }
 
-#[allow(dead_code, reason = "Plan 04's follow reads it")]
 impl TerminalRecord {
     /// Whether this record is an intent, not a completion: `abort_started` alone. A
     /// reader that finds an intent record while the run's state is present treats it as
@@ -877,43 +1003,67 @@ fn terminal_kind(event: &serde_json::Value) -> Option<StopKind> {
 /// written before launch ids, or a `State::new` fixture) matches only a record without a
 /// `launch_id` after a cursor that still holds, and nothing once it had to be discarded.
 /// Torn and unparsable lines are skipped.
-#[allow(dead_code, reason = "Plan 04's follow reads it")]
+#[cfg(test)]
 pub(crate) fn terminal_record_after(
     project_root: &Path,
     phase: PhaseId,
     cursor: &LogCursor,
     launch: Option<&str>,
 ) -> Option<TerminalRecord> {
+    terminal_record_within(project_root, phase, cursor, launch, &|| Ok(())).unwrap_or(None)
+}
+
+/// [`terminal_record_after`] with `check` run between the digest's chunks and after
+/// each line, so a poll after the first starts no read past its deadline (R3-M4).
+fn terminal_record_within(
+    project_root: &Path,
+    phase: PhaseId,
+    cursor: &LogCursor,
+    launch: Option<&str>,
+    check: &dyn Fn() -> Result<(), Late>,
+) -> Result<Option<TerminalRecord>, Late> {
     use std::io::{BufRead as _, Seek as _};
-    let mut file = std::fs::File::open(events::events_path(project_root)).ok()?;
-    let metadata = file.metadata().ok()?;
-    let from = if cursor.still_holds(&mut file, &metadata) {
+    let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
+        return Ok(None);
+    };
+    let Ok(metadata) = file.metadata() else {
+        return Ok(None);
+    };
+    let from = if cursor.still_holds(&mut file, &metadata, check)? {
         cursor.offset
     } else if launch.is_none() {
-        return None;
+        return Ok(None);
     } else {
         0
     };
-    file.seek(std::io::SeekFrom::Start(from)).ok()?;
-    std::io::BufReader::new(file)
-        .split(b'\n')
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(&line).ok())
-        .filter(|event| phase.matches_json(event.get("phase")))
-        .filter(|event| {
-            let id = event.get("launch_id").filter(|id| !id.is_null());
-            match launch {
-                Some(launch) => id.and_then(serde_json::Value::as_str) == Some(launch),
-                None => id.is_none(),
-            }
-        })
-        .find_map(|record| {
-            terminal_kind(&record).map(|stop| TerminalRecord {
+    if file.seek(std::io::SeekFrom::Start(from)).is_err() {
+        return Ok(None);
+    }
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        check()?;
+        let Ok(line) = line else {
+            break;
+        };
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if !phase.matches_json(record.get("phase")) {
+            continue;
+        }
+        let id = record.get("launch_id").filter(|id| !id.is_null());
+        let ours = match launch {
+            Some(launch) => id.and_then(serde_json::Value::as_str) == Some(launch),
+            None => id.is_none(),
+        };
+        if let Some(stop) = terminal_kind(&record).filter(|_| ours) {
+            return Ok(Some(TerminalRecord {
                 event: record["event"].as_str().unwrap_or_default().to_string(),
                 stop,
                 record,
-            })
-        })
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The line and code of a run still running at the deadline (D-03, D-04); `slow` when
@@ -2561,7 +2711,12 @@ mod tests {
         let (root, phase) = (dir.path(), PhaseId::new(7690));
         finished_of(root, phase, "finished", Some("L1"));
         let cursor = LogCursor::at_end(root);
-        let after = wait(root, phase, &follow(&cursor, Some("L1")), Instant::now());
+        let after = wait(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            Instant::now() + SHORT,
+        );
         assert_eq!(after.code, 1, "{}", after.line);
         assert!(
             after.line.contains("no run and no record of one"),
@@ -2789,7 +2944,8 @@ mod tests {
         let _hold = live_run(root, phase, Stage::Code, |s| {
             s.launch_id = Some("L1".to_string())
         });
-        let deadline = Instant::now() + SHORT;
+        // Long enough for a second poll to reach its event-log read.
+        let deadline = Instant::now() + WAIT_POLL + SHORT;
         let mut polls = 0;
         let mut after_stall: Vec<ReadPhase> = Vec::new();
         let mut stall_end: Option<Instant> = None;

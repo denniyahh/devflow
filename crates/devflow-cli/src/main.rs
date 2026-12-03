@@ -580,6 +580,33 @@ fn main() {
     }
 }
 
+/// Follow `phase` from `from` with one `wait` and exit with its code, its line the last
+/// one on stdout (#376, D-09, D-03, D-04); `None` (a dry run, an abort) returns at once.
+/// The deadline is taken here, when the follow starts: [`wait::WAIT_BOUND`] covers the
+/// follow, not the launch or answer before it (CONTEXT D-09 as amended).
+fn follow_and_exit(
+    root: &std::path::Path,
+    phase: PhaseId,
+    from: Option<wait::WaitFrom>,
+) -> Result<(), CliError> {
+    let Some(from) = from else {
+        return Ok(());
+    };
+    let outcome = wait::wait(
+        root,
+        phase,
+        &from,
+        std::time::Instant::now() + wait::WAIT_BOUND,
+    );
+    println!("{}", outcome.line);
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    match outcome.code {
+        0 => Ok(()),
+        code => std::process::exit(code),
+    }
+}
+
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
     match cli.command {
@@ -597,8 +624,9 @@ fn run() -> Result<(), CliError> {
         } => {
             // Worktree is the default; `--no-worktree` is the only switch.
             let worktree = !no_worktree;
-            start(
-                &project_root(project)?,
+            let root = project_root(project)?;
+            let follow = start(
+                &root,
                 phase,
                 agent,
                 mode,
@@ -608,8 +636,8 @@ fn run() -> Result<(), CliError> {
                 reviews,
                 commands::FallbackSource::FlagOrConfig(fallback_agent),
                 no_triage,
-            )
-            .map(|_| ())
+            )?;
+            follow_and_exit(&root, phase, follow)
         }
         Command::Runner { project, phase } => {
             match pipeline_launch::run_runner(&project_root(project)?, phase)? {
@@ -741,19 +769,7 @@ fn run() -> Result<(), CliError> {
             project,
         } => logs(&project_root(project)?, phase, follow, stderr),
         Command::Wait { phase, project } => {
-            let outcome = wait::wait(
-                &project_root(project)?,
-                phase,
-                &wait::WaitFrom::Now,
-                std::time::Instant::now() + wait::WAIT_BOUND,
-            );
-            println!("{}", outcome.line);
-            use std::io::Write as _;
-            let _ = std::io::stdout().flush();
-            match outcome.code {
-                0 => Ok(()),
-                code => std::process::exit(code),
-            }
+            follow_and_exit(&project_root(project)?, phase, Some(wait::WaitFrom::Now))
         }
         Command::History { phase, project } => history_cmd(&project_root(project)?, phase),
         Command::Ledger {
