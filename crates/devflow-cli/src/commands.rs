@@ -4294,10 +4294,10 @@ pub(crate) fn gate_respond(
     kind: GateAnswerKind,
     note: Option<String>,
     observed_gate_id: Option<String>,
-) -> Result<(), CliError> {
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     let report = gate_respond_report(project_root, phase, stage, kind, note, observed_gate_id)?;
     print!("{report}");
-    Ok(())
+    Ok(None)
 }
 
 /// [`gate_respond`]'s work, returning what it prints. An answer the supervisor's
@@ -4428,10 +4428,10 @@ pub(crate) fn gate_answer(
     stage: Option<Stage>,
     gate_id: &str,
     choice: &QuestionChoice,
-) -> Result<(), CliError> {
+) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     let report = gate_answer_report(project_root, phase, stage, gate_id, choice)?;
     print!("{report}");
-    Ok(())
+    Ok(None)
 }
 
 /// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
@@ -11781,6 +11781,7 @@ mod tests {
                 None,
                 None,
             )
+            .map(|_| ())
         });
         check(PhaseId::new(5010), &|root| {
             gate_sweep(Some(0), false, Some(root.to_path_buf()))
@@ -12715,6 +12716,89 @@ mod tests {
         let event = devflow_core::events::last_event_for_phase(root, PhaseId::new(15)).unwrap();
         assert_eq!(event["event"], "gate_response_written");
         assert_eq!(event["stage"], "validate");
+        registration.finish();
+    }
+
+    /// D-09: `gate abort` keeps its output and follows nothing.
+    #[test]
+    fn gate_abort_does_not_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(18);
+        let (_, registration) = Gates::open_registered(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "relaunch Code?",
+        )
+        .unwrap();
+        let follow = gate_respond(
+            root,
+            phase,
+            Some(Stage::Code),
+            GateAnswerKind::Abort,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(follow, None, "an abort follows nothing");
+        registration.finish();
+    }
+
+    /// D-09, D-05, Pitfall 1: `gate approve` follows the run's launch from a cursor taken
+    /// before the answer was written, naming the gate it answered.
+    #[test]
+    fn gate_approve_returns_a_follow_naming_the_answered_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(19);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.gate_pending = true;
+        state.launch_id = Some("L1".to_string());
+        workflow::save_state(&state).unwrap();
+        let (opened, registration) = Gates::open_registered(
+            root,
+            phase,
+            Stage::Code,
+            devflow_core::gates::GateKind::StageFailure,
+            "relaunch Code?",
+        )
+        .unwrap();
+        let before = crate::wait::LogCursor::at_end(root);
+        let follow = gate_respond(
+            root,
+            phase,
+            Some(Stage::Code),
+            GateAnswerKind::Approve,
+            None,
+            None,
+        )
+        .unwrap();
+        let Some(crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered,
+        }) = follow
+        else {
+            panic!("an approval follows the run: {follow:?}");
+        };
+        assert_eq!(answered, Some(opened.gate_id), "the answered gate is named");
+        assert_eq!(
+            launch.as_deref(),
+            Some("L1"),
+            "the state's launch is followed"
+        );
+        assert_eq!(
+            cursor, before,
+            "the cursor was taken before the answer was written"
+        );
         registration.finish();
     }
 

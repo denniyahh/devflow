@@ -862,3 +862,185 @@ fn a_refused_agent_handoff_keeps_its_output() {
     );
     assert!(!stdout.contains("still running"), "{}", describe(&output));
 }
+
+/// `devflow gate <args> --project ROOT` under `home`, run to its end within the harness
+/// window plus a margin (killed and reaped past it), with how long it took.
+fn gate_verb(
+    home: &common::HermeticHome,
+    root: &Path,
+    args: &[&str],
+) -> (std::process::Output, Duration) {
+    let started = Instant::now();
+    let mut child = common::hermetic_devflow(home)
+        .arg("gate")
+        .args(args)
+        .arg("--project")
+        .arg(root)
+        .current_dir(root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn devflow gate");
+    while child.try_wait().expect("poll devflow gate").is_none() {
+        if started.elapsed() > HARNESS_WINDOW * 2 {
+            common::kill_and_reap(&mut child);
+            panic!(
+                "devflow gate {args:?} did not end within {:?}",
+                HARNESS_WINDOW * 2
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("collect devflow gate output");
+    (output, started.elapsed())
+}
+
+/// A live run of `phase` waiting at a `kind` gate at `stage`, whose waiter and runner
+/// lock the test holds and whose answer nobody consumes; the gate's id, the waiter's
+/// registration and the lock.
+fn planted_waiting_gate(
+    root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    kind: GateKind,
+) -> (
+    String,
+    devflow_core::gates::WaiterRegistration,
+    devflow_core::liveness::Hold,
+) {
+    save_run(root, phase, stage, |state| state.gate_pending = true);
+    let (opened, registration) =
+        Gates::open_registered(root, phase, stage, kind, "a planted gate").unwrap();
+    let hold = devflow_core::liveness::claim_runner_lock(root, phase).expect("hold the lock");
+    (opened.gate_id.to_string(), registration, hold)
+}
+
+/// Operator decision 4: `gate approve` writes its answer, follows and, with nobody
+/// consuming the answer, exits 75 with the still-running line as its only stdout line.
+#[test]
+fn gate_approve_prints_exactly_one_stdout_line() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(390);
+    let (gate_id, registration, _hold) =
+        planted_waiting_gate(&root, phase, Stage::Validate, GateKind::HumanNeeded);
+    let phase_arg = phase.to_string();
+    let (output, _) = gate_verb(
+        &home,
+        &root,
+        &[
+            "approve",
+            &phase_arg,
+            "--stage",
+            "validate",
+            "--gate-id",
+            &gate_id,
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", describe(&output));
+    assert!(lines[0].contains("still running"), "{}", describe(&output));
+    assert!(!lines[0].contains(&gate_id), "{}", describe(&output));
+    registration.finish();
+}
+
+/// Operator decision 4: `gate reject` at a verification gate prints only the follow's
+/// line on stdout.
+#[test]
+fn gate_reject_prints_exactly_one_stdout_line() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(391);
+    let (gate_id, registration, _hold) =
+        planted_waiting_gate(&root, phase, Stage::Validate, GateKind::GapsFound);
+    let phase_arg = phase.to_string();
+    let (output, _) = gate_verb(
+        &home,
+        &root,
+        &[
+            "reject",
+            &phase_arg,
+            "--stage",
+            "validate",
+            "--gate-id",
+            &gate_id,
+            "--note",
+            "fix",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", describe(&output));
+    assert!(lines[0].contains("still running"), "{}", describe(&output));
+    registration.finish();
+}
+
+/// Operator decision 4: `gate answer` on a question gate prints only the follow's line
+/// on stdout.
+#[test]
+fn gate_answer_prints_exactly_one_stdout_line() {
+    use devflow_core::question::{QuestionKind, QuestionOption, QuestionSpec};
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(392);
+    save_run(&root, phase, Stage::Code, |_| {});
+    let spec = QuestionSpec {
+        question_id: devflow_core::question::new_question_id(),
+        question: "Pick a budget".to_string(),
+        options: vec![QuestionOption {
+            id: "budget-30".to_string(),
+            label: "budget-30".to_string(),
+            description: None,
+        }],
+        context: None,
+        kind: QuestionKind::Decision,
+        recommended: None,
+    };
+    let (opened, registration) =
+        Gates::open_question_registered(&root, phase, Stage::Code, &spec).unwrap();
+    let _hold = devflow_core::liveness::claim_runner_lock(&root, phase).expect("hold the lock");
+    let (phase_arg, gate_id) = (phase.to_string(), opened.gate_id.to_string());
+    let (output, _) = gate_verb(
+        &home,
+        &root,
+        &[
+            "answer",
+            &phase_arg,
+            "--stage",
+            "code",
+            "--gate-id",
+            &gate_id,
+            "--option",
+            "budget-30",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", describe(&output));
+    assert!(lines[0].contains("still running"), "{}", describe(&output));
+    registration.finish();
+}
