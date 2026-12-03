@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.3"
 current_phase_name: Agent notification at every stop point
 status: executing
-stopped_at: Completed 54.3-11-PLAN.md
-last_updated: "2026-12-03T02:38:51.549Z"
+stopped_at: Completed 54.3-08-PLAN.md
+last_updated: "2026-12-03T03:23:31.675Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 54.3 execution started
-state_head: 9bfee1cdcc901f5b9b4a24ba9da720abba041f7e
+state_head: f6a6e17ea076e3a9748d1570ee4b44b0b32b60c5
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 148
-  completed_plans: 145
+  completed_plans: 146
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.3 (Agent notification at every stop point) — EXECUTING
-Plan: 11 of 13
+Plan: 12 of 13
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 54.3 execution started
 
@@ -1153,6 +1153,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-07: the runner's gates, run end and stale-build block take the notify command only from DEVFLOW_GATE_NOTIFY_CMD; start/resume/advance never write gate_notify_cmd (#321 still open until Plan 11 removes the __ask read)
 - [Phase 54.3]: 54.3-11: the __ask server records a question gate's gate_fired only; Notifier removed, no state-file read, no hook (D-12, #321)
 - [Phase 54.3]: 54.3-11: doc_check scan fails any production .gate_notify_cmd access in either crate's src, skipping only devflow-core's test-only doc_check.rs and test_support.rs
+- [Phase 54.3]: 54.3-08: the question watch reads the gate file once for its id and question and cancels its hook when that gate closes or the watch drops
+- [Phase 54.3]: 54.3-08: StopKind::of_gate is the one GateKind-to-StopKind map, used by wait and by the gate entry
+- [Phase 54.3]: 54.3-08: only the Stopped and failed-resume hooks are cut at STOP_NOTIFY_BOUND (2 s); abort, refused relaunch and run ends keep NOTIFY_HOOK_TIMEOUT
 
 ## Roadmap Evolution
 
@@ -1407,11 +1410,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P06 | 18m | 2 tasks | 8 files |
 | Phase 54.3 P07 | 22m | 2 tasks | 8 files |
 | Phase 54.3 P11 | 25m | 2 tasks | 7 files |
+| Phase 54.3 P08 | 42m | 3 tasks | 11 files |
 
 ## Session
 
-**Last session:** 2026-12-03T02:38:47.862Z
-**Stopped at:** Completed 54.3-11-PLAN.md
+**Last session:** 2026-12-03T03:23:28.257Z
+**Stopped at:** Completed 54.3-08-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
