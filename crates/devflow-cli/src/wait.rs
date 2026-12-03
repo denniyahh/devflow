@@ -3209,4 +3209,67 @@ mod tests {
         );
         registration.finish();
     }
+
+    /// The test that proves `kind`'s notification (C4, D-10).
+    fn kind_proof(_kind: StopKind) -> Option<&'static str> {
+        None
+    }
+
+    /// The sources that declare the proofs [`kind_proof`] names.
+    const PROOF_SOURCES: [&str; 4] = [
+        include_str!("pipeline_gate.rs"),
+        include_str!("pipeline_launch.rs"),
+        include_str!("pipeline_outcomes.rs"),
+        include_str!("../tests/stop_notify_e2e.rs"),
+    ];
+
+    /// The `proofs` no line of `sources` declares as `fn <name>(` outside a `//`
+    /// comment. A line is cut at its first `//`, so a `//` inside a string literal
+    /// earlier on a line can only hide a declaration, never invent one.
+    fn undeclared_proofs<'a>(proofs: &[&'a str], sources: &[&str]) -> Vec<&'a str> {
+        proofs
+            .iter()
+            .copied()
+            .filter(|name| {
+                let declaration = format!("fn {name}(");
+                !sources.iter().any(|source| {
+                    source.lines().any(|line| {
+                        let code = line.split_once("//").map_or(line, |(code, _)| code);
+                        code.contains(&declaration)
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// C4, D-10: every stop whose hook fires names a proof test, and only those do,
+    /// and each named proof is declared in the sources; the plan's verify runs each by
+    /// name.
+    #[test]
+    fn every_notifiable_stop_kind_names_its_proof_test() {
+        for kind in StopKind::ALL {
+            assert_eq!(
+                kind_proof(kind).is_some(),
+                kind.hook_fires(),
+                "{kind:?} names a proof exactly when its hook fires"
+            );
+        }
+        let proofs: Vec<&str> = StopKind::ALL.into_iter().filter_map(kind_proof).collect();
+        assert_eq!(
+            undeclared_proofs(&proofs, &PROOF_SOURCES),
+            Vec::<&str>::new()
+        );
+    }
+
+    /// Negative controls for the declaration check: a proof absent from the sources and
+    /// one declared only inside `//` comments are reported; a declared one is not.
+    #[test]
+    fn a_proof_test_missing_from_the_sources_is_reported() {
+        let planted =
+            "fn present() {}\n// fn commented() {}\n    /// a doc naming fn doc_only( here\n";
+        assert_eq!(
+            undeclared_proofs(&["present", "commented", "absent", "doc_only"], &[planted]),
+            ["commented", "absent", "doc_only"]
+        );
+    }
 }

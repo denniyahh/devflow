@@ -13264,33 +13264,6 @@ mod tests {
         assert_eq!(handoff_report_stream(false), ReportStream::Stderr);
     }
 
-    /// Runs the test `name` in a child whose `DEVFLOW_GATE_NOTIFY_CMD` appends the
-    /// hook's context as one line to a fresh marker and then runs `tail`, and returns
-    /// the marker's lines once the child passed. The variable is set on the child's
-    /// `Command` only.
-    fn notify_lines_from_a_child(name: &str, tail: &str) -> Vec<String> {
-        let scratch = tempfile::tempdir().unwrap();
-        let marker = scratch.path().join("marker");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--test-threads=1"])
-            .env(devflow_core::test_support::CHILD_TEST_ENV, name)
-            .env(
-                devflow_core::gates::GATE_NOTIFY_CMD_ENV,
-                format!(
-                    "printf '%s\\n' \"$DEVFLOW_GATE_CONTEXT\" >> '{}'{tail}",
-                    marker.display()
-                ),
-            )
-            .output()
-            .unwrap();
-        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
-        std::fs::read_to_string(&marker)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect()
-    }
-
     /// A state of `phase` at Code, saved stopped with `reason` and finished as given.
     fn save_a_stopped_code_run(root: &Path, phase: PhaseId, reason: &str, finished: bool) {
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
@@ -13403,6 +13376,131 @@ mod tests {
         assert!(
             devflow_core::agent::TERMINATE_VERIFY_WAIT * 2 + STOP_NOTIFY_BOUND + STOP_HEADROOM
                 <= crate::service::TIMEOUT_STOP_SEC
+        );
+    }
+
+    /// A run of `phase` saved at Plan and not stopped, and the state as saved.
+    fn save_a_launching_plan_run(root: &Path, phase: PhaseId) -> (State, serde_json::Value) {
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Plan;
+        workflow::save_state(&state).unwrap();
+        let state = workflow::load_state(root, phase).unwrap();
+        let written = serde_json::to_value(&state).unwrap();
+        (state, written)
+    }
+
+    /// D-10: a failed `devflow resume` launch is a failure stop: the re-mark runs the
+    /// hook once, after its `resume_launch_failed` record, with stop `failed`.
+    #[test]
+    fn a_failed_resume_launch_fires_the_hook_naming_failed() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_resume_launch_fires_the_hook_naming_failed";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert_eq!(
+                lines,
+                vec!["phase 5571 resume launch failed: the unit did not start".to_string()]
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5571);
+        let (mut state, _) = save_a_launching_plan_run(root, phase);
+
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "the unit did not start",
+            false,
+            None,
+        );
+
+        let names: Vec<String> = std::fs::read_to_string(devflow_core::events::events_path(root))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .map(|event| event["event"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(names, ["resume_launch_failed", "notify_fired"]);
+        let fired = events_named(root, "notify_fired");
+        assert_eq!(fired[0]["stop"], "failed", "{fired:?}");
+    }
+
+    /// M1: the failed `resume --reviews` launch that restores the Plan cap's reason is
+    /// still a failed launch, so it fires `failed` and never `until_cap`.
+    #[test]
+    fn a_failed_reviews_resume_launch_fires_failed_not_until_cap() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_reviews_resume_launch_fires_failed_not_until_cap";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(notify_lines_from_a_child(NAME, "").len(), 1);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5572);
+        let (mut state, written) = save_a_launching_plan_run(root, phase);
+
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "the unit did not start",
+            true,
+            Some(&written),
+        );
+
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().stop_reason,
+            Some(crate::pipeline_gate::until_halt_reason(Stage::Plan)),
+            "precondition: the branch that restores the Plan cap"
+        );
+        let stops: Vec<serde_json::Value> = events_named(root, "notify_fired")
+            .into_iter()
+            .map(|event| event["stop"].clone())
+            .collect();
+        assert_eq!(stops, [serde_json::json!("failed")]);
+    }
+
+    /// R3-M8: a failed resume launch's hook that never exits is cut off at
+    /// [`STOP_NOTIFY_BOUND`], so it holds the failing verb about 2 s, and the
+    /// notification is still recorded.
+    #[test]
+    fn a_failed_resume_launch_hook_is_cut_off_at_its_bound() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_failed_resume_launch_hook_is_cut_off_at_its_bound";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            assert_eq!(notify_lines_from_a_child(NAME, "; sleep 600").len(), 1);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5573);
+        let (mut state, _) = save_a_launching_plan_run(root, phase);
+
+        let started = std::time::Instant::now();
+        re_mark_stopped_after_failed_launch(
+            &mut state,
+            phase,
+            "the unit did not start",
+            false,
+            None,
+        );
+        let took = started.elapsed();
+
+        let stops: Vec<serde_json::Value> = events_named(root, "notify_fired")
+            .into_iter()
+            .map(|event| event["stop"].clone())
+            .collect();
+        assert_eq!(stops, [serde_json::json!("failed")]);
+        assert!(
+            took < STOP_NOTIFY_BOUND + HOOK_CANCEL_SLACK,
+            "the failed launch's hook held the verb for {took:?}"
         );
     }
 }

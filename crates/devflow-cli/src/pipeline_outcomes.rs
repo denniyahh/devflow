@@ -2812,6 +2812,40 @@ mod tests {
         assert_eq!(refused[0]["reason"], "the canary refused", "{}", refused[0]);
     }
 
+    /// D-10: a refused relaunch is a failure stop: once its stop is committed it runs
+    /// the hook once and records `notify_fired` with stop `failed`, after its
+    /// `gate_relaunch_refused` record.
+    #[test]
+    fn a_refused_relaunch_fires_the_hook_naming_failed() {
+        const NAME: &str =
+            "pipeline_outcomes::tests::a_refused_relaunch_fires_the_hook_naming_failed";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("phase 5569 stopped at code: the code stage cannot relaunch"),
+                "{lines:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5569));
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        refuse_relaunch(root, &mut state, Stage::Code, "the canary refused").unwrap();
+
+        let fired = events_named(root, phase, "notify_fired");
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0]["stop"], "failed", "{fired:?}");
+        let text = std::fs::read_to_string(devflow_core::events::events_path(root)).unwrap();
+        assert!(
+            text.find("gate_relaunch_refused") < text.find("notify_fired"),
+            "notified after the refusal: {text}"
+        );
+    }
+
     /// D-10: approve and reject on a question gate are refused by the screen,
     /// before anything is written, each refusal naming `devflow gate answer`.
     /// Control: an abort on the same kind is accepted.

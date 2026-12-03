@@ -2591,6 +2591,163 @@ mod tests {
         registration.finish();
     }
 
+    /// The one `notify_fired` with stop `stop` and its position, and the position of
+    /// `after`, in `root`'s log.
+    fn the_notification_after(root: &Path, stop: &str, after: &str) -> (usize, usize) {
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(events::events_path(root))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let notified: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event["event"] == "notify_fired" && event["stop"] == stop)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(notified.len(), 1, "one `{stop}` notify_fired: {events:?}");
+        let after_at = events
+            .iter()
+            .position(|event| event["event"] == after)
+            .unwrap_or_else(|| panic!("no `{after}`: {events:?}"));
+        (notified[0], after_at)
+    }
+
+    /// D-10: a direct abort runs the hook once, after `workflow_aborted`, and records
+    /// `notify_fired` with stop `aborted`.
+    #[test]
+    fn an_abort_fires_the_hook_naming_aborted() {
+        const NAME: &str = "pipeline_gate::tests::an_abort_fires_the_hook_naming_aborted";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = crate::test_support::notify_lines_from_a_child(NAME, "");
+            assert_eq!(
+                lines,
+                vec!["phase 5561 aborted: the ceiling was reached".to_string()]
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5561);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        abort(root, &state, "the ceiling was reached").unwrap();
+
+        let (notified, aborted) = the_notification_after(root, "aborted", "workflow_aborted");
+        assert!(notified > aborted, "notified after workflow_aborted");
+    }
+
+    /// R2-M4 follow-through: an abort answered at a gate, which reaches the variant that
+    /// skips the `abort_started` record through `dispatch_answer`, fires the hook once,
+    /// as a direct abort does.
+    #[test]
+    fn a_gate_answered_with_abort_fires_the_aborted_hook_once() {
+        const NAME: &str =
+            "pipeline_gate::tests::a_gate_answered_with_abort_fires_the_aborted_hook_once";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = crate::test_support::notify_lines_from_a_child(NAME, "");
+            assert_eq!(
+                lines,
+                vec!["phase 5562 aborted: abort: wrong approach".to_string()]
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5562);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        crate::pipeline_outcomes::dispatch_answer(
+            root,
+            &mut state,
+            Stage::Code,
+            Answer::Abort("abort: wrong approach".to_string()),
+            false,
+        )
+        .unwrap();
+
+        let (notified, aborted) = the_notification_after(root, "aborted", "workflow_aborted");
+        assert!(notified > aborted, "notified after workflow_aborted");
+    }
+
+    /// D-10: each run end's `notify_fired` names its stop beside the reason older logs
+    /// carry: a finish `finished`, an `--until` halt `until_cap`, a pause halt `paused`.
+    #[test]
+    fn run_end_notifications_name_their_stop_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        finish_a_validate_run(root, PhaseId::new(5563), false);
+        let fired = events_named(root, "notify_fired");
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0]["stop"], "finished", "{fired:?}");
+        assert_eq!(fired[0]["reason"], "finished", "{fired:?}");
+
+        for (phase, until, pause, stop, reason) in [
+            (5564, true, false, "until_cap", "stopped_at"),
+            (5565, false, true, "paused", "paused"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_repo(root);
+            let phase = PhaseId::new(phase);
+            let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+            state.stage = Stage::Plan;
+            state.stop_until = until.then_some(Stage::Plan);
+            state.pause_requested = pause;
+            workflow::save_state(&state).unwrap();
+
+            transition(root, &mut state, Stage::Code).unwrap();
+
+            let fired = events_named(root, "notify_fired");
+            assert_eq!(fired.len(), 1, "{stop}: {fired:?}");
+            assert_eq!(fired[0]["stop"], stop, "{fired:?}");
+            assert_eq!(fired[0]["reason"], reason, "{fired:?}");
+        }
+    }
+
+    /// The `notify_fired` a gate of `kind` at Code records at its entry, once the gate
+    /// is approved.
+    fn gate_entry_notification(phase: PhaseId, kind: GateKind) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+        let root_owned = root.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            run_gate_with_timeout(&root_owned, &mut state, Stage::Code, kind, "ctx", 30)
+        });
+        let gate_path = Gates::gate_path(root, phase, Stage::Code);
+        wait_until("the gate was never written", || gate_path.exists());
+        answer_open_gate(root, phase, Stage::Code, &approval()).unwrap();
+        handle.join().unwrap().expect("the gate resolves");
+        let fired = events_named(root, "notify_fired");
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        fired[0].clone()
+    }
+
+    /// D-10: a stage-failure gate notifies as `stage_failure_gate`; control: a
+    /// human-needed gate, an approval gate, notifies as `gate_open`.
+    #[test]
+    fn a_stage_failure_gate_notifies_as_stage_failure_gate() {
+        let failure = gate_entry_notification(PhaseId::new(5566), GateKind::StageFailure);
+        assert_eq!(failure["stop"], "stage_failure_gate", "{failure}");
+        let approval = gate_entry_notification(PhaseId::new(5567), GateKind::HumanNeeded);
+        assert_eq!(approval["stop"], "gate_open", "{approval}");
+    }
+
+    /// D-10: a rate-limit gate notifies as `rate_limit_gate`.
+    #[test]
+    fn a_rate_limit_gate_notifies_as_rate_limit_gate() {
+        let fired = gate_entry_notification(PhaseId::new(5568), GateKind::RateLimit);
+        assert_eq!(fired["stop"], "rate_limit_gate", "{fired}");
+    }
+
     /// D-10's one exception (operator decision 5 of round 2): a question gate opened
     /// and closed between two looks is not announced, since the stop no longer exists.
     #[test]
