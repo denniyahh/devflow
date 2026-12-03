@@ -431,6 +431,24 @@ pub struct State {
     /// field".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviews_pass: bool,
+    /// Set by the loop-back that runs `/gsd-quick` for a reject at a
+    /// `human_needed` Validate gate, the gate that offers the post-run sign-off
+    /// route (#389; operator decision Q2 = d, 2026-12-02): the next Validate
+    /// outcome that reads GSD's `stale` goes straight to the re-verify pass,
+    /// with no gate and no counted failure.
+    ///
+    /// Lifecycle: kept across the loop-back into Code, the quick pass's
+    /// retries, the move to Validate and a halt and resume into Validate;
+    /// cleared by any entry into Plan and any entry into Code from a stage
+    /// other than Validate; consumed by the next Validate outcome, whatever
+    /// step it takes. The re-verify route consumes it in the loop-back commit
+    /// that persists its move to Code, so a runner killed before that commit
+    /// resumes at Validate with the mark still set.
+    ///
+    /// `false` also means "the state was written by a binary predating this
+    /// field".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validate_reject_quick_pass: bool,
     /// The identity of the launch that runs this state now: fresh per `devflow start`
     /// and per `devflow resume`, and written into every terminal record, so a follow
     /// can tell its own launch's stop from any other (#376, 54.3 R2-C1).
@@ -542,6 +560,7 @@ impl State {
             validate_pass_head: None,
             gap_closure_pass: false,
             reviews_pass: false,
+            validate_reject_quick_pass: false,
             launch_id: None,
             launch_failure: None,
         }

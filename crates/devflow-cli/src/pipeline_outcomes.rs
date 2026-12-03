@@ -747,6 +747,16 @@ pub(crate) fn validate_gate_kind(
     }
 }
 
+/// #389 (Q2 = d): whether this Validate outcome is the one that follows the
+/// quick pass of a reject at a `human_needed` Validate gate
+/// ([`State::validate_reject_quick_pass`]) and GSD reads `stale`: it then goes
+/// straight to the re-verify pass, in either mode, with no gate and no counted
+/// failure. The re-verify pass's own Validate routes as any other.
+pub(crate) fn reverify_after_validate_reject(state: &State, read: &ValidateRead) -> bool {
+    state.validate_reject_quick_pass
+        && matches!(read, Ok(report) if report.status == GsdStatus::Stale)
+}
+
 /// What a routing decision is asked about (D-45 rule 2): the end of a Validate
 /// in `mode`, or an answer. Only the two status-bearing triggers carry
 /// [`Evidence`].
@@ -1052,7 +1062,13 @@ pub(crate) enum ApproveRoute {
 #[derive(Debug)]
 pub(crate) enum RejectRoute {
     /// A verification gate's reject: `/gsd-quick` with the note (D-10).
-    Verification(Step),
+    Verification {
+        /// The step [`next_step`] chose.
+        step: Step,
+        /// The kind the gate file on disk records, which decides whether the
+        /// quick pass arms the #389 mark ([`run_step`]).
+        kind: Option<GateKind>,
+    },
     /// A status-less gate's reject (D-39).
     StatusLess(StatusLessStep),
     /// The reject is refused.
@@ -1117,7 +1133,10 @@ pub(crate) fn reject_route_by_kind(
 ) -> RejectRoute {
     match answer_family(kind) {
         AnswerFamily::Verification if note.trim().is_empty() => RejectRoute::Refused(EMPTY_NOTE),
-        AnswerFamily::Verification => RejectRoute::Verification(next_step(Trigger::Reject(note))),
+        AnswerFamily::Verification => RejectRoute::Verification {
+            step: next_step(Trigger::Reject(note)),
+            kind,
+        },
         family @ (AnswerFamily::StageFailure
         | AnswerFamily::RateLimit
         | AnswerFamily::Preflight
@@ -1215,7 +1234,7 @@ pub(crate) fn way_on_sentence(
         }
     };
     let reject = match reject_route_by_kind(Some(kind), canary_refusal, RENDERED_NOTE) {
-        RejectRoute::Verification(step) => Some(step_phrase(&step).to_string()),
+        RejectRoute::Verification { step, .. } => Some(step_phrase(&step).to_string()),
         RejectRoute::StatusLess(step) => Some(status_less_phrase(&step, phase, stage)),
         RejectRoute::Refused(_) => None,
     };
@@ -1333,7 +1352,7 @@ impl Answer {
             | Answer::Reject(RejectRoute::StatusLess(step)) => {
                 serde_json::json!({ "route": step.name() })
             }
-            Answer::Reject(RejectRoute::Verification(step)) => {
+            Answer::Reject(RejectRoute::Verification { step, .. }) => {
                 serde_json::json!({ "route": step.name() })
             }
             Answer::Approve(ApproveRoute::Refused(_)) | Answer::Reject(RejectRoute::Refused(_)) => {
@@ -1861,6 +1880,23 @@ pub(crate) fn handle_validate_outcome(
     // did not carry.
     let baseline_absent = state.last_validate_failure_commit_count.is_none();
 
+    // #389 (Q2 = d, D-13): the stale read after the quick pass of a reject at a
+    // `human_needed` Validate gate goes straight to the re-verify pass, in either
+    // mode, ahead of the counter and of the failure-cap and ambiguous gates. It
+    // writes nothing before the step: the loop-back's one commit consumes the
+    // mark, so a runner killed in between resumes here and takes it again.
+    if reverify_after_validate_reject(state, read) {
+        return run_step(
+            project_root,
+            state,
+            Stage::Validate,
+            Step::Reverify,
+            Some(&evidence),
+            loop_back_reason(baseline_absent),
+            None,
+        );
+    }
+
     // D-08: a Validate passes only when the agent says pass AND GSD reports
     // `passed`, so an agent pass over any other status is a recorded failure
     // too. Without that, an agent that always says pass over a report with
@@ -1913,6 +1949,11 @@ pub(crate) fn handle_validate_outcome(
             evidence: &evidence,
         })
     };
+    // #389: every other outcome consumes the mark too, in one commit right after
+    // it selects its step.
+    if state.validate_reject_quick_pass {
+        commit(state, |s| s.validate_reject_quick_pass = false)?;
+    }
     match step {
         Step::Gate => {
             let (context, event_context) = validate_gate_context(
@@ -1948,6 +1989,7 @@ pub(crate) fn handle_validate_outcome(
             step,
             Some(&evidence),
             loop_back_reason(baseline_absent),
+            None,
         ),
     }
 }
@@ -1997,9 +2039,10 @@ pub(crate) fn dispatch_answer(
                 step,
                 Some(&evidence),
                 LoopBackReason::GateResponse,
+                None,
             )
         }
-        Answer::Reject(RejectRoute::Verification(step)) => {
+        Answer::Reject(RejectRoute::Verification { step, kind }) => {
             reset_phase_failures_at_ceiling(project_root, state, ceiling_gate)?;
             run_step(
                 project_root,
@@ -2008,6 +2051,7 @@ pub(crate) fn dispatch_answer(
                 step,
                 None,
                 LoopBackReason::GateResponse,
+                kind,
             )
         }
         Answer::Approve(ApproveRoute::StatusLess(step))
@@ -2072,7 +2116,9 @@ fn run_status_less_step(
 /// Run a verification step at `stage`: Validate, or Plan for the gaps Plan
 /// gates (52-27). Every route a Validate outcome or a verification answer
 /// takes runs here, so a step means the same wherever it is taken.
-/// `reason` is the loop-back reason a re-verify pass records.
+/// `reason` is the loop-back reason a re-verify pass records. `rejected_kind` is
+/// the kind the gate file on disk records when a reject chose `step`
+/// ([`RejectRoute::Verification`]), else `None`.
 fn run_step(
     project_root: &Path,
     state: &mut State,
@@ -2080,6 +2126,7 @@ fn run_step(
     step: Step,
     evidence: Option<&Evidence>,
     reason: LoopBackReason,
+    rejected_kind: Option<GateKind>,
 ) -> Result<Option<StageLaunch>, CliError> {
     match step {
         // D-05, D-45 rule 1: the permit is the proof `can_finish` held.
@@ -2096,6 +2143,7 @@ fn run_step(
                 _ => relaunch_or_refuse(project_root, state, stage),
             }
         }
+        // #389: the loop-back commit consumes the mark.
         Step::Reverify => loop_back_to_code(
             project_root,
             state,
@@ -2103,6 +2151,7 @@ fn run_step(
             None,
             evidence.and_then(|evidence| reverify_report(&evidence.read)),
             reason,
+            false,
         ),
         Step::ValidateAgain => {
             // CR-01: close the gate before relaunching; its answer is spent.
@@ -2122,14 +2171,20 @@ fn run_step(
         },
         // GATE-02 / D-10: the operator's small fix, `/gsd-quick` with the note,
         // then Validate. The loop-back clears the gap marker in its commit.
-        Step::Quick(note) => loop_back_to_code(
-            project_root,
-            state,
-            FixType::Quick,
-            Some(note),
-            None,
-            LoopBackReason::GateResponse,
-        ),
+        // #389: a reject at a `human_needed` Validate gate, the gate that offers
+        // the post-run sign-off route, arms the mark in the same commit.
+        Step::Quick(note) => {
+            let arm = stage == Stage::Validate && rejected_kind == Some(GateKind::HumanNeeded);
+            loop_back_to_code(
+                project_root,
+                state,
+                FixType::Quick,
+                Some(note),
+                None,
+                LoopBackReason::GateResponse,
+                arm,
+            )
+        }
         Step::Gate | Step::End => Err(CliError::Message(format!(
             "phase {}: the {} step has no route at {stage}",
             state.phase,
@@ -9972,7 +10027,7 @@ mod tests {
                     let route =
                         reject_route(&parity_gate(PhaseId::new(number), stage, kind), None, NOTE);
                     assert!(
-                        matches!(&route, RejectRoute::Verification(Step::Quick(note)) if note == NOTE),
+                        matches!(&route, RejectRoute::Verification { step: Step::Quick(note), .. } if note == NOTE),
                         "{row}: {route:?}"
                     );
                     let dir = tempfile::tempdir().unwrap();
@@ -11113,7 +11168,7 @@ mod tests {
             }
             PropTrigger::Reject(note) => {
                 match reject_route(&input.gate(), input.canary.as_deref(), note) {
-                    RejectRoute::Verification(step) => step.name().to_string(),
+                    RejectRoute::Verification { step, .. } => step.name().to_string(),
                     RejectRoute::StatusLess(step) => step.name().to_string(),
                     RejectRoute::Refused(_) => "refused".to_string(),
                 }
@@ -11336,7 +11391,7 @@ mod tests {
         );
         let reject = reject_route(&clean_pass, None, NOTE);
         assert!(
-            matches!(&reject, RejectRoute::Verification(Step::Quick(note)) if note == NOTE),
+            matches!(&reject, RejectRoute::Verification { step: Step::Quick(note), .. } if note == NOTE),
             "control: {reject:?}"
         );
 
@@ -11584,9 +11639,9 @@ mod tests {
 
     /// Whether `phase`'s state on disk carries the #389 mark.
     fn mark_on_disk(root: &Path, phase: PhaseId) -> bool {
-        let text = std::fs::read_to_string(workflow::state_path(root, phase)).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        json["validate_reject_quick_pass"] == true
+        workflow::load_state(root, phase)
+            .unwrap()
+            .validate_reject_quick_pass
     }
 
     /// The `gate_kind` of each gate `phase` fired, in order.
