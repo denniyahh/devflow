@@ -105,13 +105,18 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn assert_success(output: &Output, what: &str) {
-    assert!(
-        output.status.success(),
-        "{what} must succeed\nstdout: {}\nstderr: {}",
+/// Rule case 2 (#376): `output`, a start or resume of `phase` whose agent waits,
+/// launched and followed its run to 75 with the still-running line as its only
+/// stdout line.
+fn assert_launched_and_still_running(output: &Output, phase: PhaseId, what: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(common::STILL_RUNNING),
+        "{what} must launch and follow its run\nstdout: {}\nstderr: {}",
         stdout(output),
         stderr(output)
     );
+    common::the_still_running_line(output, &phase.to_string());
 }
 
 /// The saved run state of a real `start` with `extra` on a project whose
@@ -137,7 +142,7 @@ fn saved_state_after_start(
     let mut args = vec!["--until", "plan"];
     args.extend_from_slice(extra);
     let output = run_start(&home, &root, phase, &path, &args);
-    assert_success(&output, "a triage-enabled start");
+    assert_launched_and_still_running(&output, phase, "a triage-enabled start");
     serde_json::from_str(&fs::read_to_string(&state_path).expect("start saved the state"))
         .expect("the state is a JSON object")
 }
@@ -258,7 +263,7 @@ fn resumed_stage_state(
         .env("DEVFLOW_GATE_TIMEOUT_SECS", "30")
         .output()
         .expect("run devflow resume");
-    assert_success(&output, "the resume");
+    assert_launched_and_still_running(&output, phase, "the resume");
     common::wait_for(
         || marker.exists(),
         Duration::from_secs(30),
