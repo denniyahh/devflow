@@ -936,25 +936,25 @@ with the way-on sentence, so the start names each answer's route. The gate
 file stores a failure's reason whole (up to 4096 characters), and `devflow
 gate show <phase>` prints all of it.
 
-The command is saved in the run's state file (`gate_notify_cmd` in
-`.devflow/state-NN.json`), so gates fired by the run's unit use it
-without your shell's environment. `devflow start` and `resume`
-update the saved command from the variable: unset keeps it, a new value
-replaces it, and an empty value (`DEVFLOW_GATE_NOTIFY_CMD= devflow resume …`)
-turns notification off for the run.
+The command comes only from `DEVFLOW_GATE_NOTIFY_CMD` in the runner's own
+environment, which it inherits from the `devflow start` or `devflow resume`
+that launched it. A `resume` from a shell without the variable runs without
+notification, as a fresh start does; an empty value
+(`DEVFLOW_GATE_NOTIFY_CMD= devflow resume …`) also runs none. DevFlow never
+runs a command read from a file: a `gate_notify_cmd` value in
+`.devflow/state-NN.json`, from an older release or an edit, is ignored, and
+nothing writes one (#321). To change the hook, stop the run and resume it
+from a shell with the new value.
 
-`resume` refuses while a run is live (an agent running or a gate waiting), so
-it changes the hook only for a stopped run. To change the hook of a live run,
-edit `gate_notify_cmd` in the state file. An edit made while a gate is waiting
-is kept when the gate is answered. An edit made while a stage is still running
-is kept too: the gate reloads the state file when it opens and fires the edited
-command. The coding agent never receives the variable.
+The runner notifies every gate, an agent's question gate included. The
+`devflow __ask` server that opens a question gate runs no hook: the coding
+agent, and so the server it starts, never receives the variable.
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DEVFLOW_GATE_NOTIFY_CMD` | unset | Shell command fired when a gate is written, and once when a run ends; each run is bounded by `NOTIFY_HOOK_TIMEOUT` (30 s) |
+| `DEVFLOW_GATE_NOTIFY_CMD` | unset | Shell command fired when a gate is written, and once when a run ends; read only from the runner's environment, never from a file; each run is bounded by `NOTIFY_HOOK_TIMEOUT` (30 s) |
 | `DEVFLOW_GATE_TIMEOUT_SECS` | 259200 (3d) | How long a monitor waits at a gate, holding its gate registration rather than a lock. Not a deadline for answering: the gate request and phase state are files that never expire, and timing out is a clean resumable stop. Past it the run has ended at that gate: `devflow resume` reruns the stage and asks again, setting any unused answer aside |
 | `DEVFLOW_GATE_MAX_UNATTENDED_AGE_SECS` | 259200 (3d) | Age threshold `devflow gate sweep` uses to decide a gate is abandoned. Held **equal to** `DEVFLOW_GATE_TIMEOUT_SECS`, never shorter: `gate sweep` writes an abort response, so a threshold below the poll timeout lets a sweep reap gates a live monitor is still polling — turning a clean resumable timeout into an `abort()` that clears state, machine-wide across every registered root. An unparsable value or explicit `0` falls back to the default rather than reaping every gate on the machine |
 | `DEVFLOW_CACHE_DIR` | unset (falls back to `$XDG_CACHE_HOME/devflow`, then `$HOME/.cache/devflow`) | Test/override hook for the machine-global registry directory (`devflow gate list --all-roots`) |
