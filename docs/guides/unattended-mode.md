@@ -35,8 +35,10 @@ before it starts — see the next section.
 ## Walking away: the run is a user unit
 
 `devflow start` launches the run as a systemd user unit named from the project
-and the phase, and returns once the unit is ready, so closing your shell does
-not end the run. Watch it with `devflow logs --phase N -f` and `devflow
+and the phase, then waits up to 8 s for the run's next stop (the bound covers
+the wait, not the launch) and exits 0, 1 or 75 like `devflow wait`, printing
+that one line. The run keeps going after the shell closes, so closing your
+shell does not end the run. Watch it with `devflow logs --phase N -f` and `devflow
 status`, answer its gates with `devflow gate approve` or `devflow gate reject`
 from any shell, and end it with `devflow stop --phase N`, which stops the
 unit.
@@ -56,8 +58,8 @@ Two conditions on the host decide whether a run can outlive your session:
 
 ## Before you start: what the preflight checks
 
-An unattended launch is checked before any agent is spawned. Three conditions
-are evaluated and **all three are reported every time**, in both `auto` and
+An unattended launch is checked before any agent is spawned. Two conditions
+are evaluated and **both are reported every time**, in both `auto` and
 `supervise` mode, so you can rehearse a run in supervise and see exactly what
 an auto run would say. Only `--mode auto` is refused on a failure.
 
@@ -75,30 +77,20 @@ parse, DevFlow cannot tell whether writing to it would destroy something.
 A refusal here means your project is not GSD-configured, or its config file is
 malformed. Fix the file, or run in supervise mode.
 
-### 2. The Code stage would launch on the pipe-owning arm
+### Which agents an auto run accepts
 
-Every stage runs under the same DevFlow supervisor process, in one of two
-launch shapes. The guard that bounds the flag's lifetime is engaged only by a
-supervisor on the stream shape, which Claude and Antigravity `stream-json`
-launches use; a supervisor on the capture shape never engages it, so a Code
-stage launched that way would have nothing bounding the flag. So these
-capture-shape launches are refused in auto mode:
+`--mode auto` accepts `claude`, `codex` and `pi`, as the agent and as a
+`--fallback-agent` (or `devflow.toml`'s `fallback_agent` key). Agent choice is
+not a preflight condition: since 54.3 the runner engages the chain-flag guard
+for every launch shape, so no agent is refused for the shape it launches on.
+The one agent check is the `devflow_ask` registration: `opencode`, `hermes`
+and `antigravity` have none, and are refused at launch in every mode, auto and
+supervise alike. A fallback is checked at launch as far as launch can tell
+(it differs from the agent, its binary is installed, it has a `devflow_ask`
+registration, its driver is healthy); the full preflight runs again at the
+handoff, and a refusal there leaves the run waiting at the Code gate.
 
-- **A non-Claude agent.** `--agent codex` and `--agent opencode` launch on the
-  capture shape and cannot run `--mode auto`. This is a real capability
-  removal introduced with this feature; those agents still work in supervise
-  mode. (Antigravity launches on the stream shape and is allowed.)
-- **A fallback outside the stream shape.** A `--fallback-agent` (or
-  `devflow.toml`'s `fallback_agent` key) runs the Code stage unattended after a
-  rate limit, so it must itself launch on the stream shape: `--mode auto`
-  accepts only `claude` or `antigravity` as a fallback. The check at launch is
-  best effort: the full preflight runs again at the handoff, and a refusal
-  there leaves the run waiting at the Code gate. This guard is not widened for the fallback.
-
-The recovery for each is the same: drop the flag that caused it (or name a
-fallback on the stream shape), or run in supervise mode.
-
-### 3. No plan declares a checkpoint GSD never auto-approves
+### 2. No plan declares a checkpoint GSD never auto-approves
 
 DevFlow scans the phase's `*-PLAN.md` files for a `blocking-human` gate or a
 `checkpoint:human-action` task declared on a task tag. Those are human-only by
@@ -225,21 +217,17 @@ decision, plan the phase interactively first and then start the unattended run
 — by the time `devflow start` reaches Plan with a plan already on disk, the
 stage is a no-op.
 
-### 2. A non-Claude Code stage gets no chain-flag guard at all
+### 2. Resolved in 54.3: a capture-shape Code stage got no chain-flag guard
 
-There is no guard on those launch shapes, because they run on the capture
-shape, and a supervisor on the capture shape does not engage the chain-flag
-guard.
-
-**Cause.** The guard is engaged only by a supervisor on the stream shape,
-which only the Claude and Antigravity `stream-json` launch paths use; `codex`
-and `opencode` launch on the capture shape.
-
-**Fix owner: DevFlow, and as of this release the failure is loud rather than
-silent.** Condition 2 of the preflight now *refuses* this combination in auto
-mode instead of letting the run start and stall later. That is an improvement
-in legibility, not a removal of the limitation: `--mode auto` remains limited
-to Claude and Antigravity.
+Since 54.3 the runner engages the chain-flag guard for every launch shape:
+the stream shape (Claude `stream-json`) and the capture shape (`codex`, `pi`)
+alike, and it clears the flag once the stage's agent returns. Before 54.3 the
+guard was engaged only for a stream launch, and `--mode auto` refused every
+agent that launches on the capture shape. That restriction outlived its cause:
+before 50-11 the capture launch ran outside the runner, with no stack
+frame for the guard's `Drop`, while today both shapes run in the same runner
+frame. `opencode`, `hermes` and `antigravity` are still refused at launch in
+every mode, because they have no `devflow_ask` registration.
 
 ### 3. GSD orchestrator may block auto-approval of `gate="blocking"` checkpoints
 

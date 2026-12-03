@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.3"
-current_phase_name: Agent notification at every stop point
+current_phase: "54.4"
+current_phase_name: Continual Jev calibration
 status: planning
-stopped_at: Phase 54.3 context gathered
-last_updated: "2026-12-02T05:54:09.387Z"
-last_activity: 2026-12-01
-last_activity_desc: Phase 54.2 complete, transitioned to Phase 54.3
-state_head: c7d65b9bb050e7935f43f8288e8c4e8923c64675
+stopped_at: Phase 54.3 complete, ready to plan Phase 54.4
+last_updated: "2026-12-03T09:25:42.165Z"
+last_activity: 2026-12-03
+last_activity_desc: Phase 54.3 complete, transitioned to Phase 54.4
+state_head: 7d0acb04a5293997a5e0a6cf3fd77e776378c7aa
 progress:
   total_phases: 12
   completed_phases: 1
-  total_plans: 135
-  completed_plans: 135
+  total_plans: 148
+  completed_plans: 148
   percent: 8
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.2 — Per-class idle budgets
+**Current focus:** Phase 54.3 — Agent notification at every stop point
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.3 — Agent notification at every stop point
+Phase: 54.4 — Continual Jev calibration
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-01 — Phase 54.2 complete, transitioned to Phase 54.3
+Last activity: 2026-12-03 — Phase 54.3 complete, transitioned to Phase 54.4
 
 
 ## Recently Shipped
@@ -703,6 +703,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261127-8qu | Fix 54-REVIEW warnings WR-03, WR-04, WR-05 | 2026-11-27 | b9bcdd6 | [261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05](./quick/261127-8qu-fix-54-review-warnings-wr-03-wr-04-wr-05/) |
 | 261130-azp | Phase 54.1 Validate fix pass: WR-01..WR-04 (operator decisions 2026-11-30) | 2026-11-30 | 5d1e55c | [261130-azp-phase-54-1-validate-fix-pass-wr-01-wr-04](./quick/261130-azp-phase-54-1-validate-fix-pass-wr-01-wr-04/) |
 | 261201-8nv | Record the operator's 54.2 human_verification sign-offs in UAT and RUN-NOTES | 2026-12-01 | 1406653 | [261201-8nv-record-54-2-human-verification-sign-offs](./quick/261201-8nv-record-54-2-human-verification-sign-offs/) |
+| 261203-2vn | Record 54.3 D-16/D-17 operator sign-offs in RUN-NOTES and UAT | 2026-12-03 | 6cab270 | [261203-2vn-record-d-16-d-17-operator-sign-offs-in-5](./quick/261203-2vn-record-d-16-d-17-operator-sign-offs-in-5/) |
+| 261203-5xx | 54.3 VERIFICATION: record D-16 sign-off and D-17 close-out decision, status passed | 2026-12-03 | ba8dd19 | [261203-5xx-54-3-verification-record-d-16-sign-off-a](./quick/261203-5xx-54-3-verification-record-d-16-sign-off-a/) |
 
 ## Decisions
 
@@ -1132,6 +1134,33 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.2]: 54.2-04: the denial, torn line and delta process test compares the verdict with the unfiltered stream's; the verdict half (Failed, not RateLimited) is the pre-existing monitor/verdict split filed as #384
 - [Phase 54.2]: 54.2-05: DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS is 120, the floor; every Rust replay survives at it and Plan 02's corpus max min_surviving_short_ms is 65,581 ms
 - [Phase 54.2]: 54.2-05: only Claude falls back to DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS; Antigravity, Codex and pi keep the 900 s single window
+- [Phase 54.3]: 54.3-01: the chain-flag guard is engaged for every launch shape; ensure_ask_registration is the one agent check for an unattended run (#393)
+- [Phase 54.3]: 54.3-02: the stop-point line's answer verbs come from approve_route_by_kind/reject_route_by_kind over the gate's kind; no second verb table (D-11)
+- [Phase 54.3]: 54.3-02: every printed gate answer carries --stage and --gate-id because the handler resolves the stage before matching the id (R2-M5, R3-M5)
+- [Phase 54.3]: 54.3-02: gate contexts hold a --gate-id slot; devflow wait and devflow status print the filled-in command
+- [Phase 54.3]: 54.3-03: wait finds an open question from the stage's own gate file, not open_question_of (which lists the gates directory)
+- [Phase 54.3]: 54.3-03: a gate whose answer or claim file is on disk reads as still running
+- [Phase 54.3]: 54.3-03: a liveness read that ran out of time never decides a stop; terminal state still wins, else 75 naming the service manager
+- [Phase 54.3]: 54.3-12: the no-record abort variant is a second function, abort_recorded; abort records abort_started then calls it
+- [Phase 54.3]: 54.3-12: wait's no-state branch holds every recorded end (not only an abort) while the runner still holds its lock
+- [Phase 54.3]: 54.3-12: launch_failure stores the launch error (why) through render_gate_context at 300 chars
+- [Phase 54.3]: 54.3-13: base-ref fetch bounded by BASE_REF_FETCH_BOUND (10 s), killed with its process group, expiry takes the fetch-failed path
+- [Phase 54.3]: 54.3-13: start's pre-follow lines go to stderr; pre_follow_out keeps a dry run's carried-failures warning, fallback notice and devflow.toml note on stdout
+- [Phase 54.3]: 54.3-04: a follow holds the answered gate as still running until gate_resolved, question_answered or question_closed names it; gate_answer_refused keeps it held until a gate with another id opens
+- [Phase 54.3]: 54.3-04: a followed launch's record whose state names a later launch is reported in its own line and code; a launch with no record and a later launch's state is superseded (exit 1)
+- [Phase 54.3]: 54.3-05: every e2e call that expects a stop goes through common::follow_to_a_stop (returns at once when the first code is not 75), so no assertion depends on a stop arriving inside one 8 s follow
+- [Phase 54.3]: 54.3-05: Plan 12's launch_id on workflow_finished is asserted as a 16-digit hex id and left out of supervisor_e2e's payload comparisons
+- [Phase 54.3]: 54.3-06: an answer on AskFixture with a queued question stops at that question's gate (exit 0) and is asserted directly, not via follow_to_a_stop
+- [Phase 54.3]: 54.3-06: suites passing with a bare success() on a following answer were adapted anyway (the plan's first truth wins over 'unchanged stays unchanged')
+- [Phase 54.3]: 54.3-07: the runner's gates, run end and stale-build block take the notify command only from DEVFLOW_GATE_NOTIFY_CMD; start/resume/advance never write gate_notify_cmd (#321 still open until Plan 11 removes the __ask read)
+- [Phase 54.3]: 54.3-11: the __ask server records a question gate's gate_fired only; Notifier removed, no state-file read, no hook (D-12, #321)
+- [Phase 54.3]: 54.3-11: doc_check scan fails any production .gate_notify_cmd access in either crate's src, skipping only devflow-core's test-only doc_check.rs and test_support.rs
+- [Phase 54.3]: 54.3-08: the question watch reads the gate file once for its id and question and cancels its hook when that gate closes or the watch drops
+- [Phase 54.3]: 54.3-08: StopKind::of_gate is the one GateKind-to-StopKind map, used by wait and by the gate entry
+- [Phase 54.3]: 54.3-08: only the Stopped and failed-resume hooks are cut at STOP_NOTIFY_BOUND (2 s); abort, refused relaunch and run ends keep NOTIFY_HOOK_TIMEOUT
+- [Phase 54.3]: 54.3-09: RejectRoute::Verification carries the on-disk gate kind; run_step arms the #389 mark only for a reject at a human_needed Validate gate, in the loop-back's one commit
+- [Phase 54.3]: 54.3-09: route d (stale after the sign-off reject's quick pass) is evaluated ahead of the failure counter and the cap and ambiguous gates, in either mode; the re-verify loop-back commit consumes the mark
+- [Phase 54.3]: 54.3-10: a check.sh all failure on the #407 triage_e2e flake is rerun alone and the full suite rerun on the same head; both results recorded, flake not fixed here
 
 ## Roadmap Evolution
 
@@ -1376,12 +1405,25 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.2 P03 | 20min | 3 tasks | 1 files |
 | Phase 54.2 P04 | 13min | 3 tasks | 3 files |
 | Phase 54.2 P05 | 16 min | 3 tasks | 5 files |
+| Phase 54.3 P01 | 11m | 2 tasks | 9 files |
+| Phase 54.3 P02 | 100m | 3 tasks | 4 files |
+| Phase 54.3 P03 | 37m | 3 tasks | 11 files |
+| Phase 54.3 P12 | 31m | 3 tasks | 8 files |
+| Phase 54.3 P13 | 16min | 2 tasks | 5 files |
+| Phase 54.3 P04 | 30m | 3 tasks | 10 files |
+| Phase 54.3 P05 | 34m | 3 tasks | 14 files |
+| Phase 54.3 P06 | 18m | 2 tasks | 8 files |
+| Phase 54.3 P07 | 22m | 2 tasks | 8 files |
+| Phase 54.3 P11 | 25m | 2 tasks | 7 files |
+| Phase 54.3 P08 | 42m | 3 tasks | 11 files |
+| Phase 54.3 P09 | 25m | 2 tasks | 6 files |
+| Phase 54.3 P10 | 45min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-02T05:54:03.389Z
-**Stopped at:** Phase 54.3 context gathered
-**Resume file:** .planning/phases/54.3-agent-notification-at-every-stop-point/54.3-CONTEXT.md
+**Last session:** 2026-12-03T04:37:41.639Z
+**Stopped at:** Phase 54.3 complete, ready to plan Phase 54.4
+**Resume file:** None
 
 ## Operator Next Steps
 

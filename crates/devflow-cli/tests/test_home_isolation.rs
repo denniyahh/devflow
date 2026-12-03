@@ -121,12 +121,15 @@ fn run_start_and_list(
 ) -> Vec<PathBuf> {
     let _reaper = common::LaunchedRunReaper::for_home(home, root, phase);
     let output = command.output().expect("run devflow start");
-    assert!(
-        output.status.success(),
-        "devflow start failed\nstdout: {}\nstderr: {}",
+    // Rule case 2 (#376): the agent sleeps, so start follows its run to 75.
+    assert_eq!(
+        output.status.code(),
+        Some(common::STILL_RUNNING),
+        "devflow start did not launch and follow its run\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    common::the_still_running_line(&output, &phase.to_string());
     // Wait for the runner to hold its lock, so the run is live when the files
     // are listed and the reaper ends a runner that is past its launch.
     let runner_lock = devflow_core::liveness::runner_lock_path(root, phase);
