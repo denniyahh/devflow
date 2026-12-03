@@ -116,7 +116,8 @@ fn parse_rfc3339ish(input: &str) -> Option<i64> {
     if time_parts.next().is_some() {
         return None;
     }
-    if month == 0 || month > 12 || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
 
@@ -127,6 +128,17 @@ fn parse_rfc3339ish(input: &str) -> Option<i64> {
         .checked_add(i64::from(second))?
         .checked_sub(i64::from(offset_minutes) * SECS_PER_MINUTE)?
         .checked_add(i64::from(round_up))
+}
+
+/// Number of calendar days in `month` (1..=12) of proleptic-Gregorian `year`.
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap { 29 } else { 28 }),
+        _ => None,
+    }
 }
 
 /// `SS` or `SS.frac` as the whole second and whether a non-zero fraction
@@ -383,6 +395,43 @@ mod tests {
             "2026-08-15T12:00:61Z",
         ] {
             assert_eq!(parse_reset_time(input), None, "input {input:?}");
+        }
+    }
+
+    /// Days past a month's end (including leap-year and century boundaries)
+    /// return `None`, while the true last day of each month still parses.
+    #[test]
+    fn a_day_past_month_end_is_none() {
+        for invalid in [
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2024-02-30T00:00:00Z",
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-06-31T00:00:00Z",
+            "2026-09-31T00:00:00Z",
+            "2026-11-31T00:00:00Z",
+        ] {
+            assert_eq!(parse_reset_time(invalid), None, "invalid {invalid:?}");
+        }
+        for valid in [
+            "2026-01-31T00:00:00Z",
+            "2026-02-28T00:00:00Z",
+            "2024-02-29T00:00:00Z",
+            "2000-02-29T00:00:00Z",
+            "2026-03-31T00:00:00Z",
+            "2026-04-30T00:00:00Z",
+            "2026-05-31T00:00:00Z",
+            "2026-06-30T00:00:00Z",
+            "2026-07-31T00:00:00Z",
+            "2026-08-31T00:00:00Z",
+            "2026-09-30T00:00:00Z",
+            "2026-10-31T00:00:00Z",
+            "2026-11-30T00:00:00Z",
+            "2026-12-31T00:00:00Z",
+        ] {
+            assert!(parse_reset_time(valid).is_some(), "valid {valid:?}");
         }
     }
 

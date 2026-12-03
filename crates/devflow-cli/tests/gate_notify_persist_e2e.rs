@@ -1,15 +1,13 @@
-//! 49-REVIEW.md WR-01/WR-02/WR-07: the persisted gate notify command, pinned
-//! at the CLI boundary.
+//! The gate notify command, pinned at the CLI boundary (#321, D-12): it comes
+//! only from `DEVFLOW_GATE_NOTIFY_CMD` in the runner's own environment, never
+//! from the state file, and DevFlow never writes it into the state file.
 //!
-//! - `start_*` arms: `devflow start` captures `DEVFLOW_GATE_NOTIFY_CMD` into the
-//!   state file, and an empty value captures nothing.
-//! - `advance_*` arms: a gate fired by the runner `devflow resume` launches runs
-//!   the persisted command when the variable is unset, an empty variable
-//!   disables it, and a set variable overrides it; each also checks what is
-//!   saved afterwards.
-//! - `resume_*` arms: `devflow resume` replaces or clears the saved command,
-//!   and keeps it when the variable is unset (read after the first
-//!   `stage_launched` event, with an empty-variable control on that waiter).
+//! - `start_*` and `resume_*` arms: neither verb saves the variable, and a
+//!   resume from a shell without it runs the resumed run with no hook.
+//! - gate arms: a gate fired by the runner `devflow resume` launches never runs
+//!   the state file's command, runs the variable's command when it is set, and
+//!   runs nothing when it is empty; a state file from an earlier binary, with
+//!   the field absent, null or set, still loads.
 //! - `agent_*` arms: the coding agent never receives the variable. The capture
 //!   arm (`codex`) reaches the agent through the detached monitor, so it also
 //!   shows that chain does not carry it; the default (pipe-owning, `claude`) arm
@@ -152,6 +150,16 @@ fn apply_notify_env(command: &mut Command, notify: NotifyEnv<'_>) {
     };
 }
 
+/// Waits (bounded, 20 s) until the run's event log holds `count` `notify_fired`
+/// events; each is emitted after its gate's hook step.
+fn wait_for_notify_fired_count(root: &Path, count: usize) {
+    common::wait_for(
+        || events_named(root, "notify_fired") >= count,
+        Duration::from_secs(20),
+        "notify_fired",
+    );
+}
+
 /// `notify_fired` is emitted after the hook has run (it runs synchronously),
 /// so once the event is on disk a sentinel the hook would create must exist.
 fn wait_for_notify_fired(root: &Path) {
@@ -170,9 +178,9 @@ fn wait_for_notify_fired(root: &Path) {
     }
 }
 
-/// Runs `start` to its return (D-11: it launches the runner unit through the fake
-/// `systemd-run` and exits 0), then waits for the runner to park at its Plan
-/// preflight gate. The caller binds a [`common::LaunchedRunReaper`] first.
+/// Runs `start`, which launches the runner unit through the fake `systemd-run`
+/// and follows it to its Plan preflight gate (exit 0), then waits for that gate's
+/// file. The caller binds a [`common::LaunchedRunReaper`] first.
 fn spawn_parked_start(
     home: &common::HermeticHome,
     root: &Path,
@@ -212,11 +220,12 @@ fn spawn_parked_start_with(
         .env(TEST_MARKER_ENV, root);
     apply_notify_env(&mut command, notify);
     let start = command.output().expect("run start");
+    // Rule case 3 (#376): start follows its run to the Plan preflight gate (exit 0).
+    let (code, line) = common::follow_to_a_stop(home, root, &phase.to_string(), start, None);
+    assert_eq!(code, 0, "{line}");
     assert!(
-        start.status.success(),
-        "start must launch the runner and return 0\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&start.stdout),
-        String::from_utf8_lossy(&start.stderr)
+        line.starts_with(&format!("phase {phase}: waiting at its plan gate — ")),
+        "{line}"
     );
     common::wait_for(
         || Gates::gate_path(root, phase, Stage::Plan).exists(),
@@ -225,13 +234,8 @@ fn spawn_parked_start_with(
     );
 }
 
-/// `devflow resume` of a run saved at Code with `persisted` as its notify command,
-/// with `notify` applied to the `resume` child only. `resume` commits the variable
-/// to the state and launches the runner unit through the fake `systemd-run`, which
-/// inherits `resume`'s environment, and returns (D-11). The repo has no
-/// `.planning/config.json`, so the runner's Code launch parks at its preflight gate
-/// before any agent starts; this returns once that gate exists, with the reaper
-/// that ends the runner.
+/// Saves a run stopped at Code with `persisted` in its state file's
+/// `gate_notify_cmd`, then [`resume_parked`]s it.
 fn resume_to_a_parked_runner(
     home: &common::HermeticHome,
     root: &Path,
@@ -239,12 +243,33 @@ fn resume_to_a_parked_runner(
     persisted: Option<&str>,
     notify: NotifyEnv<'_>,
 ) -> common::LaunchedRunReaper {
+    save_stopped_at_code(root, phase, persisted);
+    resume_parked(home, root, phase, notify)
+}
+
+/// Saves a run of `phase` stopped at Code with `persisted` as the state file's
+/// `gate_notify_cmd`.
+fn save_stopped_at_code(root: &Path, phase: PhaseId, persisted: Option<&str>) {
     let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
     state.verification_baseline_captured = true;
     state.stage = Stage::Code;
     state.stopped = true;
     state.gate_notify_cmd = persisted.map(str::to_owned);
     devflow_core::workflow::save_state(&state).unwrap();
+}
+
+/// `devflow resume` of the run saved for `phase`, with `notify` applied to the
+/// `resume` child only. `resume` launches the runner unit through the fake
+/// `systemd-run`, which inherits `resume`'s environment, and follows it (D-11).
+/// The repo has no `.planning/config.json`, so the runner's Code launch parks at
+/// its preflight gate before any agent starts; this returns once that gate
+/// exists, with the reaper that ends the runner.
+fn resume_parked(
+    home: &common::HermeticHome,
+    root: &Path,
+    phase: PhaseId,
+    notify: NotifyEnv<'_>,
+) -> common::LaunchedRunReaper {
     let reaper = common::LaunchedRunReaper::for_home(home, root, phase);
     let mut command = common::hermetic_devflow(home);
     command
@@ -254,11 +279,12 @@ fn resume_to_a_parked_runner(
         .env("DEVFLOW_GATE_TIMEOUT_SECS", "30");
     apply_notify_env(&mut command, notify);
     let resumed = command.output().expect("run resume");
+    // Rule case 3 (#376): resume follows its run to the Code preflight gate (exit 0).
+    let (code, line) = common::follow_to_a_stop(home, root, &phase.to_string(), resumed, None);
+    assert_eq!(code, 0, "{line}");
     assert!(
-        resumed.status.success(),
-        "resume must launch the runner and return 0\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&resumed.stdout),
-        String::from_utf8_lossy(&resumed.stderr)
+        line.starts_with(&format!("phase {phase}: waiting at its code gate — ")),
+        "{line}"
     );
     common::wait_for(
         || Gates::gate_path(root, phase, Stage::Code).exists(),
@@ -274,8 +300,10 @@ fn persisted_cmd(root: &Path, phase: PhaseId) -> Option<String> {
         .gate_notify_cmd
 }
 
+/// D-12 (#321): `start` with the variable set saves no notify command: the
+/// state file has no `gate_notify_cmd` key.
 #[test]
-fn start_persists_the_notify_command_from_the_environment() {
+fn start_saves_no_notify_command_in_the_state_file() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -288,26 +316,124 @@ fn start_persists_the_notify_command_from_the_environment() {
 
     spawn_parked_start(&home, root, phase, &fake_bin, NotifyEnv::Set(&cmd));
 
-    assert_eq!(persisted_cmd(root, phase).as_deref(), Some(cmd.as_str()));
+    let saved = fs::read_to_string(devflow_core::workflow::state_path(root, phase)).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert!(
+        saved.get("phase").is_some(),
+        "a run state was read: {saved}"
+    );
+    assert!(
+        saved.get("gate_notify_cmd").is_none(),
+        "start must not save the notify command: {saved}"
+    );
 }
 
+/// The concurrency edge (#321, D-12): a run started with the variable, stopped,
+/// and resumed from a shell without it runs the resumed run with no hook. The
+/// start's own gate running the command is the control.
 #[test]
-fn start_with_an_empty_notify_variable_persists_nothing() {
+fn resume_without_the_variable_runs_no_hook() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let phase = PhaseId::new(94);
+    let phase = PhaseId::new(98);
     init_start_repo(root, phase);
+    let sentinel_dir = tempfile::tempdir().unwrap();
+    let sentinel = sentinel_dir.path().join("fired");
+    let cmd = format!("touch {}", sentinel.display());
     let fake_bin = fake_bin_dir();
     let _run_reaper = common::LaunchedRunReaper::for_home(&home, root, phase);
+    spawn_parked_start(&home, root, phase, &fake_bin, NotifyEnv::Set(&cmd));
+    wait_for_notify_fired_count(root, 1);
+    assert!(
+        sentinel.exists(),
+        "control: the started run's gate ran the variable's command"
+    );
+    let stop = common::hermetic_devflow(&home)
+        .args(["stop", "--phase", &phase.to_string(), "--root"])
+        .arg(root)
+        .output()
+        .expect("run devflow stop");
+    assert!(
+        stop.status.success(),
+        "devflow stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    // D-10: the stopped runner notifies its stop too, before its unit is down.
+    assert_eq!(
+        events_named(root, "notify_fired"),
+        2,
+        "the gate's and the stop's"
+    );
+    fs::remove_file(&sentinel).unwrap();
 
-    spawn_parked_start(&home, root, phase, &fake_bin, NotifyEnv::Set(""));
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let path = format!("{}:{}", fake_bin.path.display(), existing.to_string_lossy());
+    let mut command = common::hermetic_devflow(&home);
+    command
+        .args(["resume", "--phase", &phase.to_string()])
+        .arg(root)
+        .current_dir(root)
+        .hermetic_path(path)
+        .env("DEVFLOW_GATE_TIMEOUT_SECS", "30")
+        .env(TEST_MARKER_ENV, root);
+    apply_notify_env(&mut command, NotifyEnv::Unset);
+    let resumed = command.output().expect("run resume");
+    let (code, line) = common::follow_to_a_stop(&home, root, &phase.to_string(), resumed, None);
+    assert_eq!(code, 0, "{line}");
+    assert!(
+        line.starts_with(&format!("phase {phase}: waiting at its plan gate — ")),
+        "{line}"
+    );
+    wait_for_notify_fired_count(root, 3);
 
-    assert_eq!(persisted_cmd(root, phase), None);
+    assert!(!sentinel.exists(), "the resumed run must run no hook");
 }
 
+/// The empty edge (#321): a state file from an earlier binary loads whether its
+/// `gate_notify_cmd` is absent, null or a command; resume proceeds to the run's
+/// Code gate, and the command never runs.
 #[test]
-fn advance_gate_runs_the_persisted_command_when_the_variable_is_unset() {
+fn an_old_state_file_with_a_notify_command_still_loads() {
+    let sentinel_dir = tempfile::tempdir().unwrap();
+    let sentinel = sentinel_dir.path().join("fired");
+    let cmd = format!("touch {}", sentinel.display());
+    for saved in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::Value::String(cmd.clone())),
+    ] {
+        let home = common::HermeticHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(99);
+        init_advance_repo(root, phase);
+        save_stopped_at_code(root, phase, None);
+        let path = devflow_core::workflow::state_path(root, phase);
+        let mut state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(state.get("gate_notify_cmd").is_none(), "{state}");
+        if let Some(value) = saved.clone() {
+            state["gate_notify_cmd"] = value;
+        }
+        fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+
+        let _runner = resume_parked(&home, root, phase, NotifyEnv::Unset);
+        wait_for_notify_fired(root);
+
+        assert!(
+            !sentinel.exists(),
+            "a state file with gate_notify_cmd {saved:?} must run no command"
+        );
+    }
+}
+
+/// D-12 (#321): a command in the state file is never run. The runner `resume`
+/// launched with the variable unset reaches its Code gate (`gate_fired` and,
+/// after the hook step, `notify_fired` are recorded), and the state's
+/// marker-writing command has not run.
+#[test]
+fn a_command_in_the_state_file_is_never_run_when_the_variable_is_unset() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -320,50 +446,52 @@ fn advance_gate_runs_the_persisted_command_when_the_variable_is_unset() {
     let _runner = resume_to_a_parked_runner(&home, root, phase, Some(&cmd), NotifyEnv::Unset);
     wait_for_notify_fired(root);
 
-    assert!(sentinel.exists(), "the persisted notify command must run");
-    assert_eq!(
-        persisted_cmd(root, phase).as_deref(),
-        Some(cmd.as_str()),
-        "unset keeps the command"
+    assert!(
+        events_named(root, "gate_fired") > 0,
+        "the gate must have opened"
+    );
+    assert!(
+        !sentinel.exists(),
+        "a notify command read from the state file must never run"
     );
 }
 
+/// Control for the test above, and the ordering edge (#321): with the variable
+/// set in the runner's environment and a command also in the state file, the
+/// gate runs the variable's command and only that.
 #[test]
-fn advance_gate_prefers_a_set_variable_over_the_persisted_command() {
+fn a_set_variable_is_the_command_the_gate_runs() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let phase = PhaseId::new(95);
     init_advance_repo(root, phase);
     let sentinel_dir = tempfile::tempdir().unwrap();
-    let persisted = sentinel_dir.path().join("persisted");
-    let overriding = sentinel_dir.path().join("override");
-    let persisted_hook = format!("touch {}", persisted.display());
-    let override_cmd = format!("touch {}", overriding.display());
+    let from_state = sentinel_dir.path().join("from-state");
+    let from_env = sentinel_dir.path().join("from-env");
+    let state_cmd = format!("touch {}", from_state.display());
+    let env_cmd = format!("touch {}", from_env.display());
 
     let _runner = resume_to_a_parked_runner(
         &home,
         root,
         phase,
-        Some(&persisted_hook),
-        NotifyEnv::Set(&override_cmd),
+        Some(&state_cmd),
+        NotifyEnv::Set(&env_cmd),
     );
     wait_for_notify_fired(root);
 
-    assert!(overriding.exists(), "the set variable must run");
-    assert_eq!(
-        persisted_cmd(root, phase).as_deref(),
-        Some(override_cmd.as_str()),
-        "a set variable replaces the persisted command"
-    );
+    assert!(from_env.exists(), "the variable's command must run");
     assert!(
-        !persisted.exists(),
-        "the persisted command must not also run"
+        !from_state.exists(),
+        "the state file's command must not also run"
     );
 }
 
+/// The adjacency edge (#321): an empty variable runs nothing, the same as unset,
+/// with a command in the state file.
 #[test]
-fn advance_gate_with_an_empty_variable_skips_the_persisted_command() {
+fn an_empty_variable_runs_no_hook() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -377,14 +505,10 @@ fn advance_gate_with_an_empty_variable_skips_the_persisted_command() {
     wait_for_notify_fired(root);
 
     assert!(
-        !sentinel.exists(),
-        "an empty DEVFLOW_GATE_NOTIFY_CMD must disable the persisted command"
+        events_named(root, "gate_fired") > 0,
+        "the gate must have opened"
     );
-    assert_eq!(
-        persisted_cmd(root, phase),
-        None,
-        "an empty variable clears the command"
-    );
+    assert!(!sentinel.exists(), "an empty variable must run no hook");
 }
 
 /// The shared `devflow resume` fixture: a run saved in `mode` with
@@ -436,50 +560,28 @@ fn with_spawned_resume<T>(
     observe(root, phase, &mut resume)
 }
 
-/// CR-03 (49-REVIEW.md): `devflow resume` applies the variable to the run's
-/// persisted command, so a command exported (or emptied) after `start`
-/// reaches the chain it launches.
-fn resume_with(notify: NotifyEnv<'_>) -> Option<String> {
-    with_spawned_resume(Mode::Auto, notify, |root, phase, resume| {
-        let waited = Instant::now();
-        loop {
-            let saved = persisted_cmd(root, phase);
-            if saved.as_deref() != Some("old") {
-                return saved;
-            }
-            if let Some(status) = resume.0.try_wait().expect("poll resume") {
-                // The save may land just before the exit; read once more.
-                let saved = persisted_cmd(root, phase);
-                if saved.as_deref() != Some("old") {
-                    return saved;
-                }
-                panic!("resume exited ({status:?}) without updating the persisted command");
-            }
-            assert!(
-                waited.elapsed() < Duration::from_secs(20),
-                "timed out waiting for resume to update the persisted command"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    })
-}
-
 /// The `stage_launched` events in the run's event log (none when the log does
 /// not exist yet).
 fn stage_launched_events(root: &Path) -> usize {
+    events_named(root, "stage_launched")
+}
+
+/// The events named `name` in the run's event log (none when the log does not
+/// exist yet).
+fn events_named(root: &Path, name: &str) -> usize {
     let events = root.join(".devflow").join("events.jsonl");
     let Ok(text) = fs::read_to_string(&events) else {
         return 0;
     };
     text.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|line| line["event"] == "stage_launched")
+        .filter(|line| line["event"] == name)
         .count()
 }
 
 /// Waits (bounded, 20 s) for the first `stage_launched` event. The runner
-/// `resume` launched emits it when it starts the stage, after `resume` has passed
-/// `commit_notify_env` and returned (D-11), so a read after this returns sees
+/// `resume` launched emits it when it starts the stage, after `resume` has made
+/// its last commit before the launch (D-11), so a read after this returns sees
 /// whatever `resume` saved. A `resume` that exits non-zero, or an event that never
 /// appears, panics with the event log.
 fn wait_for_first_stage_launched(root: &Path, resume: &mut ParkedChild) {
@@ -516,32 +618,15 @@ fn saved_after_first_stage_launched(notify: NotifyEnv<'_>) -> Option<String> {
     })
 }
 
+/// D-12 (#321): `resume` with the variable set writes nothing into the run's
+/// saved notify command.
 #[test]
-fn resume_replaces_the_persisted_command_with_a_set_variable() {
-    assert_eq!(resume_with(NotifyEnv::Set("new")).as_deref(), Some("new"));
-}
-
-#[test]
-fn resume_with_an_empty_variable_clears_the_persisted_command() {
-    assert_eq!(resume_with(NotifyEnv::Set("")), None);
-}
-
-/// 49-REVIEW.md WR-13: the arm a scheduled rate-limit resume takes. With the
-/// variable unset, `resume` keeps the run's saved command.
-#[test]
-fn resume_with_the_variable_unset_keeps_the_saved_command() {
+fn resume_with_a_set_variable_leaves_the_saved_command_unchanged() {
     assert_eq!(
-        saved_after_first_stage_launched(NotifyEnv::Unset).as_deref(),
+        saved_after_first_stage_launched(NotifyEnv::Set("new")).as_deref(),
         Some("old"),
-        "resume with DEVFLOW_GATE_NOTIFY_CMD unset must keep the saved notify command"
+        "resume must not save DEVFLOW_GATE_NOTIFY_CMD into the state file"
     );
-}
-
-/// Control for the waiter above: the same waiter sees an empty variable's
-/// clear, so it reads after `resume`'s save rather than before it.
-#[test]
-fn resume_with_an_empty_variable_is_seen_cleared_by_the_post_commit_waiter() {
-    assert_eq!(saved_after_first_stage_launched(NotifyEnv::Set("")), None);
 }
 
 /// Set on every spawned `start` to the fixture root, so the processes that
@@ -602,14 +687,14 @@ fn agent_environment_after_plan_gate(
         .arg(root)
         .output()
         .expect("run gate approve");
-    // A fast waiter can consume the answer and close its gate before the writer's re-check,
-    // which reports a closed gate for an applied answer (backlog 999.177). The launch below
-    // decides whether it was applied.
+    // Rule case 2 (#376): the approve follows its run, whose agent sleeps, so it exits 75
+    // with the still-running line. A fast waiter can consume the answer and close its
+    // gate before the writer's re-check, which reports a closed gate for an applied
+    // answer (backlog 999.177). The launch below decides whether it was applied.
     let approve_stderr = String::from_utf8_lossy(&approve.stderr);
-    assert!(
-        approve.status.success() || approve_stderr.contains("published after that gate closed"),
-        "approve failed: {approve_stderr}"
-    );
+    if !approve_stderr.contains("published after that gate closed") {
+        common::the_still_running_line(&approve, &phase.to_string());
+    }
     let marker = root.to_string_lossy().into_owned();
     let _reaper = MarkedReaper(marker.clone());
     let agent = fake_bin.path.join(agent).to_string_lossy().into_owned();

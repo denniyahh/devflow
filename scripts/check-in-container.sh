@@ -24,7 +24,8 @@ if ! command -v git >/dev/null 2>&1; then
         /app/github-desktop/resources/app/git/bin/git \
         /app/lib/desktop/resources/app/git/bin/git; do
         if [ -x "$git_candidate" ]; then
-            export PATH="$(dirname "$git_candidate"):$PATH"
+            git_bin_dir="$(dirname "$git_candidate")"
+            export PATH="$git_bin_dir:$PATH"
             break
         fi
     done
@@ -83,8 +84,31 @@ fi
 CACHE_SUFFIX="$(printf '%s' "$REPO_ROOT" | sha256sum | cut -c1-12)"
 TARGET_VOLUME="devflow-ci-target-${CACHE_SUFFIX}"
 REGISTRY_VOLUME="devflow-ci-registry-${CACHE_SUFFIX}"
-"${DOCKER[@]}" volume create "$TARGET_VOLUME" >/dev/null
-"${DOCKER[@]}" volume create "$REGISTRY_VOLUME" >/dev/null
+"${DOCKER[@]}" volume create --label "devflow.repo_root=${REPO_ROOT}" "$TARGET_VOLUME" >/dev/null
+"${DOCKER[@]}" volume create --label "devflow.repo_root=${REPO_ROOT}" "$REGISTRY_VOLUME" >/dev/null
+
+# Best-effort cleanup of devflow-ci-* volumes whose worktree/checkout directory
+# no longer exists on disk. Scoped strictly to volumes carrying our own
+# `devflow.repo_root` label, so other clones' live volumes and unrelated Docker
+# volumes are never touched.
+prune_orphaned_volumes() {
+    local pruned=0 vol_name vol_repo
+    while IFS=$'\t' read -r vol_name vol_repo; do
+        case "$vol_name" in
+            devflow-ci-target-*|devflow-ci-registry-*) ;;
+            *) continue ;;
+        esac
+        if [ -n "$vol_repo" ] && [ ! -d "$vol_repo" ]; then
+            if "${DOCKER[@]}" volume rm "$vol_name" >/dev/null 2>&1; then
+                pruned=$((pruned + 1))
+            fi
+        fi
+    done < <("${DOCKER[@]}" volume ls --filter "label=devflow.repo_root" \
+        --format '{{.Name}}\t{{.Label "devflow.repo_root"}}' 2>/dev/null || true)
+    if [ "$pruned" -gt 0 ]; then
+        echo "==> pruned ${pruned} orphaned devflow-ci-* Docker volume(s)"
+    fi
+}
 
 # CPU pinning: match the pin CI applies so test-thread interleaving is
 # comparable. This is NOT the runner's core count — denniyahh/devflow is
@@ -106,6 +130,7 @@ REGISTRY_VOLUME="devflow-ci-registry-${CACHE_SUFFIX}"
 # C-06). The helper sets an argv PREFIX rather than running the command,
 # because the value is needed inside the `docker run` below where a host-shell
 # function does not exist.
+# shellcheck source=scripts/lib/ci-cpus.sh disable=SC1091
 . scripts/lib/ci-cpus.sh
 cpu_pin_prefix
 
@@ -166,6 +191,8 @@ if command -v flock >/dev/null 2>&1; then
     fi
     printf 'pid=%s repo=%s started=%s\n' "$$" "$REPO_ROOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$LOCK_FILE"
 fi
+
+prune_orphaned_volumes || true
 
 exec "${DOCKER[@]}" run --rm -t \
     "${GITDIR_MOUNT[@]}" \
