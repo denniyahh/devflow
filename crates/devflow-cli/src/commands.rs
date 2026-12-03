@@ -364,12 +364,6 @@ pub(crate) fn start(
         fresh_state_carrying_phase_failures(&mut *out, project_root, phase, agent, mode);
     state.stop_until = until;
     state.reviews_pass = reviews;
-    // Persist the operator's gate notify hook for the processes that outlive
-    // this one (monitor chain, rate-limit resume), on the same "before
-    // `create_run_state`" idiom. Captured here rather than in `State::new`
-    // so constructing a state never reads the environment (49-REVIEW.md
-    // WR-01); `resume` and `advance` apply the same rule (CR-03).
-    state.gate_notify_cmd = devflow_core::gates::apply_notify_env(state.gate_notify_cmd.take());
 
     // R-3: `devflow.toml`'s `fallback_agent` key, combined with the flag: the
     // flag wins when given, the key applies when it is absent. Resolved

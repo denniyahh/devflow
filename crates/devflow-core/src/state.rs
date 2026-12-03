@@ -262,7 +262,10 @@ pub struct State {
     /// from earlier binaries load; DevFlow never runs it (#321, D-12): a
     /// file in the repository must not supply a shell command. The hook
     /// command comes only from `DEVFLOW_GATE_NOTIFY_CMD` in the runner's own
-    /// environment. Pinned by
+    /// environment. DevFlow never sets the field: `start`, `resume` and
+    /// `advance` write nothing into it. A value already in a loaded state file
+    /// is carried when DevFlow rewrites that state, and it is never run.
+    /// Pinned by
     /// `a_command_in_the_state_file_is_never_run_when_the_variable_is_unset`
     /// and `a_notify_command_in_the_state_file_is_never_run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

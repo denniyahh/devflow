@@ -1054,18 +1054,6 @@ pub(crate) fn record_relaunch_note(
     commit(state, |s| s.relaunch_note = Some(note))
 }
 
-/// CR-03 (49-REVIEW.md): commit the notify command this process's environment
-/// resolves to, where `resume` and the runner's advance read it, so it reaches the
-/// chain they launch whatever they do next. With no change, nothing is written: a
-/// runner whose unit carries no variable keeps the persisted command.
-fn commit_notify_env(state: &mut State) -> Result<(), CliError> {
-    let resolved = devflow_core::gates::apply_notify_env(state.gate_notify_cmd.clone());
-    if resolved == state.gate_notify_cmd {
-        return Ok(());
-    }
-    commit(state, |s| s.gate_notify_cmd = resolved)
-}
-
 /// An advance safe point (50-13, R-2): when a stop has been requested
 /// ([`stop_requested_at_safe_point`]), record the stop in `state` and return `true`, so
 /// the caller returns at once without launching anything (a supervisor's `finish` answers
@@ -2781,8 +2769,8 @@ fn resume_loaded(
     if let Some((from, to)) = advance {
         crate::pipeline_gate::enter_stage(&mut judged, from, to);
     }
-    // D-01, D-02, D-03: every fallback check runs here, BEFORE `commit_notify_env`
-    // below, so a refused resume commits nothing at all (review B-3).
+    // D-01, D-02, D-03: every fallback check runs here, BEFORE any commit below, so a
+    // refused resume commits nothing at all (review B-3).
     refuse_fallback_for_resume(&judged, agent, fallback_agent)?;
     refuse_recorded_canary_for_resume(&judged, agent)?;
     let handoff_to = agent.filter(|requested| *requested != state.agent);
@@ -2794,9 +2782,6 @@ fn resume_loaded(
             return Err(resume_handoff_refused(requested, judged.stage, refusal));
         }
     }
-    // CR-03 (49-REVIEW.md): an exported (or emptied) notify command reaches
-    // the chain this resume launches through the state file.
-    commit_notify_env(&mut state)?;
     if let Some((from, to)) = advance {
         // The cap is spent only by the advance its own halt asked for, so a later plain
         // resume after a raced handoff refusal below cannot re-halt on it. A pause halt
@@ -3165,10 +3150,6 @@ pub(crate) fn advance_with(
             state.stop_reason.as_deref().unwrap_or("no reason recorded")
         )));
     }
-    // CR-03 (49-REVIEW.md): an advance whose environment sets the notify variable
-    // updates the run's notify command; with none set it keeps the persisted one.
-    commit_notify_env(&mut state)?;
-
     match stage {
         Some(expected) if expected != state.stage => {
             events::emit(
