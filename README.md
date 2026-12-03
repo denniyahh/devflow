@@ -69,7 +69,7 @@ devflow gate approve 3 --note "lgtm"
 devflow stop --phase 3
 ```
 
-Each run is a systemd user unit named from the project and the phase: `start` and `resume` launch it and return once it is ready, and the run keeps going after the shell exits. With lingering off (`loginctl enable-linger` turns it on) the run ends at logout, and on a host without a systemd user manager `start` refuses to launch. See [OPERATIONS.md](OPERATIONS.md#run-shape).
+Each run is a systemd user unit named from the project and the phase: `start` and `resume` launch it, then wait up to 8 s for the run's next stop (the bound covers that wait, not the launch) and exit 0, 1 or 75 like `devflow wait`, printing that one line; the run keeps going after the shell exits. With lingering off (`loginctl enable-linger` turns it on) the run ends at logout, and on a host without a systemd user manager `start` refuses to launch. See [OPERATIONS.md](OPERATIONS.md#run-shape).
 
 ## Pipeline
 
@@ -122,7 +122,7 @@ Rate-limit detection: if an agent's stdout contains rate-limit messages (429), D
 
 | Command | Description |
 |---|---|
-| `devflow start --phase N --agent X [--mode auto\|supervise] [--no-worktree]` | Begin a phase: branch/worktree → launch the run as a user unit → return once it is ready |
+| `devflow start --phase N --agent X [--mode auto\|supervise] [--no-worktree]` | Begin a phase: branch/worktree → launch the run as a user unit → wait up to 8 s for its next stop (the bound covers the wait, not the launch) and exit 0, 1 or 75 like `devflow wait`, printing that one line |
 | `devflow status` | Show current stage, phase, agent, PID, age |
 | `devflow gate list` | List gates awaiting a response |
 | `devflow gate approve\|reject <phase> [--stage STAGE] [--note "..."] [--gate-id ID]` | Answer a human gate — the pause points where the workflow waits for approval |
