@@ -16349,12 +16349,19 @@ mod tests {
             let output =
                 crate::test_support::run_hermetic_test_in_child(NAME, path_dir.path(), &[]);
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
-            let printed = String::from_utf8_lossy(&output.stdout);
+            // D-04: a start that launches writes its pre-follow lines to stderr, so its
+            // stdout is left to the follow's one line.
+            let line = "fallback agent: claude takes over the Code stage once if codex is \
+                        rate-limited";
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                printed.contains(
-                    "fallback agent: claude takes over the Code stage once if codex is rate-limited"
-                ),
-                "start names the fallback and the primary: {printed}"
+                stderr.contains(line),
+                "start names the fallback and the primary on stderr: {stderr}"
+            );
+            assert!(
+                !stdout.contains(line),
+                "a start that launches keeps the fallback line off stdout: {stdout}"
             );
             return;
         }
@@ -16381,6 +16388,215 @@ mod tests {
             crate::service::double::launched_units().len(),
             1,
             "the run launched"
+        );
+    }
+
+    /// D-04 as confirmed by operator decision 4, R3-C5: a dry run does not follow, so the
+    /// fallback line and the devflow.toml note stay on stdout beside the dry-run report,
+    /// and stderr holds neither. Runs in a child with libtest's capture off, so the
+    /// report's `println!` lines reach the child's stdout.
+    #[test]
+    fn a_fallback_dry_run_keeps_its_notices_on_stdout() {
+        const NAME: &str = "commands::tests::a_fallback_dry_run_keeps_its_notices_on_stdout";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let path_dir = crate::test_support::go_waiting_agent_dir("codex");
+            crate::test_support::add_agent_stub(path_dir.path(), "claude");
+            let output = crate::test_support::run_hermetic_test_in_child(
+                NAME,
+                path_dir.path(),
+                &[("RUST_TEST_NOCAPTURE", std::ffi::OsStr::new("1"))],
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+            // The capture is off, so the test's output sits between `test NAME ...` and
+            // its `ok`: assert the run piecewise instead of on one `... ok` line.
+            assert!(output.status.success(), "the child failed{context}");
+            assert!(
+                stdout.contains(&format!("test {NAME} ...")),
+                "the child did not run {NAME}{context}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "not exactly one test passed{context}"
+            );
+            assert!(
+                stdout.contains("filtered out"),
+                "no test was filtered out{context}"
+            );
+            let fallback_line =
+                "fallback agent: claude takes over the Code stage once if codex is rate-limited";
+            let note = "note: fallback agent claude set by devflow.toml (fallback_agent)";
+            let report = "not checked by the dry run:";
+            for line in [fallback_line, note, report] {
+                assert!(stdout.contains(line), "`{line}` is not on stdout{context}");
+            }
+            for line in [fallback_line, note] {
+                assert!(!stderr.contains(line), "`{line}` is on stderr{context}");
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5143);
+        init_start_repo(root, phase);
+        std::fs::write(root.join("devflow.toml"), "fallback_agent = \"claude\"\n").unwrap();
+
+        start(
+            root,
+            phase,
+            AgentKind::Codex,
+            Mode::Supervise,
+            false,
+            true,
+            None,
+            false,
+            FallbackSource::FlagOrConfig(None),
+            false,
+        )
+        .expect("the dry run succeeds");
+        assert!(
+            workflow::load_state(root, phase).is_err(),
+            "a dry run writes no run state"
+        );
+    }
+
+    /// The `//` comments of `source` removed, line by line. A `//` inside a string
+    /// literal (an even count of unescaped quotes before it on the line ends one) stays.
+    fn strip_line_comments(source: &str) -> String {
+        let mut stripped = String::with_capacity(source.len());
+        for line in source.lines() {
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut cut = line.len();
+            let bytes = line.as_bytes();
+            for (index, &byte) in bytes.iter().enumerate() {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = in_string;
+                } else if byte == b'"' {
+                    in_string = !in_string;
+                } else if !in_string && byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+                    cut = index;
+                    break;
+                }
+            }
+            stripped.push_str(&line[..cut]);
+            stripped.push('\n');
+        }
+        stripped
+    }
+
+    /// The body of the first function whose definition contains `signature` (for
+    /// example `fn start(`) in comment-stripped `source`, from its opening brace to the
+    /// matching close, or `None` when no such function exists.
+    fn function_body<'a>(source: &'a str, signature: &str) -> Option<&'a str> {
+        let at = source.find(signature)?;
+        let open = at + source[at..].find('{')?;
+        let mut depth = 0usize;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&source[open..=open + offset]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether `body` names `pattern` where the character before it cannot extend an
+    /// identifier, so `println!(` is not found inside `eprintln!(`.
+    fn names_writer(body: &str, pattern: &str) -> bool {
+        body.match_indices(pattern).any(|(at, _)| {
+            body[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !(before.is_alphanumeric() || before == '_'))
+        })
+    }
+
+    /// The stdout writers `patterns` names in the body of `signature` in `source`, one
+    /// finding each, or a finding that the function is missing.
+    fn stdout_writer_findings(source: &str, signature: &str, patterns: &[&str]) -> Vec<String> {
+        let stripped = strip_line_comments(source);
+        let Some(body) = function_body(&stripped, signature) else {
+            return vec![format!("`{signature}` was not found")];
+        };
+        patterns
+            .iter()
+            .filter(|pattern| names_writer(body, pattern))
+            .map(|pattern| format!("`{signature}` writes to stdout through `{pattern}`"))
+            .collect()
+    }
+
+    /// D-04 as confirmed by operator decision 4, R3-C5: nothing `start` writes before
+    /// its follow reaches stdout. `start` names stdout only through `pre_follow_out`,
+    /// which a dry run uses; the stream tests above pin both of its directions.
+    #[test]
+    fn start_writes_no_stdout_line_before_its_follow() {
+        const PRINTLN: &str = "println!(";
+        const STDOUT: &str = "stdout()";
+        let commands = include_str!("commands.rs");
+        let preflight = include_str!("preflight.rs");
+        let pipeline_launch = include_str!("pipeline_launch.rs");
+        let staleness = include_str!("staleness.rs");
+        let scans: [(&str, &str, &[&str]); 7] = [
+            (commands, "fn start(", &[PRINTLN]),
+            (commands, "fn start_reserved(", &[PRINTLN, STDOUT]),
+            (
+                commands,
+                "fn fresh_state_carrying_phase_failures(",
+                &[PRINTLN, STDOUT],
+            ),
+            (
+                pipeline_launch,
+                "fn repair_leaked_auto_chain_flag(",
+                &[PRINTLN, STDOUT],
+            ),
+            (preflight, "fn print_fallback_notice_to(", &[STDOUT]),
+            (preflight, "fn ensure_base_ref_current(", &[STDOUT]),
+            (staleness, "fn enforce_build_staleness(", &[STDOUT]),
+        ];
+        let findings: Vec<String> = scans
+            .iter()
+            .flat_map(|(source, signature, patterns)| {
+                stdout_writer_findings(source, signature, patterns)
+            })
+            .collect();
+        assert!(
+            findings.is_empty(),
+            "start writes to stdout before its follow:\n{}",
+            findings.join("\n")
+        );
+    }
+
+    /// Negative controls for the scan above: a planted `println!(` and a planted
+    /// `std::io::stdout()` are reported; both in `//` comments, beside an `eprintln!(`,
+    /// are not.
+    #[test]
+    fn the_stdout_scan_reports_a_planted_writer() {
+        let patterns: &[&str] = &["println!(", "stdout()"];
+        let planted_println = "fn planted() {\n    println!(\"x\");\n}\n";
+        assert_eq!(
+            stdout_writer_findings(planted_println, "fn planted(", patterns),
+            vec!["`fn planted(` writes to stdout through `println!(`".to_string()]
+        );
+        let planted_stdout = "fn planted() {\n    let _ = writeln!(std::io::stdout(), \"x\");\n}\n";
+        assert_eq!(
+            stdout_writer_findings(planted_stdout, "fn planted(", patterns),
+            vec!["`fn planted(` writes to stdout through `stdout()`".to_string()]
+        );
+        let commented = "fn planted() {\n    // println!(\"x\");\n    eprintln!(\"y\"); \
+                         // std::io::stdout()\n}\n";
+        assert_eq!(
+            stdout_writer_findings(commented, "fn planted(", patterns),
+            Vec::<String>::new()
         );
     }
 
