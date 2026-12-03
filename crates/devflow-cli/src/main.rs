@@ -53,6 +53,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Begin the workflow for a phase: Plan → Code → Validate.
+    ///
+    /// It launches the run, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the launch) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line.
     Start {
         /// Phase number to work on.
         #[arg(long)]
@@ -169,6 +173,10 @@ enum Command {
     /// relaunches its saved stage — it does NOT create a new branch/worktree
     /// or reset the workflow to Plan (review consensus #5); agent and mode
     /// come from the saved state.
+    ///
+    /// It relaunches the run, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the launch) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line.
     Resume {
         /// Phase to resume.
         #[arg(long)]
@@ -378,6 +386,10 @@ enum GateCmd {
         project: PathBuf,
     },
     /// Approve an open gate — the workflow advances.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line; the gate it answered is never reported back as the stop.
     Approve {
         /// Phase whose gate to approve.
         phase: PhaseId,
@@ -398,6 +410,10 @@ enum GateCmd {
     },
     /// Reject an open gate — the stage is fixed and relaunched. A rejection
     /// never ends the run, whatever its note says: use `gate abort` for that.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line; the gate it answered is never reported back as the stop.
     Reject {
         /// Phase whose gate to reject.
         phase: PhaseId,
@@ -438,6 +454,10 @@ enum GateCmd {
     /// Answer a question gate with one of the options it offers, or with free
     /// text. Approve and reject are refused on a question gate; abort still
     /// ends the run.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing that one line; the gate it answered is never reported back as the stop.
     #[command(group(
         clap::ArgGroup::new("choice")
             .required(true)
@@ -699,30 +719,30 @@ fn run() -> Result<(), CliError> {
                 note,
                 gate_id,
                 project,
-            } => gate_respond(
-                &project_root(project)?,
-                phase,
-                stage,
-                GateAnswerKind::Approve,
-                note,
-                gate_id,
-            )
-            .map(|_| ()),
+            } => {
+                let root = project_root(project)?;
+                let follow =
+                    gate_respond(&root, phase, stage, GateAnswerKind::Approve, note, gate_id)?;
+                follow_and_exit(&root, phase, follow)
+            }
             GateCmd::Reject {
                 phase,
                 stage,
                 note,
                 gate_id,
                 project,
-            } => gate_respond(
-                &project_root(project)?,
-                phase,
-                stage,
-                GateAnswerKind::Reject,
-                Some(note),
-                gate_id,
-            )
-            .map(|_| ()),
+            } => {
+                let root = project_root(project)?;
+                let follow = gate_respond(
+                    &root,
+                    phase,
+                    stage,
+                    GateAnswerKind::Reject,
+                    Some(note),
+                    gate_id,
+                )?;
+                follow_and_exit(&root, phase, follow)
+            }
             GateCmd::Abort {
                 phase,
                 stage,
@@ -745,14 +765,17 @@ fn run() -> Result<(), CliError> {
                 option,
                 text,
                 project,
-            } => commands::gate_answer(
-                &project_root(project)?,
-                phase,
-                stage,
-                &gate_id,
-                &answer_choice(option, text)?,
-            )
-            .map(|_| ()),
+            } => {
+                let root = project_root(project)?;
+                let follow = commands::gate_answer(
+                    &root,
+                    phase,
+                    stage,
+                    &gate_id,
+                    &answer_choice(option, text)?,
+                )?;
+                follow_and_exit(&root, phase, follow)
+            }
             GateCmd::Show {
                 phase,
                 stage,

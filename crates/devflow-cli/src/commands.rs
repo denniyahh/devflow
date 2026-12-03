@@ -4287,6 +4287,11 @@ impl GateAnswerKind {
 /// stage's open gate in this command's one [`Gates::list_open`] read. The id is
 /// fixed here and only re-checked afterwards, so a decision about one gate cannot
 /// land on the next (D-04).
+///
+/// #376 (D-09, D-04): an approval or rejection prints nothing and returns the follow of
+/// the run's launch from a cursor taken before the answer, naming the gate it answered,
+/// so that gate is never reported back as the stop. An abort prints its report and
+/// follows nothing.
 pub(crate) fn gate_respond(
     project_root: &Path,
     phase: PhaseId,
@@ -4295,15 +4300,42 @@ pub(crate) fn gate_respond(
     note: Option<String>,
     observed_gate_id: Option<String>,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
-    let report = gate_respond_report(project_root, phase, stage, kind, note, observed_gate_id)?;
-    print!("{report}");
-    Ok(None)
+    let (cursor, launch) = follow_start(project_root, phase);
+    let (report, answered) = gate_respond_answered_by(
+        project_root,
+        phase,
+        stage,
+        kind,
+        note,
+        observed_gate_id,
+        answerer(),
+    )?;
+    if kind == GateAnswerKind::Abort {
+        print!("{report}");
+        return Ok(None);
+    }
+    Ok(Some(crate::wait::WaitFrom::After {
+        cursor,
+        launch,
+        answered: Some(answered),
+    }))
 }
 
-/// [`gate_respond`]'s work, returning what it prints. An answer the supervisor's
-/// own answer screen would refuse is refused here, before anything is written
-/// (D-10, one refusal predicate); a written answer's report names the route
-/// it runs, from the routers (D-45 rule 2).
+/// Where an answer verb's follow starts (D-05, M2): the event log's end and the run's
+/// current launch, read before the answer is written.
+fn follow_start(project_root: &Path, phase: PhaseId) -> (crate::wait::LogCursor, Option<String>) {
+    let cursor = crate::wait::LogCursor::at_end(project_root);
+    let launch = workflow::load_state(project_root, phase)
+        .ok()
+        .and_then(|state| state.launch_id);
+    (cursor, launch)
+}
+
+/// [`gate_respond`]'s work, returning its report: an abort prints it; an approval or a
+/// rejection follows instead (#376). An answer the supervisor's own answer screen would
+/// refuse is refused here, before anything is written (D-10, one refusal predicate); a
+/// written answer's report names the route it runs, from the routers (D-45 rule 2).
+#[cfg(test)]
 pub(crate) fn gate_respond_report(
     project_root: &Path,
     phase: PhaseId,
@@ -4325,6 +4357,7 @@ pub(crate) fn gate_respond_report(
 
 /// [`gate_respond_report`] answering as `answerer`, the resolver's result: a
 /// refused answerer is returned before anything is written.
+#[cfg(test)]
 fn gate_respond_report_by(
     project_root: &Path,
     phase: PhaseId,
@@ -4334,6 +4367,31 @@ fn gate_respond_report_by(
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
 ) -> Result<String, CliError> {
+    gate_respond_answered_by(
+        project_root,
+        phase,
+        stage,
+        kind,
+        note,
+        observed_gate_id,
+        answerer,
+    )
+    .map(|(report, _)| report)
+}
+
+/// [`gate_respond`]'s work as `answerer`, returning its report and the id of the gate
+/// it answered. An answer the supervisor's own answer screen would refuse is refused
+/// here, before anything is written (D-10); a refused answerer is returned before
+/// anything is written.
+fn gate_respond_answered_by(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Option<Stage>,
+    kind: GateAnswerKind,
+    note: Option<String>,
+    observed_gate_id: Option<String>,
+    answerer: Result<String, CliError>,
+) -> Result<(String, GateId), CliError> {
     // A malformed id is refused before anything is read, so it can never name a
     // path (T-50.1-42).
     let given_gate_id = observed_gate_id.as_deref().map(GateId::parse).transpose()?;
@@ -4417,11 +4475,12 @@ fn gate_respond_report_by(
         report.push_str(&line);
         report.push('\n');
     }
-    Ok(report)
+    Ok((report, observed))
 }
 
 /// Answer the question gate `gate_id` names with `choice`: an offered option or
-/// free text (D-10).
+/// free text (D-10). #376 (D-09, D-04): prints nothing and returns the follow of the
+/// run's launch from a cursor taken before the answer, naming the question's gate.
 pub(crate) fn gate_answer(
     project_root: &Path,
     phase: PhaseId,
@@ -4429,9 +4488,14 @@ pub(crate) fn gate_answer(
     gate_id: &str,
     choice: &QuestionChoice,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
-    let report = gate_answer_report(project_root, phase, stage, gate_id, choice)?;
-    print!("{report}");
-    Ok(None)
+    let answered = GateId::parse(gate_id)?;
+    let (cursor, launch) = follow_start(project_root, phase);
+    gate_answer_report(project_root, phase, stage, gate_id, choice)?;
+    Ok(Some(crate::wait::WaitFrom::After {
+        cursor,
+        launch,
+        answered: Some(answered),
+    }))
 }
 
 /// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
