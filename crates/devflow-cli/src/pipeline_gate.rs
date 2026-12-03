@@ -2307,6 +2307,113 @@ mod tests {
         );
     }
 
+    /// Runs the test `name` in its own child process whose
+    /// `DEVFLOW_GATE_NOTIFY_CMD` is `notify`, removed when `None`, and asserts the
+    /// child ran it and it passed. The variable is set on the child's `Command`
+    /// only, so this process's environment is never changed.
+    fn run_in_a_child(name: &str, notify: Option<&str>) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([name, "--exact", "--test-threads=1"])
+            .env(devflow_core::test_support::CHILD_TEST_ENV, name);
+        match notify {
+            Some(cmd) => command.env(devflow_core::gates::GATE_NOTIFY_CMD_ENV, cmd),
+            None => command.env_remove(devflow_core::gates::GATE_NOTIFY_CMD_ENV),
+        };
+        let output = command.output().unwrap();
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+    }
+
+    /// Opens a Code stage-failure gate for a run saved with `state_cmd` as its
+    /// notify command, approves it, and returns once the gate has resolved, with
+    /// `gate_fired` and `notify_fired` recorded.
+    fn run_a_gate_entry(phase: PhaseId, state_cmd: Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        state.gate_notify_cmd = state_cmd;
+        workflow::save_state(&state).unwrap();
+
+        let root_owned = root.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            run_gate_with_timeout(
+                &root_owned,
+                &mut state,
+                Stage::Code,
+                GateKind::StageFailure,
+                "ctx",
+                30,
+            )
+        });
+        let gate_path = Gates::gate_path(root, phase, Stage::Code);
+        for _ in 0..500 {
+            if gate_path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(gate_path.exists(), "the gate must be written");
+        answer_open_gate(root, phase, Stage::Code, &approval()).unwrap();
+        let action = handle.join().unwrap().expect("the gate resolves");
+
+        assert!(
+            matches!(action, crate::pipeline_outcomes::Answer::Approve(_)),
+            "{action:?}"
+        );
+        assert_eq!(events_named(root, "gate_fired").len(), 1, "the gate fired");
+        assert_eq!(
+            events_named(root, "notify_fired").len(),
+            1,
+            "the hook step ran"
+        );
+    }
+
+    /// D-12 (#321): the gate entry never runs a notify command read from the state
+    /// file. Its own child with the variable removed, so nothing but the state
+    /// could supply a command; the gate fires and the state's marker is absent.
+    #[test]
+    fn a_notify_command_in_the_state_file_is_never_run() {
+        const NAME: &str = "pipeline_gate::tests::a_notify_command_in_the_state_file_is_never_run";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            run_in_a_child(NAME, None);
+            return;
+        }
+        let sentinels = tempfile::tempdir().unwrap();
+        let sentinel = sentinels.path().join("state-command-fired");
+
+        run_a_gate_entry(
+            PhaseId::new(5191),
+            Some(format!("touch {}", sentinel.display())),
+        );
+
+        assert!(
+            !sentinel.exists(),
+            "a notify command read from the state file must never run"
+        );
+    }
+
+    /// Control for the test above: the command in the runner's own environment,
+    /// set by the parent on its child, is the one the gate entry runs.
+    #[test]
+    fn the_notify_command_in_the_runners_environment_is_run() {
+        const NAME: &str =
+            "pipeline_gate::tests::the_notify_command_in_the_runners_environment_is_run";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let sentinels = tempfile::tempdir().unwrap();
+            let sentinel = sentinels.path().join("env-command-fired");
+            run_in_a_child(NAME, Some(&format!("touch {}", sentinel.display())));
+            assert!(
+                sentinel.exists(),
+                "the environment's notify command must run"
+            );
+            return;
+        }
+
+        run_a_gate_entry(PhaseId::new(5193), None);
+    }
+
     /// IN-10 (49-REVIEW.md), reproduced against the gate entry: a state file left
     /// unparseable after the advance loaded its copy is neither rewritten with that
     /// copy nor passed over in silence. The gate reports the unloadable state, its
