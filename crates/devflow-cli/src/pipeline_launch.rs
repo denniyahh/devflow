@@ -3017,7 +3017,7 @@ fn resume_loaded(
 ///
 /// A reviews resume (`resume --reviews`, D-04) never advances: it reruns the halted
 /// Plan as a reviews pass, so it is `None` too.
-fn resume_advance(state: &State, reviews: bool) -> Option<(Stage, Stage)> {
+pub(crate) fn resume_advance(state: &State, reviews: bool) -> Option<(Stage, Stage)> {
     if reviews {
         return None;
     }
