@@ -232,12 +232,10 @@ fn gone(pid: libc::pid_t) -> bool {
 /// with `body`; the hermetic fake is kept beside it as `systemctl.hermetic`, which
 /// [`delegate`] execs (R3-M7).
 fn replace_systemctl(home: &common::HermeticHome, body: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
     let service_bin = home.service_bin();
     let fake = service_bin.join("systemctl");
     std::fs::rename(&fake, service_bin.join("systemctl.hermetic")).unwrap();
-    std::fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    devflow_core::test_support::write_executable(&fake, &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// The line that hands a call to the hermetic fake `systemctl`.
