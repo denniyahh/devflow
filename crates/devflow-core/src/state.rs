@@ -652,6 +652,34 @@ mod tests {
         assert_eq!(back.mode, Mode::Supervise);
     }
 
+    /// #389: the mark is additive. A state file written before it loads with it
+    /// false, a false mark is not written, and a true one round-trips.
+    #[test]
+    fn a_state_file_without_the_validate_reject_mark_loads_with_it_false() {
+        let state = State::new(
+            PhaseId::new(9),
+            AgentKind::Claude,
+            Mode::Supervise,
+            PathBuf::from("/repo"),
+        );
+        let mut old: serde_json::Value = serde_json::to_value(&state).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(
+            !fields.contains_key("validate_reject_quick_pass"),
+            "a false mark is written: {fields:?}"
+        );
+        fields.remove("validate_reject_quick_pass");
+        let loaded: State = serde_json::from_value(old).unwrap();
+        assert!(!loaded.validate_reject_quick_pass);
+
+        let mut marked = state;
+        marked.validate_reject_quick_pass = true;
+        let json = serde_json::to_value(&marked).unwrap();
+        assert_eq!(json["validate_reject_quick_pass"], true);
+        let back: State = serde_json::from_value(json).unwrap();
+        assert!(back.validate_reject_quick_pass);
+    }
+
     #[test]
     fn consecutive_failures_persists_across_advance_calls() {
         let mut state = State::new(

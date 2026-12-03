@@ -589,6 +589,12 @@ pub(crate) fn prepare_loop_back_to_code(
     // so the close targets the right stage's gate files (see CR-01).
     let gate_stage = state.stage;
     let _ = close_gate(project_root, state.phase, gate_stage);
+    #[cfg(test)]
+    if LOOP_BACK_FAILS_BEFORE_COMMIT.get() {
+        return Err(CliError::Message(
+            "test fault: the runner died before the loop-back commit".to_string(),
+        ));
+    }
     commit(state, |s| {
         s.stage = Stage::Code;
         s.gate_pending = false;
@@ -659,6 +665,12 @@ use crate::pipeline_launch::wait_for_gate_response as gate_wait_call;
 
 #[cfg(test)]
 thread_local! {
+    /// Set on a thread to make [`prepare_loop_back_to_code`] fail after it closes
+    /// the gate and before its commit: the runner dying between a route's
+    /// selection and the write that persists it (#389, R3-M6). A release build has
+    /// no such path.
+    pub(crate) static LOOP_BACK_FAILS_BEFORE_COMMIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Set on a waiter thread to make its gate wait hold the state write lock
     /// (V-12's control). See [`gate_wait_call`].
     static WAIT_HOLDS_WRITE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1748,6 +1760,75 @@ mod tests {
         assert!(
             !state.reviews_pass,
             "the --until plan halt left the reviews pass set: {state:?}"
+        );
+    }
+
+    /// #389: a Validate-gate reject's mark lives through its move to Validate and
+    /// ends with any entry into Plan, or into Code from a stage other than Validate.
+    #[test]
+    fn entering_plan_or_code_from_elsewhere_clears_the_mark() {
+        for (from, to, kept) in [
+            (Stage::Validate, Stage::Plan, false),
+            (Stage::Plan, Stage::Code, false),
+            (Stage::Validate, Stage::Code, true),
+            (Stage::Code, Stage::Validate, true),
+        ] {
+            let mut state = State::new(
+                PhaseId::new(5496),
+                AgentKind::Claude,
+                Mode::Supervise,
+                std::path::PathBuf::from("/nonexistent"),
+            );
+            state.stage = from;
+            state.validate_reject_quick_pass = true;
+
+            enter_stage(&mut state, from, to);
+
+            assert_eq!(
+                state.validate_reject_quick_pass, kept,
+                "{from} -> {to}: the mark is kept only into Validate, or into Code from Validate"
+            );
+        }
+    }
+
+    /// #389: a pause halt at the move to Validate keeps the mark, and so does the
+    /// resume's entry into Validate.
+    #[test]
+    fn a_halt_and_resume_into_validate_keep_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+
+        let phase = PhaseId::new(5497);
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.pause_requested = true;
+        state.validate_reject_quick_pass = true;
+        workflow::save_state(&state).unwrap();
+
+        transition(root, &mut state, Stage::Validate).unwrap();
+
+        let mut state = workflow::load_state(root, phase).unwrap();
+        assert!(
+            pause_fired(&state) && state.stage == Stage::Code,
+            "premise: the move to Validate halts on the pause: {state:?}"
+        );
+        assert!(
+            state.validate_reject_quick_pass,
+            "the halt lost the mark: {state:?}"
+        );
+        let (from, to) = crate::pipeline_launch::resume_advance(&state, false)
+            .expect("premise: the resume advances past the pause halt");
+        enter_stage(&mut state, from, to);
+        assert_eq!(state.stage, Stage::Validate, "premise: {state:?}");
+        assert!(
+            state.validate_reject_quick_pass,
+            "the resume's entry into Validate lost the mark: {state:?}"
         );
     }
 
