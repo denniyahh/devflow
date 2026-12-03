@@ -1616,7 +1616,8 @@ fn emit_verification_read(
 /// with a build installed to a separate root while the gate waits, then answer
 /// with `devflow gate reject N --stage validate --gate-id <this gate's id> --note
 /// "<sign-offs done and results>"`, which runs `/gsd-quick` with the note and
-/// Validate again. The context is written before the gate's id exists, so it
+/// Validate again; if GSD then reads `stale`, the re-verify pass runs before the
+/// gate opens (#389). The context is written before the gate's id exists, so it
 /// holds a slot and names `devflow wait` and `devflow status`, which print the
 /// command with the id filled in (R2-M5). It names `gate reject`
 /// because `gate approve` also takes `--note` and would reopen the gate
@@ -1628,7 +1629,7 @@ fn post_run_sign_off_route(phase: PhaseId) -> String {
          a separate root while this gate waits (OPERATIONS.md, How Validate decides), then \
          answer with `devflow gate reject {phase} --stage {stage} --gate-id <this gate's id> \
          --note \"<sign-offs done and results>\"`: `/gsd-quick` records them and Validate runs \
-         again.{filled}",
+         again; if GSD then reads `stale`, the re-verify pass runs before the gate opens.{filled}",
         stage = Stage::Validate,
         filled = filled_in_command_pointer(phase),
     )
