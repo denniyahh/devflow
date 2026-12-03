@@ -7477,6 +7477,33 @@ mod tests {
         std::fs::write(agent_result::stdout_path(root, phase), stdout).unwrap();
     }
 
+    /// A Claude stream capture whose first turn declares the blocking-human
+    /// checkpoint on its marker and whose last turn, a wake-up, states nothing
+    /// (#292), with a clean exit.
+    fn write_checkpoint_then_silent_turn_capture(root: &Path, phase: PhaseId) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let result_event = |text: &str| {
+            serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "result": text,
+                "session_id": "sess-silent-turn",
+            })
+            .to_string()
+        };
+        let init = serde_json::json!({"type": "system", "subtype": "init", "session_id": "sess-silent-turn"});
+        let declared = result_event(&format!(
+            "Plan 01 stopped at Task 1.\n\nDEVFLOW_RESULT: {{\"status\": \"failed\", \"checkpoint\": \"{HUMAN_GATE_VALUE_FOR_TEST}\"}}"
+        ));
+        let silent = result_event("Acknowledged; nothing to report.");
+        std::fs::write(
+            agent_result::stdout_path(root, phase),
+            format!("{init}\n{declared}\n{silent}\n"),
+        )
+        .unwrap();
+        std::fs::write(agent_result::exit_code_path(root, phase), "0\n").unwrap();
+    }
+
     /// Pre-write a rejected gate response so `run_gate`'s poll (invoked by
     /// the fall-through path's `handle_stage_failure`) returns immediately
     /// instead of blocking — mirrors
@@ -7690,14 +7717,25 @@ mod tests {
         declared: bool,
         phase: PhaseId,
     ) -> FailedStageAdvance {
+        let write_capture = if declared {
+            write_marker_declared_checkpoint_capture
+        } else {
+            write_unreported_failure_capture
+        };
+        advance_stage_with_capture(agent, stage, phase, write_capture)
+    }
+
+    /// [`advance_failed_stage`] with the capture `write_capture` writes.
+    fn advance_stage_with_capture(
+        agent: AgentKind,
+        stage: Stage,
+        phase: PhaseId,
+        write_capture: fn(&Path, PhaseId),
+    ) -> FailedStageAdvance {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write_declared_checkpoint_plan(root, phase);
-        if declared {
-            write_marker_declared_checkpoint_capture(root, phase);
-        } else {
-            write_unreported_failure_capture(root, phase);
-        }
+        write_capture(root, phase);
         let mut state = State::new(phase, agent, Mode::Auto, root.to_path_buf());
         state.stage = stage;
         state.session_id = Some("sess-declared-checkpoint".to_string());
@@ -7780,6 +7818,28 @@ mod tests {
                 "{agent}: exactly the one stage_launched the runner recorded"
             );
         }
+    }
+
+    /// #292: a Code stage whose earlier turn declared the blocking-human
+    /// checkpoint and whose last turn stated nothing opens the failure gate
+    /// naming the unasked checkpoint, and relaunches nothing.
+    #[test]
+    fn a_checkpoint_before_a_silent_last_turn_opens_the_failure_gate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_checkpoint_before_a_silent_last_turn_opens_the_failure_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_stage_with_capture(
+            AgentKind::Claude,
+            Stage::Code,
+            PhaseId::new(2921),
+            write_checkpoint_then_silent_turn_capture,
+        );
+        let gates = run.gates_at(Stage::Code);
+        assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+        assert_eq!(gates[0]["gate_kind"], "stage_failure", "{gates:?}");
+        let context = gates[0]["context"].as_str().expect("the gate's context");
+        assert!(context.contains(UNASKED_CHECKPOINT_TEXT), "{context}");
+        assert!(run.launches.is_empty(), "relaunched {:?}", run.launches);
     }
 
     /// Control for the D-13 sentence: the same Code failure with no declaration
