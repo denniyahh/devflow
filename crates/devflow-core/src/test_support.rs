@@ -710,6 +710,11 @@ impl FakeJev {
     /// Bind `127.0.0.1:0` and serve one connection per reply, in order, on a
     /// background thread that records each request. A reply never asked for
     /// leaves the thread parked in `accept` until the test process ends.
+    ///
+    /// A `GET` or `HEAD`, which the Jev client never sends, is answered 404 and
+    /// neither counted nor given a reply: another local program probing loopback
+    /// ports (seen as a `GET /` from a Go client) must not count as a Jev call
+    /// (#407). Every other method, `CONNECT` to a proxy fake included, is.
     pub fn serve(replies: Vec<FakeReply>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the fake Jev");
         let address = listener.local_addr().expect("the fake Jev's address");
@@ -717,10 +722,14 @@ impl FakeJev {
         let recorded = std::sync::Arc::clone(&requests);
         std::thread::spawn(move || {
             for reply in replies {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-                serve_one(stream, &reply, &recorded);
+                loop {
+                    let Ok((stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    if serve_one(stream, &reply, &recorded) {
+                        break;
+                    }
+                }
             }
         });
         Self {
@@ -752,12 +761,22 @@ fn lock_captured(captured: &Captured) -> std::sync::MutexGuard<'_, Vec<CapturedR
 }
 
 /// Read one request, record it, then answer it (write errors ignored: a client
-/// that timed out has closed its end).
-fn serve_one(stream: std::net::TcpStream, reply: &FakeReply, recorded: &Captured) {
+/// that timed out has closed its end). Whether it used `reply`: a `GET` or
+/// `HEAD` is answered 404 and not recorded.
+fn serve_one(stream: std::net::TcpStream, reply: &FakeReply, recorded: &Captured) -> bool {
     use std::io::Write;
     let Some(request) = read_request(&stream) else {
-        return;
+        return false;
     };
+    if matches!(request.method.as_str(), "GET" | "HEAD") {
+        let mut out = stream;
+        let _ = write!(
+            out,
+            "HTTP/1.1 404 Fake\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = out.flush();
+        return false;
+    }
     let has_length = request.header("content-length").is_some();
     lock_captured(recorded).push(request);
     std::thread::sleep(reply.delay);
@@ -778,6 +797,7 @@ fn serve_one(stream: std::net::TcpStream, reply: &FakeReply, recorded: &Captured
         body.len()
     );
     let _ = out.flush();
+    true
 }
 
 /// The request line, the headers to the blank line, then exactly
@@ -814,13 +834,12 @@ fn read_request(stream: &std::net::TcpStream) -> Option<CapturedRequest> {
     Some(request)
 }
 
-/// A loopback URL nothing listens on: bind `127.0.0.1:0`, read the port, drop
-/// the listener.
+/// A loopback URL nothing listens on: port 1, below the kernel's ephemeral
+/// range. A port bound and released here could be handed to another test's
+/// [`FakeJev`] (`bind("127.0.0.1:0")`) and receive this test's request (#406);
+/// `bind` on port 0 never hands out port 1.
 pub fn refused_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
-    let address = listener.local_addr().expect("the probe port's address");
-    drop(listener);
-    format!("http://{address}")
+    "http://127.0.0.1:1".to_string()
 }
 
 /// A Jev response in the documented shape: `accept` is a noul answer with
@@ -909,6 +928,36 @@ mod tests {
     use crate::stage::Stage;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// #407: a `GET` probe, as another local program probing loopback ports
+    /// sends, is answered 404, is not counted, and leaves the scripted reply
+    /// for the next `POST`.
+    #[test]
+    fn a_fake_jev_ignores_a_get_probe() {
+        use std::io::{Read, Write};
+        let fake = FakeJev::serve(vec![FakeReply::json(r#"{"ok":true}"#)]);
+        let address = fake.url().trim_start_matches("http://").to_string();
+        let exchange = |request: &str| {
+            let mut stream = std::net::TcpStream::connect(&address).expect("connect to the fake");
+            stream
+                .write_all(request.as_bytes())
+                .expect("send the request");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .expect("read the response");
+            response
+        };
+
+        let probe = exchange("GET / HTTP/1.1\r\nHost: fake\r\nConnection: close\r\n\r\n");
+        assert!(probe.starts_with("HTTP/1.1 404"), "{probe}");
+        assert_eq!(fake.request_count(), 0, "the probe was counted");
+
+        let call =
+            exchange("POST /v1/systemone HTTP/1.1\r\nHost: fake\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(call.ends_with(r#"{"ok":true}"#), "{call}");
+        assert_eq!(fake.request_count(), 1);
+    }
 
     const PHASE: PhaseId = PhaseId::new(7);
     const STAGE: Stage = Stage::Code;
