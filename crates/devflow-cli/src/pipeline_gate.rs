@@ -1121,6 +1121,22 @@ fn open_and_await(
                     event_context = refused_answer_context(&refusal, question_event);
                     continue;
                 }
+                // 54.3 M2, R2-M4: an abort is recorded before its answer is claimed; one
+                // that cannot be recorded consumes nothing, as the R-08 branch below.
+                if let GateAction::Abort(reason) =
+                    GateAction::from_gate_answer(recorded_kind.or(Some(label.kind)), &response)
+                    && let Err(err) = record_abort_started(project_root, state, stage, &reason)
+                {
+                    registration.finish();
+                    return Err(CliError::AbortNotRecorded(format!(
+                        "phase {phase}: the abort answered at {stage} gate {gate_id} could not be \
+                         recorded in the event log ({log}): {err}, so nothing was consumed; run \
+                         `devflow resume --phase {phase}` to rerun the stage, and answer its gate \
+                         with `devflow gate abort` again",
+                        phase = state.phase,
+                        log = events::events_path(project_root).display(),
+                    )));
+                }
                 let claim = Gates::claim(project_root, state.phase, stage, gate_id);
                 #[cfg(test)]
                 note_claim(&claim);
@@ -1252,8 +1268,50 @@ fn refused_answer_context(refusal: &crate::pipeline_outcomes::Refusal, question:
     )
 }
 
-/// Abort the workflow with a reason, clearing state.
+/// Append `abort_started` for an abort of `state`'s launch at `stage`, failing closed: the
+/// record of the abort is written before anything it destroys (#376, 54.3 M2).
+fn record_abort_started(
+    project_root: &Path,
+    state: &State,
+    stage: Stage,
+    reason: &str,
+) -> std::io::Result<()> {
+    events::try_emit(
+        project_root,
+        state.phase,
+        "abort_started",
+        serde_json::json!({
+            "reason": truncate_reason(reason),
+            "stage": stage.to_string(),
+            "launch_id": state.launch_id,
+        }),
+    )
+}
+
+/// Abort the workflow with a reason, clearing state: recorded first with
+/// `abort_started`, and refused with nothing closed or cleared when that record cannot be
+/// appended (54.3 R3-C4). For the aborts no gate answered: the infra and preflight
+/// ceilings and a consumed abort request.
 pub(crate) fn abort(project_root: &Path, state: &State, reason: &str) -> Result<(), CliError> {
+    if let Err(err) = record_abort_started(project_root, state, state.stage, reason) {
+        return Err(CliError::AbortNotRecorded(format!(
+            "phase {phase}: the abort ({reason}) could not be recorded in the event log ({log}): \
+             {err}; the run is left as it was, with nothing closed or cleared",
+            phase = state.phase,
+            reason = truncate_reason(reason),
+            log = events::events_path(project_root).display(),
+        )));
+    }
+    abort_recorded(project_root, state, reason)
+}
+
+/// [`abort`] for an abort answered at a gate, whose `abort_started` the gate wait wrote
+/// before it claimed the answer, so one abort writes one record.
+pub(crate) fn abort_recorded(
+    project_root: &Path,
+    state: &State,
+    reason: &str,
+) -> Result<(), CliError> {
     // See CR-01: an answer for this phase+stage must not outlive the run. An unused
     // one is set aside, never deleted. Each failure is an event too.
     if let Err(err) = close_gate(project_root, state.phase, state.stage) {
@@ -1288,7 +1346,10 @@ pub(crate) fn abort(project_root: &Path, state: &State, reason: &str) -> Result<
         project_root,
         state.phase,
         "workflow_aborted",
-        serde_json::json!({ "reason": truncate_reason(reason) }),
+        serde_json::json!({
+            "reason": truncate_reason(reason),
+            "launch_id": state.launch_id,
+        }),
     );
     Ok(())
 }
