@@ -399,3 +399,60 @@ fn an_override_from_a_discarded_run_names_discard() {
         text(&out)
     );
 }
+
+/// Discarding a phase removes its machine-global roots registry entry once the
+/// run state is cleared. Control: a sibling phase's entry in the same project
+/// remains.
+#[test]
+fn discard_removes_the_phases_roots_registry_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(84));
+    let sibling = PhaseId::new(85);
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase)
+        .expect("register discarded phase");
+    devflow_core::registry::register_in(&cache, &case.root, sibling)
+        .expect("register sibling phase");
+    let ours = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let theirs = devflow_core::registry::entry_path_in(&cache, &case.root, sibling);
+    assert!(ours.is_file(), "fixture: phase entry must exist");
+    assert!(theirs.is_file(), "fixture: sibling entry must exist");
+
+    let out = case.discard();
+    assert!(out.status.success(), "discard refused:\n{}", text(&out));
+    assert!(
+        !ours.exists(),
+        "discard left the phase's roots registry entry behind: {}\n{}",
+        ours.display(),
+        text(&out)
+    );
+    assert!(
+        theirs.is_file(),
+        "control: discard removed a sibling phase's roots registry entry: {}\n{}",
+        theirs.display(),
+        text(&out)
+    );
+}
+
+/// A refused discard removes nothing, including the phase's roots registry
+/// entry.
+#[test]
+fn a_refused_discard_keeps_the_phases_roots_registry_entry() {
+    let (case, _) = case_with_a_run(PhaseId::new(86));
+    let cache = case.home.cache_dir();
+    devflow_core::registry::register_in(&cache, &case.root, case.phase).expect("register phase");
+    let entry = devflow_core::registry::entry_path_in(&cache, &case.root, case.phase);
+    let log = devflow_core::events::events_path(&case.root);
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+
+    let out = case.discard();
+    assert!(!out.status.success(), "discard succeeded:\n{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nothing was removed"), "{}", text(&out));
+    assert!(
+        entry.is_file(),
+        "a refused discard removed the roots registry entry: {}\n{}",
+        entry.display(),
+        text(&out)
+    );
+}
