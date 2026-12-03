@@ -19,7 +19,7 @@ use crate::pipeline_launch::single_active_phase;
 use crate::pipeline_outcomes::render_gate_context;
 use crate::preflight::{
     agent_program, ensure_agent_binary, ensure_base_ref_current, ensure_phase_reachable_on_base,
-    print_fallback_notice_to, validate_fallback_agent,
+    print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
 };
 use crate::staleness::{enforce_build_staleness, run_git_stdout};
 use devflow_core::agent;
@@ -393,17 +393,11 @@ pub(crate) fn start(
     if let Some(fallback) = fallback_agent {
         // D-02 and D-03 apply to the key's value exactly as to the flag's; a refusal
         // of a key-supplied fallback also names the key and how to override it.
-        validate_fallback_agent(&state, fallback).map_err(|refusal| {
-            if from_config {
-                CliError::Message(format!(
-                    "devflow.toml's fallback_agent ({fallback}) is refused: {refusal}\npass \
-                     --fallback-agent <other> to choose another fallback, or remove \
-                     fallback_agent from devflow.toml"
-                ))
-            } else {
-                refusal
-            }
-        })?;
+        if from_config {
+            validate_fallback_agent_from_config(&state, fallback)?;
+        } else {
+            validate_fallback_agent(&state, fallback)?;
+        }
         state.fallback_agent = Some(fallback);
         print_fallback_notice_to(&mut *out, fallback, state.agent);
         // A standing default is never a silent one: name the key when it alone
