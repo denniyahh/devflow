@@ -867,11 +867,62 @@ fn project_root(project: PathBuf) -> Result<PathBuf, CliError> {
         if probe.join(".devflow").is_dir() {
             return Ok(probe.to_path_buf());
         }
+        let git_entry = probe.join(".git");
+        if git_entry.is_dir() {
+            return Ok(probe.to_path_buf());
+        }
+        if git_entry.is_file() {
+            if let Some(main_root) = linked_worktree_main_root(probe)
+                && main_root.join(".devflow").is_dir()
+            {
+                return Ok(main_root);
+            }
+            return Ok(probe.to_path_buf());
+        }
         match probe.parent() {
             Some(parent) => probe = parent,
             None => return Ok(start),
         }
     }
+}
+
+/// If `worktree` is a git linked worktree (its `.git` file points to a gitdir
+/// containing a `commondir` file referencing `<main>/.git`), return the
+/// canonical `<main>` path. Returns `None` for submodules or malformed `.git`
+/// files.
+fn linked_worktree_main_root(worktree: &std::path::Path) -> Option<PathBuf> {
+    let dot_git = std::fs::read_to_string(worktree.join(".git")).ok()?;
+    let raw_gitdir = dot_git
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("gitdir:")?
+        .trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir_path = std::path::Path::new(raw_gitdir);
+    let gitdir = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        worktree.join(gitdir_path)
+    };
+    let raw_commondir = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let raw_commondir = raw_commondir.lines().next()?.trim();
+    if raw_commondir.is_empty() {
+        return None;
+    }
+    let commondir_path = std::path::Path::new(raw_commondir);
+    let commondir = if commondir_path.is_absolute() {
+        commondir_path.to_path_buf()
+    } else {
+        gitdir.join(commondir_path)
+    };
+    let common_git_dir = commondir.canonicalize().ok()?;
+    if common_git_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return None;
+    }
+    common_git_dir.parent().map(std::path::Path::to_path_buf)
 }
 
 /// The choice `gate answer`'s `--option` / `--text` group names. The group
@@ -1006,6 +1057,89 @@ mod tests {
         let missing = dir.path().join("missing");
         let error = project_root(missing).unwrap_err().to_string();
         assert!(error.contains("project path does not exist"));
+    }
+
+    #[test]
+    fn project_root_stops_at_nested_git_repo_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        std::fs::create_dir_all(outer.join(".devflow")).unwrap();
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+
+        let inner = outer.join("scratch/fresh");
+        let inner_sub = inner.join("src");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::create_dir_all(&inner_sub).unwrap();
+
+        let inner_canon = inner.canonicalize().unwrap();
+        assert_eq!(project_root(inner.clone()).unwrap(), inner_canon);
+        assert_eq!(project_root(inner_sub).unwrap(), inner_canon);
+
+        // Control: a plain subdirectory with no `.git` still walks up to `outer`.
+        let plain = outer.join("scratch/plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(project_root(plain).unwrap(), outer.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn project_root_follows_own_linked_worktree_and_stops_at_foreign_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        std::fs::create_dir_all(outer.join(".devflow")).unwrap();
+        std::fs::create_dir_all(outer.join(".git/worktrees/phase-1")).unwrap();
+        std::fs::write(outer.join(".git/worktrees/phase-1/commondir"), "../..\n").unwrap();
+
+        let own_wt = outer.join(".worktrees/phase-1");
+        let own_wt_deep = own_wt.join("deep");
+        std::fs::create_dir_all(&own_wt_deep).unwrap();
+        std::fs::write(
+            own_wt.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                outer.join(".git/worktrees/phase-1").display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_root(own_wt_deep).unwrap(),
+            outer.canonicalize().unwrap()
+        );
+
+        // Negative control: a linked worktree of another repo (no `.devflow/`)
+        // nested inside `outer` must not resolve to `outer`.
+        let foreign = dir.path().join("foreign");
+        std::fs::create_dir_all(foreign.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(foreign.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+
+        let foreign_wt = outer.join("scratch/foreign-wt");
+        std::fs::create_dir_all(&foreign_wt).unwrap();
+        std::fs::write(
+            foreign_wt.join(".git"),
+            format!("gitdir: {}\n", foreign.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_root(foreign_wt.clone()).unwrap(),
+            foreign_wt.canonicalize().unwrap()
+        );
+
+        // Negative control: a submodule (`.git` file without `commondir`) nested
+        // inside `outer` must not resolve to `outer`.
+        let submodule = outer.join("vendor/sub");
+        std::fs::create_dir_all(&submodule).unwrap();
+        std::fs::create_dir_all(outer.join(".git/modules/sub")).unwrap();
+        std::fs::write(
+            submodule.join(".git"),
+            format!("gitdir: {}\n", outer.join(".git/modules/sub").display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_root(submodule.clone()).unwrap(),
+            submodule.canonicalize().unwrap()
+        );
     }
 
     /// The `fallback_agent` a `devflow start` command line parses to.

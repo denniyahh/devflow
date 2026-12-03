@@ -1668,7 +1668,36 @@ fn parse_claude_event_result(stdout: &str) -> Option<AgentResult> {
         return Some(failure);
     }
 
+    // #292: a last turn that states no outcome (a task-notification wake-up)
+    // does not erase an earlier turn's failure or declared checkpoint. Only a
+    // non-success can be read back this way, so it can gate a run, never
+    // advance one.
+    if held_success.is_none()
+        && let Some(earlier) = latest_earlier_stated_failure(&capture.events)
+    {
+        return Some(earlier);
+    }
+
     held_success
+}
+
+/// The newest marker stated by a top-level `result` event before the last
+/// one, when that marker is not a success (#292). `None` when no earlier
+/// turn stated an outcome, or the newest one that did stated success.
+fn latest_earlier_stated_failure(events: &[serde_json::Value]) -> Option<AgentResult> {
+    events
+        .iter()
+        .rev()
+        .filter(|event| is_top_level_result(event))
+        .skip(1)
+        .find_map(|event| {
+            event
+                .get("result")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_marker_lines)
+        })
+        .map(normalise_stream_marker_provenance)
+        .filter(|result| result.status != AgentStatus::Success)
 }
 
 /// Whether parsed JSONL lines are an Antigravity `stream-json` event stream.
@@ -3967,7 +3996,9 @@ mod tests {
         let escaped_after = serde_json::to_string(&after).unwrap();
         let escaped_after = &escaped_after[1..escaped_after.len() - 1];
         let after_stream = v3_stream_capture(MARKER_FAILED, MARKER_FAILED, escaped_after);
-        assert_eq!(status_for(&after_stream), None);
+        // The last turn states nothing readable, so the earlier turns' failed
+        // marker stands (#292) rather than the success outside the tail.
+        assert_eq!(status_for(&after_stream), Some(AgentStatus::Failed));
 
         // The parser permits short trailing text within TAIL_BUDGET_CHARS;
         // only the long control above measures the prompt contract's tail.
@@ -4260,6 +4291,41 @@ mod tests {
         let last = format!("{V3_INIT_EVENT}\n{ordinary}\n{declared}\n");
         let result = parse_claude_event_result(&last).expect("stream parses");
         assert!(result.declares_blocking_human_checkpoint());
+    }
+
+    /// A Claude stream result event whose `result` text is `text`.
+    fn stream_result_event(text: &str) -> String {
+        let escaped = text.replace('\n', "\\n").replace('"', "\\\"");
+        format!(
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"{escaped}\",\"session_id\":\"sess-dc\"}}"
+        )
+    }
+
+    /// #292: a turn that declared a blocking-human checkpoint, followed by a
+    /// later turn that states no outcome at all (a task-notification wake-up),
+    /// still declares the checkpoint: a silent turn does not supersede it.
+    #[test]
+    fn a_declared_checkpoint_survives_a_later_turn_with_no_marker() {
+        let declared = stream_result_event(
+            "Stopped.\n\nDEVFLOW_RESULT: {\"status\": \"failed\", \"checkpoint\": \"blocking-human\"}",
+        );
+        let silent = stream_result_event("Acknowledged; nothing to report.");
+        let capture = format!("{V3_INIT_EVENT}\n{declared}\n{silent}\n");
+        let result = parse_claude_event_result(&capture).expect("the earlier marker decides");
+        assert_eq!(result.status, AgentStatus::Failed);
+        assert!(result.declares_blocking_human_checkpoint());
+    }
+
+    /// #292, the fail-safe direction: an earlier turn's success marker never
+    /// stands in for a last turn that states nothing, so the stream still
+    /// defers to Layer 2 exactly as before.
+    #[test]
+    fn an_earlier_success_marker_does_not_decide_a_stream_whose_last_turn_has_none() {
+        let succeeded = stream_result_event("Done.\n\nDEVFLOW_RESULT: {\"status\": \"success\"}");
+        let silent = stream_result_event("Acknowledged; nothing to report.");
+        let capture = format!("{V3_INIT_EVENT}\n{succeeded}\n{silent}\n");
+        let result = parse_claude_event_result(&capture);
+        assert!(result.is_none(), "{result:?}");
     }
 
     /// R5: an absent checkpoint is not written when a result is serialized,
