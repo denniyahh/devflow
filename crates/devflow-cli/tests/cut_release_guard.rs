@@ -143,3 +143,101 @@ fn cut_release_runs_the_release_preflight_tool() {
         );
     }
 }
+
+fn clean_cmd(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    for (k, _) in std::env::vars() {
+        if k.starts_with("GIT_") && k != "GIT_EXEC_PATH" && k != "GIT_TRACE" {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd
+}
+
+fn run_branch_step_with_commit(message: &str) -> String {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    let git = |args: &[&str]| {
+        let out = clean_cmd("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init", "-b", "develop"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "tag.gpgsign", "false"]);
+
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace.package]\nversion = \"1.2.3\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::create_dir_all(root.join("scripts")).expect("mkdir scripts");
+    std::fs::copy(
+        repo_root().join("scripts/cut-release.sh"),
+        root.join("scripts/cut-release.sh"),
+    )
+    .expect("copy cut-release.sh");
+
+    git(&["add", "Cargo.toml", "scripts/cut-release.sh"]);
+    git(&["commit", "-m", "chore: baseline"]);
+    git(&["tag", "v1.2.3"]);
+
+    std::fs::write(root.join("change.txt"), "changed\n").expect("write change");
+    git(&["add", "change.txt"]);
+    git(&["commit", "-m", message]);
+
+    let out = clean_cmd("bash")
+        .current_dir(root)
+        .arg(root.join("scripts/cut-release.sh"))
+        .arg("branch")
+        .output()
+        .expect("run cut-release.sh branch");
+    assert!(
+        out.status.success(),
+        "cut-release.sh branch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A breaking change declared only in a commit footer (`BREAKING CHANGE:` or
+/// `BREAKING-CHANGE:`) must trigger a major bump, while prose mentioning
+/// "BREAKING CHANGE" mid-sentence must stay a minor bump.
+#[test]
+fn breaking_change_footer_triggers_major_bump() {
+    let footer_space = run_branch_step_with_commit(
+        "feat(core): replace parser\n\nBREAKING CHANGE: removed legacy format",
+    );
+    assert!(
+        footer_space.contains("detected major bump (target: v2.0.0"),
+        "expected major bump for BREAKING CHANGE footer, got:\n{footer_space}"
+    );
+
+    let footer_hyphen = run_branch_step_with_commit(
+        "feat(core): replace parser\n\nBREAKING-CHANGE: removed legacy format",
+    );
+    assert!(
+        footer_hyphen.contains("detected major bump (target: v2.0.0"),
+        "expected major bump for BREAKING-CHANGE footer, got:\n{footer_hyphen}"
+    );
+
+    let prose_only = run_branch_step_with_commit(
+        "feat(core): document policy\n\nExplains when a BREAKING CHANGE footer is required.",
+    );
+    assert!(
+        prose_only.contains("detected minor bump (target: v1.3.0"),
+        "prose mentioning BREAKING CHANGE mid-line must not trigger major bump, got:\n{prose_only}"
+    );
+}
