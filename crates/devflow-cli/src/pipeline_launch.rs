@@ -1471,6 +1471,11 @@ fn run_one_stage(
             .unwrap_or(&launch.state.project_root),
         auto_chain_flag_eligible(stage, launch.state.mode),
     );
+    // D-10, D-12: the agent's question gates notify from here, the process whose
+    // environment carries the command; the `__ask` server runs no hook. Dropped with
+    // the guard, so the watch runs only while the stage does.
+    let question_watch =
+        crate::pipeline_gate::QuestionNotifyWatch::engage(&launch.state.project_root, phase, stage);
     let ran = monitor::run_stage(runner_stage_spec(launch), token).map_err(|err| match err {
         // `MonitorError::Io`'s text names a monitor spawn; here the agent is spawned.
         monitor::MonitorError::Io(io) => {
@@ -1478,8 +1483,9 @@ fn run_one_stage(
         }
         other => CliError::Message(other.to_string()),
     });
-    // Before the advance: the flag lives as long as the agent does.
+    // Before the advance: the flag and the question watch live as long as the agent does.
     drop(auto_chain_guard);
+    drop(question_watch);
     // D-17: the agent ran with the overrides in its prompt. A lost line makes the
     // next launch repeat them, which errs toward telling the agent twice.
     if ran.is_ok() && !overrides.is_empty() {

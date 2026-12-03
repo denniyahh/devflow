@@ -1305,7 +1305,7 @@ fn a_hook_that_never_exits_does_not_delay_the_question() {
     let scratch = tempfile::tempdir().expect("scratch dir");
     let started = scratch.path().join("hook-started");
     let mut run = AskingRun::start(&format!(
-        "case \"$DEVFLOW_GATE_CONTEXT\" in {RUN_QUESTION}*) printf started > '{}'; sleep 600;; esac",
+        "case \"$DEVFLOW_GATE_CONTEXT\" in '{RUN_QUESTION}'*) printf started > '{}'; sleep 600;; esac",
         started.display()
     ));
     run.wait_until("the agent asked", |run| run.beside_agent("asked").exists());

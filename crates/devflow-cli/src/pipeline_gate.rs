@@ -34,8 +34,6 @@ use devflow_core::workflow;
 use devflow_core::{events, registry, reset_time};
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::info;
@@ -999,19 +997,53 @@ pub(crate) fn fire_gate_notify_events(
 /// How often [`QuestionNotifyWatch`] looks for its stage's open question gate.
 pub(crate) const QUESTION_NOTIFY_POLL: Duration = Duration::from_millis(500);
 
+/// How often a [`QuestionNotifyWatch`] looks at its stop flag while it sleeps, so a
+/// drop is prompt.
+const QUESTION_NOTIFY_STOP_CHECK: Duration = Duration::from_millis(25);
+
 /// Runs the notify hook once for each question gate an agent opens at the runner's
-/// stage (D-10, D-12).
+/// stage (D-10, D-12). The `__ask` server records the gate's `gate_fired` and runs no
+/// hook, and its environment carries no notify command (WR-07), so the runner, whose
+/// environment does, looks for the gate every [`QUESTION_NOTIFY_POLL`] while its stage
+/// runs. A question gate opened and closed between two looks is not notified: the stop
+/// no longer exists (D-10's one exception, operator decision 5 of round 2). Dropping
+/// the watch stops it, cancelling a hook still running.
 pub(crate) struct QuestionNotifyWatch {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(test)]
-    polls: Arc<AtomicUsize>,
+    polls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl QuestionNotifyWatch {
-    /// Start watching `stage`'s question gate.
-    pub(crate) fn engage(_project_root: &Path, _phase: PhaseId, _stage: Stage) -> Option<Self> {
-        None
+    /// Start watching `stage`'s question gate, or `None` when this process has no
+    /// notify command (unset or empty), so no thread runs for nothing. A thread that
+    /// cannot be started is said on stderr and watches nothing.
+    pub(crate) fn engage(project_root: &Path, phase: PhaseId, stage: Stage) -> Option<Self> {
+        let env = std::env::var_os(gates::GATE_NOTIFY_CMD_ENV);
+        gates::resolve_gate_notify_cmd(env.as_deref(), None)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let root = project_root.to_path_buf();
+        let (thread_stop, thread_polls) = (Arc::clone(&stop), Arc::clone(&polls));
+        let spawned = std::thread::Builder::new()
+            .name("question-notify".to_string())
+            .spawn(move || watch_question_gates(&root, phase, stage, &thread_stop, &thread_polls));
+        match spawned {
+            Ok(thread) => Some(Self {
+                stop,
+                thread: Some(thread),
+                #[cfg(test)]
+                polls,
+            }),
+            Err(err) => {
+                eprintln!(
+                    "warning: phase {phase}: the question notify watch could not start: {err}; \
+                     a question gate at {stage} runs no notify hook"
+                );
+                None
+            }
+        }
     }
 
     /// How many looks the watch has finished.
@@ -1019,6 +1051,87 @@ impl QuestionNotifyWatch {
     fn polls(&self) -> usize {
         self.polls.load(Ordering::SeqCst)
     }
+}
+
+impl Drop for QuestionNotifyWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::warn!("the question notify watch panicked");
+        }
+    }
+}
+
+/// The body of a [`QuestionNotifyWatch`]'s thread: one hook run per question gate id,
+/// until `stop` is set. `polls` counts the finished looks.
+fn watch_question_gates(
+    root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    stop: &AtomicBool,
+    polls: &std::sync::atomic::AtomicUsize,
+) {
+    let mut notified: Option<String> = None;
+    while !stop.load(Ordering::SeqCst) {
+        if let Some((gate_id, spec)) = open_question(root, phase, stage)
+            && notified.as_deref() != Some(gate_id.as_str())
+        {
+            notify_question_gate(root, phase, stage, &gate_id, &spec, stop);
+            notified = Some(gate_id);
+        }
+        polls.fetch_add(1, Ordering::SeqCst);
+        let slept = std::time::Instant::now();
+        while slept.elapsed() < QUESTION_NOTIFY_POLL && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(QUESTION_NOTIFY_STOP_CHECK);
+        }
+    }
+}
+
+/// The id and question of `stage`'s gate file, read in one read, or `None` when there
+/// is no gate or it carries no question.
+fn open_question(
+    root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+) -> Option<(String, devflow_core::question::QuestionSpec)> {
+    let text = std::fs::read_to_string(Gates::gate_path(root, phase, stage)).ok()?;
+    let mut gate: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let gate_id = gate.get("gate_id")?.as_str()?.to_string();
+    let spec = serde_json::from_value(gate.get_mut("question")?.take()).ok()?;
+    Some((gate_id, spec))
+}
+
+/// Run the hook for the question gate `gate_id`, cancelled once the watch stops or the
+/// gate has closed, then record `notify_fired` with stop `question_open`. The context
+/// is the question as [`devflow_core::question::render_question_context`] renders it,
+/// passed in the hook's environment, never in its command.
+fn notify_question_gate(
+    root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    gate_id: &str,
+    spec: &devflow_core::question::QuestionSpec,
+    stop: &AtomicBool,
+) {
+    let context = devflow_core::question::render_question_context(spec);
+    let cancel = || {
+        stop.load(Ordering::SeqCst)
+            || !read_gate_file(root, phase, stage).is_some_and(|gate| gate.gate_id == gate_id)
+    };
+    gates::fire_gate_notify_with_fallback_cancellable(phase, stage, &context, false, None, &cancel);
+    events::emit(
+        root,
+        phase,
+        "notify_fired",
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "unexpected": false,
+            "stop": crate::wait::StopKind::QuestionOpen.name(),
+            "gate_id": gate_id,
+        }),
+    );
 }
 
 /// The body [`run_gate_with_timeout`] and [`run_gate_with_event_context`] share.
