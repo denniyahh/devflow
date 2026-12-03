@@ -768,7 +768,14 @@ separate root while the gate waits, `cargo install --path crates/devflow-cli
 while the parked run keeps the installed binary. Then answer with
 `devflow gate reject N --stage validate --gate-id <id> --note "<sign-offs done
 and results>"` (`devflow status` prints it with the gate's id filled in), which
-runs `/gsd-quick` with the note and Validate again. Name `gate reject`: `gate
+runs `/gsd-quick` with the note and Validate again. If GSD then reads
+`stale`, the re-verify pass runs before the gate opens (#389): in either mode,
+that Validate outcome goes straight to the re-verify pass with no gate and
+counts no Validate failure, even over an ambiguous verdict or a failure counter
+at its cap, and the re-verify pass's own Validate gates as usual. It applies
+only to a reject at a `human_needed` Validate gate, the gate that offers this
+route, whose quick pass completed; a reject at any other Validate gate or at a
+gaps Plan gate does not take it. Name `gate reject`: `gate
 approve` also takes `--note`, and an approve reads GSD again and reopens the
 gate without it. DevFlow does not judge the sign-offs itself (Phase 52
 D-45/D-46): GSD's next read decides.
