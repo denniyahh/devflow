@@ -1050,6 +1050,19 @@ pub fn follow_to_a_stop(
     first: Output,
     answered: Option<&str>,
 ) -> (i32, String) {
+    follow_to_a_stop_with(|| hermetic_devflow(home), root, phase, first, answered)
+}
+
+/// [`follow_to_a_stop`] whose `devflow wait` calls start from `devflow()`, for a
+/// suite whose run lives under another service manager than the fake one
+/// (`service_e2e.rs` runs under the real user manager).
+pub fn follow_to_a_stop_with(
+    devflow: impl Fn() -> Command,
+    root: &Path,
+    phase: &str,
+    first: Output,
+    answered: Option<&str>,
+) -> (i32, String) {
     let mut code = first.status.code().expect("the verb exited with a code");
     let mut line = the_one_stdout_line(&first);
     let mut calls = 0;
@@ -1059,7 +1072,7 @@ pub fn follow_to_a_stop(
             "phase {phase}: no stop after {FOLLOW_CALLS} `devflow wait` calls; last line: {line}"
         );
         calls += 1;
-        let output = hermetic_devflow(home)
+        let output = devflow()
             .args(["wait", "--phase", phase])
             .current_dir(root)
             .output()
