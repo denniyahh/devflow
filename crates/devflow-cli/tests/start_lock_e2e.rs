@@ -89,6 +89,31 @@ fn child(
     command
 }
 
+/// Rule case 3 (#376): `output`, a start whose `exit 0` codex reports no verdict,
+/// followed to the run's first stop, which is Plan's stage-failure gate: exit 1 and
+/// the gate line naming its approve command with a `--gate-id`.
+fn assert_at_plan_failure_gate(
+    home: &common::HermeticHome,
+    root: &Path,
+    phase: PhaseId,
+    output: Output,
+) {
+    let (code, line) = common::follow_to_a_stop(home, root, &phase.to_string(), output, None);
+    assert_eq!(code, 1, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase {phase}: its plan stage failed and waits at its gate — "
+        )),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!(
+            "`devflow gate approve {phase} --stage plan --gate-id "
+        )),
+        "{line}"
+    );
+}
+
 #[test]
 fn start_proceeds_when_no_reservation_is_held() {
     let home = common::HermeticHome::new();
@@ -102,12 +127,7 @@ fn start_proceeds_when_no_reservation_is_held() {
     let output = child(&home, root, phase, &fake_bin, "supervise")
         .output()
         .expect("run devflow start");
-    assert!(
-        output.status.success(),
-        "uncontended start failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_at_plan_failure_gate(&home, root, phase, output);
     let state = root.join(format!(".devflow/state-{}.json", phase.padded()));
     let events = devflow_core::events::events_path(root);
     assert!(
@@ -150,12 +170,7 @@ fn start_resets_a_failed_unit_before_launching_it() {
     let output = child(&home, root, phase, &fake_bin, "supervise")
         .output()
         .expect("run devflow start");
-    assert!(
-        output.status.success(),
-        "start over a failed unit failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_at_plan_failure_gate(&home, root, phase, output);
     assert_eq!(
         service_calls(&home),
         [
@@ -181,12 +196,7 @@ fn start_launches_an_inactive_unit_without_reset_failed() {
     let output = child(&home, root, phase, &fake_bin, "supervise")
         .output()
         .expect("run devflow start");
-    assert!(
-        output.status.success(),
-        "start failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_at_plan_failure_gate(&home, root, phase, output);
     assert_eq!(
         service_calls(&home),
         [format!("systemd-run {unit}")],
@@ -195,8 +205,8 @@ fn start_launches_an_inactive_unit_without_reset_failed() {
 }
 
 /// D-06, at the boundary an operator reads: `devflow resume` prints the answer it set
-/// aside. The route is the Auto refusal that opens the rerun's gate in the foreground, so
-/// nothing is left running, and the gate's short timeout is what ends the command.
+/// aside, on stderr since Plan 04. The route is the Auto refusal that opens the rerun's
+/// gate in the foreground, so nothing is left running, and resume follows to that gate.
 #[test]
 fn resume_prints_the_answer_it_set_aside() {
     let home = common::HermeticHome::new();
@@ -217,8 +227,8 @@ fn resume_prints_the_answer_it_set_aside() {
         .env("DEVFLOW_GATE_TIMEOUT_SECS", "1")
         .output()
         .expect("run devflow resume");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     assert!(
         !planted.response.exists(),
@@ -231,9 +241,23 @@ fn resume_prints_the_answer_it_set_aside() {
         set_aside[0].label,
         set_aside[0].path.display()
     );
+    // Plan 04: resume writes the set-aside line on stderr, still exactly once, and
+    // its one stdout line is the follow's.
+    assert_eq!(
+        stderr.lines().filter(|printed| *printed == line).count(),
+        1,
+        "{line} not once on stderr: {stderr}\nstdout: {stdout}"
+    );
+    assert!(!stdout.contains(&line), "{line} on stdout: {stdout}");
+    let (code, stop) = common::follow_to_a_stop(&home, root, &phase.to_string(), output, None);
+    // Rule case 3 (#376): the rerun's Auto refusal opens Code's gate (exit 0).
+    assert_eq!(code, 0, "{stop}");
     assert!(
-        stdout.lines().any(|printed| printed == line),
-        "{line} not on stdout: {stdout}\nstderr: {stderr}"
+        stop.starts_with(&format!("phase {phase}: waiting at its code gate — "))
+            && stop.contains(&format!(
+                "`devflow gate approve {phase} --stage code --gate-id "
+            )),
+        "{stop}"
     );
 }
 
@@ -353,12 +377,8 @@ impl LiveRun {
             .env("DEVFLOW_GATE_TIMEOUT_SECS", GATE_TIMEOUT_SECS)
             .output()
             .expect("run devflow start for the live-run fixture");
-        assert!(
-            output.status.success(),
-            "the live-run fixture's start failed\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        // Rule case 2 (#376): the agent sleeps, so start follows its run to 75.
+        common::the_still_running_line(&output, &phase.to_string());
         let runner_pid = recorded_runner_pid(home, root, phase)
             .expect("the fixture's start launched a runner through the fake systemd-run");
         assert!(
@@ -583,12 +603,15 @@ fn resume_relaunches_a_phase_whose_recorded_processes_are_dead() {
         let output = resume_command(&home, root, phase, &fake_bin)
             .output()
             .expect("run devflow resume");
-        assert!(
-            output.status.success(),
+        // Rule case 2 (#376): the relaunched agent sleeps, so resume follows to 75.
+        assert_eq!(
+            output.status.code(),
+            Some(common::STILL_RUNNING),
             "a resume over recorded processes that are dead must relaunch as today (stopped={stopped})\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        common::the_still_running_line(&output, &phase.to_string());
         let state = devflow_core::workflow::load_state(root, phase).expect("load relaunched state");
         assert!(!state.stopped, "resume must clear the stop mark");
         let runner = recorded_runner_pid(&home, root, phase)
