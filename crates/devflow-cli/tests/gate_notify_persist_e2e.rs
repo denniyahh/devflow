@@ -254,11 +254,12 @@ fn resume_to_a_parked_runner(
         .env("DEVFLOW_GATE_TIMEOUT_SECS", "30");
     apply_notify_env(&mut command, notify);
     let resumed = command.output().expect("run resume");
+    // Rule case 3 (#376): resume follows its run to the Code preflight gate (exit 0).
+    let (code, line) = common::follow_to_a_stop(home, root, &phase.to_string(), resumed, None);
+    assert_eq!(code, 0, "{line}");
     assert!(
-        resumed.status.success(),
-        "resume must launch the runner and return 0\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&resumed.stdout),
-        String::from_utf8_lossy(&resumed.stderr)
+        line.starts_with(&format!("phase {phase}: waiting at its code gate — ")),
+        "{line}"
     );
     common::wait_for(
         || Gates::gate_path(root, phase, Stage::Code).exists(),
@@ -306,8 +307,18 @@ fn start_with_an_empty_notify_variable_persists_nothing() {
     assert_eq!(persisted_cmd(root, phase), None);
 }
 
+/// Whether the run's event log holds an event named `name`.
+fn has_event(root: &Path, name: &str) -> bool {
+    let events = root.join(".devflow").join("events.jsonl");
+    fs::read_to_string(&events).is_ok_and(|text| text.contains(&format!("\"{name}\"")))
+}
+
+/// D-12 (#321): a command in the state file is never run. The runner `resume`
+/// launched with the variable unset reaches its Code gate (`gate_fired` and,
+/// after the hook step, `notify_fired` are recorded), and the state's
+/// marker-writing command has not run.
 #[test]
-fn advance_gate_runs_the_persisted_command_when_the_variable_is_unset() {
+fn a_command_in_the_state_file_is_never_run_when_the_variable_is_unset() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -320,50 +331,49 @@ fn advance_gate_runs_the_persisted_command_when_the_variable_is_unset() {
     let _runner = resume_to_a_parked_runner(&home, root, phase, Some(&cmd), NotifyEnv::Unset);
     wait_for_notify_fired(root);
 
-    assert!(sentinel.exists(), "the persisted notify command must run");
-    assert_eq!(
-        persisted_cmd(root, phase).as_deref(),
-        Some(cmd.as_str()),
-        "unset keeps the command"
+    assert!(has_event(root, "gate_fired"), "the gate must have opened");
+    assert!(
+        !sentinel.exists(),
+        "a notify command read from the state file must never run"
     );
 }
 
+/// Control for the test above, and the ordering edge (#321): with the variable
+/// set in the runner's environment and a command also in the state file, the
+/// gate runs the variable's command and only that.
 #[test]
-fn advance_gate_prefers_a_set_variable_over_the_persisted_command() {
+fn a_set_variable_is_the_command_the_gate_runs() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let phase = PhaseId::new(95);
     init_advance_repo(root, phase);
     let sentinel_dir = tempfile::tempdir().unwrap();
-    let persisted = sentinel_dir.path().join("persisted");
-    let overriding = sentinel_dir.path().join("override");
-    let persisted_hook = format!("touch {}", persisted.display());
-    let override_cmd = format!("touch {}", overriding.display());
+    let from_state = sentinel_dir.path().join("from-state");
+    let from_env = sentinel_dir.path().join("from-env");
+    let state_cmd = format!("touch {}", from_state.display());
+    let env_cmd = format!("touch {}", from_env.display());
 
     let _runner = resume_to_a_parked_runner(
         &home,
         root,
         phase,
-        Some(&persisted_hook),
-        NotifyEnv::Set(&override_cmd),
+        Some(&state_cmd),
+        NotifyEnv::Set(&env_cmd),
     );
     wait_for_notify_fired(root);
 
-    assert!(overriding.exists(), "the set variable must run");
-    assert_eq!(
-        persisted_cmd(root, phase).as_deref(),
-        Some(override_cmd.as_str()),
-        "a set variable replaces the persisted command"
-    );
+    assert!(from_env.exists(), "the variable's command must run");
     assert!(
-        !persisted.exists(),
-        "the persisted command must not also run"
+        !from_state.exists(),
+        "the state file's command must not also run"
     );
 }
 
+/// The adjacency edge (#321): an empty variable runs nothing, the same as unset,
+/// with a command in the state file.
 #[test]
-fn advance_gate_with_an_empty_variable_skips_the_persisted_command() {
+fn an_empty_variable_runs_no_hook() {
     let home = common::HermeticHome::new();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -376,15 +386,8 @@ fn advance_gate_with_an_empty_variable_skips_the_persisted_command() {
     let _runner = resume_to_a_parked_runner(&home, root, phase, Some(&cmd), NotifyEnv::Set(""));
     wait_for_notify_fired(root);
 
-    assert!(
-        !sentinel.exists(),
-        "an empty DEVFLOW_GATE_NOTIFY_CMD must disable the persisted command"
-    );
-    assert_eq!(
-        persisted_cmd(root, phase),
-        None,
-        "an empty variable clears the command"
-    );
+    assert!(has_event(root, "gate_fired"), "the gate must have opened");
+    assert!(!sentinel.exists(), "an empty variable must run no hook");
 }
 
 /// The shared `devflow resume` fixture: a run saved in `mode` with
