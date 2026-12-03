@@ -2382,6 +2382,85 @@ fn has_new_gap_closure_plan(
 /// (gsd-core 1.20.1, `cmdFrontmatterGet`).
 const GSD_FIELD_NOT_FOUND: &str = "Field not found";
 
+/// The phase's plan files that git, at `root`, reports as untracked or changed
+/// (#305): each as git prints its repo-relative path. Plans under an ignored
+/// `.planning/` never appear, so a project that keeps planning out of git is
+/// unaffected. `Err` carries why git could not answer.
+pub(crate) fn uncommitted_plan_files(root: &Path, phase: PhaseId) -> Result<Vec<String>, String> {
+    let output = devflow_core::git::git_command(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".planning/phases",
+        ])
+        .output()
+        .map_err(|err| format!("git could not run: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git status exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let prefix = format!("{}-", phase.padded());
+    let is_phase_plan = |path: &str| {
+        let mut parts = path.rsplit('/');
+        let file = parts.next().unwrap_or_default();
+        let dir = parts.next().unwrap_or_default();
+        dir.starts_with(&prefix) && file.starts_with(&prefix) && file.ends_with("-PLAN.md")
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut entries = stdout.split('\0').filter(|entry| !entry.is_empty());
+    let mut plans = Vec::new();
+    while let Some(entry) = entries.next() {
+        let (code, path) = entry.split_at(entry.len().min(3));
+        // A rename or copy is followed by its source path, which is not a change.
+        if code.starts_with(['R', 'C']) {
+            entries.next();
+        }
+        if is_phase_plan(path) {
+            plans.push(path.to_string());
+        }
+    }
+    Ok(plans)
+}
+
+/// A successful Plan stage (#305): advance to Code, or for a gaps pass to its
+/// gap-closure check, only once every plan file of the phase is committed in
+/// the run's tree. An uncommitted plan, or git failing to answer, opens the
+/// never-silent stage-failure gate at Plan instead.
+pub(crate) fn handle_plan_success(
+    project_root: &Path,
+    state: &mut State,
+) -> Result<Option<StageLaunch>, CliError> {
+    let root: PathBuf = state
+        .worktree_path
+        .clone()
+        .unwrap_or_else(|| project_root.to_path_buf());
+    let reason = match uncommitted_plan_files(&root, state.phase) {
+        Ok(plans) if plans.is_empty() => {
+            return if state.gap_closure_pass {
+                handle_gaps_plan_outcome(project_root, state)
+            } else {
+                transition(project_root, state, Stage::Code)
+            };
+        }
+        Ok(plans) => format!(
+            "Plan reported success, but these plan files are not committed: {}. Code runs only \
+             committed plans; commit them, or reject to rerun Plan.",
+            plans.join(", ")
+        ),
+        Err(detail) => format!(
+            "[never-silent] Plan reported success, but git could not say whether the phase's \
+             plan files are committed ({detail})"
+        ),
+    };
+    handle_stage_failure(project_root, state, Stage::Plan, Some(reason))
+}
+
 /// After a gaps Plan pass (GATE-03, Pitfall 5): the pass must have written a
 /// gap-closure plan newer than the verification report, or it counts as a
 /// failure and the run gates with `no_gap_closure_plan`. A check that cannot
@@ -2887,6 +2966,90 @@ mod tests {
     use devflow_core::state::AgentKind;
     use devflow_core::test_support::{answer_open_gate, gate_answer_files, preanswer_gate};
     use devflow_core::workflow;
+
+    // ---- #305: a Plan success advances only over committed plans ----
+
+    /// A git repo at `root` holding one committed plan for `phase`; the plan's
+    /// repo-relative path.
+    fn repo_with_committed_plan(root: &Path, phase: PhaseId) -> String {
+        repo_with_head(root);
+        let dir = phase_dir_fixture(root, phase);
+        let plan = dir.join(format!("{}-01-PLAN.md", phase.padded()));
+        std::fs::write(&plan, "plan\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "plan"]);
+        format!(
+            ".planning/phases/{}-fixture/{}-01-PLAN.md",
+            phase.padded(),
+            phase.padded()
+        )
+    }
+
+    #[test]
+    fn a_committed_plan_is_not_reported_as_uncommitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(3051);
+        repo_with_committed_plan(dir.path(), phase);
+        assert_eq!(uncommitted_plan_files(dir.path(), phase), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn an_untracked_plan_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(3052);
+        repo_with_committed_plan(dir.path(), phase);
+        let second =
+            phase_dir_fixture(dir.path(), phase).join(format!("{}-02-PLAN.md", phase.padded()));
+        std::fs::write(second, "plan two\n").unwrap();
+        assert_eq!(
+            uncommitted_plan_files(dir.path(), phase),
+            Ok(vec![format!(
+                ".planning/phases/{p}-fixture/{p}-02-PLAN.md",
+                p = phase.padded()
+            )])
+        );
+    }
+
+    #[test]
+    fn a_modified_committed_plan_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(3053);
+        let plan = repo_with_committed_plan(dir.path(), phase);
+        std::fs::write(dir.path().join(&plan), "edited\n").unwrap();
+        assert_eq!(uncommitted_plan_files(dir.path(), phase), Ok(vec![plan]));
+    }
+
+    #[test]
+    fn another_phases_untracked_plan_is_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(3054);
+        repo_with_committed_plan(dir.path(), phase);
+        let other = PhaseId::new(3055);
+        let other_plan =
+            phase_dir_fixture(dir.path(), other).join(format!("{}-01-PLAN.md", other.padded()));
+        std::fs::write(other_plan, "other\n").unwrap();
+        assert_eq!(uncommitted_plan_files(dir.path(), phase), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_plan_under_an_ignored_planning_dir_is_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let phase = PhaseId::new(3056);
+        repo_with_head(dir.path());
+        std::fs::write(dir.path().join(".gitignore"), ".planning/\n").unwrap();
+        let plan =
+            phase_dir_fixture(dir.path(), phase).join(format!("{}-01-PLAN.md", phase.padded()));
+        std::fs::write(plan, "plan\n").unwrap();
+        assert_eq!(uncommitted_plan_files(dir.path(), phase), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_directory_git_cannot_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = uncommitted_plan_files(dir.path(), PhaseId::new(3057))
+            .expect_err("a directory outside any repository has no status");
+        assert!(err.contains("git status exited"), "{err}");
+    }
 
     /// 54.3 R3-C3: a refused relaunch's record names the launch it stopped, beside its
     /// existing fields.
