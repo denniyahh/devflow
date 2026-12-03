@@ -310,43 +310,6 @@ fn question_events_record_the_question_and_its_answer() {
     );
 }
 
-#[test]
-fn a_hook_that_never_exits_does_not_delay_the_question() {
-    let scratch = tempfile::tempdir().expect("scratch dir");
-    let marker = scratch.path().join("hook-started");
-    let fixture = AskFixture::new(Stage::Code);
-    fixture.edit_state(|state| {
-        state.gate_notify_cmd = Some(format!(
-            "printf started > '{}'; sleep 600",
-            marker.display()
-        ));
-    });
-    let mut client = AskClient::spawn(&fixture);
-    client.handshake();
-    let asked_at = Instant::now();
-    client.ask(CALL_ID, "Pick a budget", &OPTIONS);
-    let gate_id = fixture.wait_for_gate_id();
-    assert!(
-        asked_at.elapsed() < Duration::from_secs(5),
-        "the gate took {:?} to appear",
-        asked_at.elapsed()
-    );
-    let started = Instant::now();
-    while !marker.exists() && started.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(marker.exists(), "the notify hook was started");
-
-    answer(&fixture, &gate_id, "budget-30");
-    let answered_at = Instant::now();
-    let reply = client.reply(CALL_ID, Duration::from_secs(5));
-    assert!(
-        reply.is_some(),
-        "a call not resolved while the hook still sleeps (waited {:?})",
-        answered_at.elapsed()
-    );
-}
-
 /// How long an ending has to be observed after its trigger.
 const ENDING_WAIT: Duration = Duration::from_secs(5);
 

@@ -25,7 +25,6 @@
 //! both of its event lines are on the log; anything else, including every
 //! failure, sends it down the gate path above unchanged (D-12, D-19).
 
-use crate::pipeline_gate::fire_gate_notify_events;
 use crate::triage_client::{self, TransportFailure};
 use devflow_core::gates::{
     AwaitOutcome, Claim, GateAnswer, GateId, GateKind, Gates, WaiterRegistration,
@@ -613,7 +612,6 @@ impl Unanswered {
 struct OpenGate {
     gate_id: GateId,
     registration: WaiterRegistration,
-    notifier: Notifier,
     /// The stage's ask lock, released once the question has closed.
     ask_lock: liveness::Hold,
 }
@@ -1013,7 +1011,7 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
              awaiting `devflow gate answer`",
             phase.padded()
         );
-        let notifier = Notifier::spawn(args, spec, &gate_id);
+        emit_question_gate_fired(args, spec, &gate_id);
         emit_question_asked(args, spec, &gate_id, question.triage.as_ref());
         if let Some((reason, detail)) = &question.fallback {
             emit_triage_fallback(args, spec, *reason, detail);
@@ -1021,7 +1019,6 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
         question.gate = Some(OpenGate {
             gate_id,
             registration,
-            notifier,
             ask_lock,
         });
     }
@@ -1041,8 +1038,8 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
 }
 
 /// End a question's gate: finish the registration, close the question's own
-/// gate (identity checked, so a gate that replaced it survives), stop its
-/// notifier, record how it ended, and release the stage's ask lock last.
+/// gate (identity checked, so a gate that replaced it survives), record how
+/// it ended, and release the stage's ask lock last.
 fn close_gate(
     args: &AskArgs,
     spec: &QuestionSpec,
@@ -1053,7 +1050,6 @@ fn close_gate(
     let OpenGate {
         gate_id,
         registration,
-        notifier,
         ask_lock,
     } = gate;
     registration.finish();
@@ -1062,7 +1058,6 @@ fn close_gate(
     {
         eprintln!("devflow __ask: could not close phase {phase} {stage}'s gate {gate_id}: {error}");
     }
-    notifier.finish();
     match result {
         Ok(answer) => emit_question_answered(args, &gate_id, answer),
         Err(Unanswered::Closed {
@@ -1177,68 +1172,27 @@ impl<'a> RunWatch<'a> {
     }
 }
 
-/// The notify thread of one question: the gate's `gate_fired`, notify hook and
-/// `notify_fired`, run off the worker thread so a slow hook never delays the
-/// answer wait (D-11).
-struct Notifier {
-    /// Set once the question has ended; the hook run is then killed.
-    ended: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Notifier {
-    /// Start notifying for `spec`'s just-opened gate, with the run's persisted
-    /// notify command.
-    fn spawn(args: &AskArgs, spec: &QuestionSpec, gate_id: &GateId) -> Self {
-        let ended = Arc::new(AtomicBool::new(false));
-        let notify_cmd = match workflow::load_state(&args.project, args.phase) {
-            Ok(state) => state.gate_notify_cmd,
-            Err(error) => {
-                eprintln!(
-                    "devflow __ask: could not read the run state for its notify command: {error}"
-                );
-                None
-            }
-        };
-        let (project, phase, stage) = (args.project.clone(), args.phase, args.stage);
-        let context = render_question_context(spec);
-        let gate_id = gate_id.to_string();
-        let thread_ended = Arc::clone(&ended);
-        let thread = std::thread::Builder::new()
-            .name("ask-notify".to_string())
-            .spawn(move || {
-                // A question is an expected stop for an answer in every mode,
-                // never a failure, so it is not an unexpected gate.
-                fire_gate_notify_events(
-                    &project,
-                    phase,
-                    stage,
-                    &context,
-                    &context,
-                    GateKind::Question,
-                    &gate_id,
-                    false,
-                    notify_cmd.as_deref(),
-                    &|| thread_ended.load(Ordering::SeqCst),
-                );
-            })
-            .map_err(|error| {
-                eprintln!("devflow __ask: could not start the notify thread: {error}");
-            })
-            .ok();
-        Self { ended, thread }
-    }
-
-    /// The question has ended: kill a hook still running and wait for the
-    /// thread, which returns within one hook poll.
-    fn finish(mut self) {
-        self.ended.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            eprintln!("devflow __ask: the notify thread panicked");
-        }
-    }
+/// Record `gate_fired` for `spec`'s just-opened question gate, with the
+/// fields every gate's `gate_fired` carries. The server runs no notify hook
+/// and records no `notify_fired` (D-12, #321): the hook command comes only
+/// from the runner's environment, which this server never sees, because the
+/// agent's environment drops `DEVFLOW_GATE_NOTIFY_CMD` (WR-07). The runner
+/// notifies a question gate from its own environment (54.3-08). A question
+/// is an expected stop for an answer in every mode, never a failure, so it
+/// is not an unexpected gate.
+fn emit_question_gate_fired(args: &AskArgs, spec: &QuestionSpec, gate_id: &GateId) {
+    events::emit(
+        &args.project,
+        args.phase,
+        "gate_fired",
+        json!({
+            "stage": args.stage.to_string(),
+            "unexpected": false,
+            "context": render_question_context(spec),
+            "gate_kind": GateKind::Question,
+            "gate_id": gate_id.as_str(),
+        }),
+    );
 }
 
 /// Record `question_asked` for `spec`'s open gate (D-15), with its `triage`
