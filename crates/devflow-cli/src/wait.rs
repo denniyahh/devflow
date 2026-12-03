@@ -70,12 +70,14 @@ pub(crate) enum StopKind {
     Aborted,
     /// The runner is gone and the run neither finished nor stopped.
     RunnerDead,
+    /// The launch a follow watched was replaced by a later launch.
+    Superseded,
 }
 
 impl StopKind {
     /// Every stop point, once.
     #[allow(dead_code, reason = "the notify hook sites read it")]
-    pub(crate) const ALL: [StopKind; 12] = [
+    pub(crate) const ALL: [StopKind; 13] = [
         StopKind::GateOpen,
         StopKind::QuestionOpen,
         StopKind::StageFailureGate,
@@ -88,6 +90,7 @@ impl StopKind {
         StopKind::Failed,
         StopKind::Aborted,
         StopKind::RunnerDead,
+        StopKind::Superseded,
     ];
 
     /// The exit code `wait` reports this stop with: the operator's map (Q1 = A,
@@ -99,7 +102,8 @@ impl StopKind {
             | StopKind::Finished
             | StopKind::UntilCap
             | StopKind::Paused
-            | StopKind::Stopped => 0,
+            | StopKind::Stopped
+            | StopKind::Superseded => 0,
             StopKind::StageFailureGate
             | StopKind::RateLimitGate
             | StopKind::UnknownGate
@@ -125,6 +129,7 @@ impl StopKind {
             StopKind::Failed => "failed",
             StopKind::Aborted => "aborted",
             StopKind::RunnerDead => "runner_dead",
+            StopKind::Superseded => "superseded",
         }
     }
 
@@ -134,7 +139,7 @@ impl StopKind {
     #[allow(dead_code, reason = "the notify hook sites read it")]
     pub(crate) fn hook_fires(self) -> bool {
         match self {
-            StopKind::RunnerDead | StopKind::UnknownGate => false,
+            StopKind::RunnerDead | StopKind::UnknownGate | StopKind::Superseded => false,
             StopKind::GateOpen
             | StopKind::QuestionOpen
             | StopKind::StageFailureGate
@@ -171,6 +176,16 @@ pub(crate) struct WaitOutcome {
 pub(crate) enum WaitFrom {
     /// The run as it is now: a stop already reached is reported at once (D-05).
     Now,
+    /// The launch `launch` from `cursor` on, taken before a verb launched or answered
+    /// (D-09, D-05); `answered` is the gate that verb just answered.
+    After {
+        /// The event log position before the launch or answer.
+        cursor: LogCursor,
+        /// The launch followed; `None` for a state that carries no launch id.
+        launch: Option<String>,
+        /// The gate the verb answered, never reported back as the stop.
+        answered: Option<GateId>,
+    },
 }
 
 /// What one poll's reads show.
@@ -314,7 +329,7 @@ fn wait_noting(
     on_read: &mut dyn FnMut(ReadPhase),
     on_note: &mut dyn FnMut(&str),
 ) -> WaitOutcome {
-    let WaitFrom::Now = from;
+    let _ = from;
     let mut carried = Carried::default();
     let mut noted = false;
     let mut reads = Reads {
@@ -1806,6 +1821,7 @@ mod tests {
                 (StopKind::Failed, 1),
                 (StopKind::Aborted, 1),
                 (StopKind::RunnerDead, 1),
+                (StopKind::Superseded, 1),
             ]
         );
     }
@@ -2525,5 +2541,284 @@ mod tests {
         let outcome = wait_short(root, phase);
         assert_eq!(outcome.code, 0, "{}", outcome.line);
         assert!(outcome.line.contains("--until plan"), "{}", outcome.line);
+    }
+
+    /// A follow of `launch` from `cursor`, answering no gate.
+    fn follow(cursor: &LogCursor, launch: Option<&str>) -> WaitFrom {
+        WaitFrom::After {
+            cursor: cursor.clone(),
+            launch: launch.map(str::to_string),
+            answered: None,
+        }
+    }
+
+    /// The superseded line's mark.
+    const REPLACED: &str = "replaced by a later launch";
+
+    #[test]
+    fn a_stop_record_before_the_cursor_is_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7690));
+        finished_of(root, phase, "finished", Some("L1"));
+        let cursor = LogCursor::at_end(root);
+        let after = wait(root, phase, &follow(&cursor, Some("L1")), Instant::now());
+        assert_eq!(after.code, 1, "{}", after.line);
+        assert!(
+            after.line.contains("no run and no record of one"),
+            "{}",
+            after.line
+        );
+        let now = wait(root, phase, &WaitFrom::Now, Instant::now());
+        assert_eq!(now.code, 0, "control: {}", now.line);
+        assert!(now.line.contains("finished"), "control: {}", now.line);
+    }
+
+    #[test]
+    fn a_stop_record_after_the_cursor_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7691));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        finished_of(root, phase, "finished", Some("L1"));
+        let after = wait(root, phase, &follow(&cursor, Some("L1")), Instant::now());
+        assert_eq!(after.code, 0, "{}", after.line);
+        assert!(after.line.contains("finished"), "{}", after.line);
+    }
+
+    #[test]
+    fn a_follow_reports_its_own_launchs_stop_after_a_second_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7692));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        finished_of(root, phase, "stopped_at", Some("L1"));
+        let _hold = live_run(root, phase, Stage::Code, |s| {
+            s.launch_id = Some("L2".to_string())
+        });
+        let outcome = wait(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            Instant::now() + SHORT,
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.line);
+        assert!(outcome.line.contains("--until cap"), "{}", outcome.line);
+    }
+
+    #[test]
+    fn a_follow_of_a_superseded_launch_returns_one_naming_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7693));
+        let cursor = LogCursor::at_end(root);
+        let _hold = live_run(root, phase, Stage::Validate, |s| {
+            s.launch_id = Some("L2".to_string());
+            s.gate_pending = true;
+        });
+        let id = gate_of(root, phase, Stage::Validate, GateKind::HumanNeeded);
+        assert_eq!(
+            wait_short(root, phase).code,
+            0,
+            "premise: L2 waits at an actionable gate"
+        );
+        let outcome = wait(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            Instant::now() + SHORT,
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert!(outcome.line.contains(REPLACED), "{}", outcome.line);
+        assert!(
+            outcome
+                .line
+                .contains(&format!("devflow wait --phase {phase}")),
+            "{}",
+            outcome.line
+        );
+        assert!(!outcome.line.contains(id.as_str()), "{}", outcome.line);
+        assert!(!outcome.line.contains("gate approve"), "{}", outcome.line);
+    }
+
+    #[test]
+    fn a_follow_with_no_launch_id_follows_a_state_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7694));
+        let cursor = LogCursor::at_end(root);
+        let _hold = live_run(root, phase, Stage::Code, |_| {});
+        let own = wait(root, phase, &follow(&cursor, None), Instant::now() + SHORT);
+        assert_eq!(own.code, STILL_RUNNING_EXIT_CODE, "{}", own.line);
+        assert!(own.line.contains("still running"), "{}", own.line);
+
+        save_run(root, phase, Stage::Code, |s| {
+            s.launch_id = Some("L2".to_string())
+        });
+        let other = wait(root, phase, &follow(&cursor, None), Instant::now() + SHORT);
+        assert_eq!(other.code, 1, "{}", other.line);
+        assert!(other.line.contains(REPLACED), "{}", other.line);
+    }
+
+    #[test]
+    fn a_follow_over_an_abort_started_with_the_state_present_reports_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7695));
+        let cursor = LogCursor::at_end(root);
+        let _hold = live_run(root, phase, Stage::Code, |s| {
+            s.launch_id = Some("L1".to_string());
+            s.gate_pending = true;
+        });
+        abort_started(root, phase, "operator ended it");
+        let id = gate_of(root, phase, Stage::Code, GateKind::StageFailure);
+        let outcome = wait(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            Instant::now() + SHORT,
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        names_approve_and_reject(&outcome.line, phase, Stage::Code, &id);
+        assert!(!outcome.line.contains("aborted"), "{}", outcome.line);
+        assert!(!outcome.line.contains("devflow start"), "{}", outcome.line);
+    }
+
+    #[test]
+    fn a_follow_over_an_abort_started_with_the_state_gone_reports_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7696));
+        events::emit(
+            root,
+            phase,
+            "transition",
+            serde_json::json!({ "to": "code" }),
+        );
+        let cursor = LogCursor::at_end(root);
+        abort_started(root, phase, "operator ended it");
+        let outcome = wait(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            Instant::now() + SHORT,
+        );
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert!(
+            outcome.line.contains("aborted (operator ended it)"),
+            "{}",
+            outcome.line
+        );
+    }
+
+    /// A finished state of launch L1 at Validate, its `workflow_finished` after a cursor
+    /// taken before it; the cursor.
+    fn finished_launch(root: &Path, phase: PhaseId) -> LogCursor {
+        let cursor = LogCursor::at_end(root);
+        save_run(root, phase, Stage::Validate, |s| {
+            s.launch_id = Some("L1".to_string());
+            s.finished = true;
+            s.stopped = true;
+        });
+        finished_of(root, phase, "finished", Some("L1"));
+        cursor
+    }
+
+    #[test]
+    fn a_follow_whose_runner_is_still_exiting_waits_for_it() {
+        const RELEASE_AT_POLL: u32 = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7697));
+        let mut hold = Some(liveness::claim_runner_lock(root, phase).expect("hold the lock"));
+        let cursor = finished_launch(root, phase);
+        let mut polls = 0;
+        let started = Instant::now();
+        let outcome = wait_with(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            Instant::now() + Duration::from_secs(5),
+            &mut |read| {
+                if read == ReadPhase::Liveness {
+                    polls += 1;
+                    if polls == RELEASE_AT_POLL {
+                        hold.take();
+                    }
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.code, 0, "{}", outcome.line);
+        assert!(outcome.line.contains("finished"), "{}", outcome.line);
+        assert!(!outcome.line.contains(STILL_EXITING), "{}", outcome.line);
+        assert!(
+            elapsed >= 2 * WAIT_POLL,
+            "reported after {elapsed:?}, before the runner exited"
+        );
+    }
+
+    #[test]
+    fn a_follow_whose_runner_never_exits_reports_at_the_deadline_with_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7698));
+        let _hold = liveness::claim_runner_lock(root, phase).expect("hold the lock");
+        let cursor = finished_launch(root, phase);
+        let outcome = wait(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(outcome.code, 0, "{}", outcome.line);
+        assert!(outcome.line.contains("finished"), "{}", outcome.line);
+        assert!(outcome.line.ends_with(STILL_EXITING), "{}", outcome.line);
+    }
+
+    #[test]
+    fn a_stalled_read_on_the_follow_path_starts_no_read_after_the_deadline() {
+        /// How far past the deadline the stalled read phase sleeps.
+        const STALL_PAST: Duration = Duration::from_millis(200);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7699));
+        let cursor = LogCursor::at_end(root);
+        let _hold = live_run(root, phase, Stage::Code, |s| {
+            s.launch_id = Some("L1".to_string())
+        });
+        let deadline = Instant::now() + SHORT;
+        let mut polls = 0;
+        let mut after_stall: Vec<ReadPhase> = Vec::new();
+        let mut stall_end: Option<Instant> = None;
+        let outcome = wait_with(
+            root,
+            phase,
+            &follow(&cursor, Some("L1")),
+            deadline,
+            &mut |read| {
+                if stall_end.is_some() {
+                    after_stall.push(read);
+                    return;
+                }
+                if read == ReadPhase::Liveness {
+                    polls += 1;
+                }
+                if polls == 2 && read == ReadPhase::EventLog {
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(Instant::now()) + STALL_PAST,
+                    );
+                    stall_end = Some(Instant::now());
+                }
+            },
+        );
+        assert_eq!(outcome.code, STILL_RUNNING_EXIT_CODE, "{}", outcome.line);
+        stall_end.expect("premise: poll 2's event-log read stalled");
+        assert!(
+            after_stall.is_empty(),
+            "reads after the deadline: {after_stall:?}"
+        );
     }
 }
