@@ -695,7 +695,8 @@ fn start_warns_when_lingering_is_off() {
             .start_command(&stubs)
             .output()
             .expect("run devflow start");
-        assert!(out.status.success(), "start failed:\n{}", text(&out));
+        // Rule case 2 (#376): the agent waits, so start follows its run to 75.
+        common::the_still_running_line(&out, &case.phase.to_string());
         assert!(
             case.recorded_runner_pid().is_some(),
             "start did not launch through systemd-run:\n{}",
@@ -736,7 +737,8 @@ fn start_through_the_fake_launcher_returns_while_the_run_is_live() {
         "start did not return while the runner lives",
     );
     let out = guard.output_within(Duration::from_secs(1));
-    assert!(out.status.success(), "start failed:\n{}", text(&out));
+    // Rule case 2 (#376): the agent waits, so start follows its run to 75.
+    common::the_still_running_line(&out, &case.phase.to_string());
     assert!(
         case.runner_lock_live(),
         "runner lock not live after start:\n{}",
@@ -790,11 +792,14 @@ fn start_waits_for_a_deactivating_unit_then_launches() {
 
     fs::remove_file(&marker).unwrap();
     let out = guard.output_within(START_RETURNS_WITHIN);
-    assert!(
-        out.status.success(),
+    // Rule case 2 (#376): once launched, start follows the waiting agent to 75.
+    assert_eq!(
+        out.status.code(),
+        Some(common::STILL_RUNNING),
         "start did not launch once the unit read inactive:\n{}",
         text(&out)
     );
+    common::the_still_running_line(&out, &case.phase.to_string());
     assert!(
         case.runner_lock_live(),
         "runner lock not live after start:\n{}",
@@ -940,11 +945,8 @@ fn stop_reports_crashed_when_the_runner_was_killed() {
         .start_command(&stubs)
         .output()
         .expect("run devflow start");
-    assert!(
-        started.status.success(),
-        "start failed:\n{}",
-        text(&started)
-    );
+    // Rule case 2 (#376): the agent waits, so start follows its run to 75.
+    common::the_still_running_line(&started, &case.phase.to_string());
     common::wait_for(
         || agent_pid.is_file(),
         START_RETURNS_WITHIN,
@@ -1128,11 +1130,15 @@ fn two_concurrent_starts_launch_one_run_and_refuse_the_other() {
         .start_command(&stubs)
         .output()
         .expect("run devflow start");
-    assert!(
-        launched.status.success(),
+    // Rule case 2 (#376): once the holder is free start launches and follows its
+    // waiting agent to 75.
+    assert_eq!(
+        launched.status.code(),
+        Some(common::STILL_RUNNING),
         "start did not launch once the holder was free:\n{}",
         text(&launched)
     );
+    common::the_still_running_line(&launched, &case.phase.to_string());
     let runner = case.recorded_runner_pid();
     assert!(
         runner.is_some() && case.runner_lock_live(),
@@ -1195,10 +1201,12 @@ fn start_racing_discard_never_leaves_a_run_without_its_worktree() {
 
     let launched = case.start_in_a_worktree(&stubs);
     assert!(
-        launched.status.success() && case.runner_lock_live(),
+        launched.status.code() == Some(common::STILL_RUNNING) && case.runner_lock_live(),
         "start did not launch in a worktree:\n{}",
         text(&launched)
     );
+    // Rule case 2 (#376): the agent waits, so start follows its run to 75.
+    common::the_still_running_line(&launched, &case.phase.to_string());
     assert!(
         case.worktree_and_state_remain(),
         "start left no worktree and state:\n{}",
