@@ -3381,6 +3381,7 @@ fn remove_discarded(
             }
         }
     }
+    let mut state_gone = true;
     if let Some(path) = &items.state {
         match workflow::clear_state(project_root, phase) {
             Ok(true) => println!("removed run state {}", path.display()),
@@ -3388,12 +3389,16 @@ fn remove_discarded(
             Ok(false) => {}
             Err(err) => {
                 failed = true;
+                state_gone = false;
                 println!(
                     "warning: could not remove the run state {}: {err}",
                     path.display()
                 );
             }
         }
+    }
+    if state_gone {
+        registry::deregister(project_root, phase);
     }
     if items.unmerged.is_some() {
         match git.delete_branch(&items.branch, true) {
