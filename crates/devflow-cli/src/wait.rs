@@ -309,7 +309,7 @@ struct Carried {
     last_stage: Option<Stage>,
     /// Whether the last liveness read ran out of time.
     slow: bool,
-    /// A terminal stop whose runner was still exiting.
+    /// A terminal stop whose runner was still exiting, as of the latest poll.
     exiting: Option<WaitOutcome>,
 }
 
@@ -373,10 +373,12 @@ fn wait_noting(
             }
             Observation::Running { stage, slow } => {
                 carried.failed_loads = 0;
+                carried.exiting = None;
                 carried.last_stage = stage.or(carried.last_stage);
                 carried.slow = slow;
             }
             Observation::Unloadable(error) => {
+                carried.exiting = None;
                 carried.failed_loads += 1;
                 if carried.failed_loads >= 2 {
                     return unloadable(phase, &error);
@@ -2690,6 +2692,47 @@ mod tests {
             elapsed >= 2 * WAIT_POLL,
             "reported after {elapsed:?}, before the runner exited"
         );
+    }
+
+    /// A live Code run at `phase` whose state records a stop the runner is still exiting
+    /// from; the runner lock is held in this process.
+    fn exiting_stop(root: &Path, phase: PhaseId) -> liveness::Hold {
+        live_run(root, phase, Stage::Code, |s| {
+            s.stopped = true;
+            s.stop_reason = Some("the stage failed".to_string());
+        })
+    }
+
+    #[test]
+    fn a_held_stop_is_dropped_once_a_later_poll_sees_the_run_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7790));
+        let _hold = exiting_stop(root, phase);
+        let mut state_reads = 0;
+        let outcome = wait_between(root, phase, Instant::now() + 3 * WAIT_POLL, &mut || {
+            state_reads += 1;
+            if state_reads == 2 {
+                save_run(root, phase, Stage::Code, |_| {});
+            }
+        });
+        assert!(state_reads >= 2, "premise: a second poll read the state");
+        assert_eq!(outcome.code, STILL_RUNNING_EXIT_CODE, "{}", outcome.line);
+        assert!(outcome.line.contains("still running"), "{}", outcome.line);
+    }
+
+    #[test]
+    fn a_held_stop_still_exiting_at_the_deadline_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(7791));
+        let _hold = exiting_stop(root, phase);
+        let outcome = wait(root, phase, &WaitFrom::Now, Instant::now() + 3 * WAIT_POLL);
+        assert_eq!(outcome.code, 1, "{}", outcome.line);
+        assert!(
+            outcome.line.contains("the stage failed"),
+            "{}",
+            outcome.line
+        );
+        assert!(outcome.line.ends_with(STILL_EXITING), "{}", outcome.line);
     }
 
     #[test]
