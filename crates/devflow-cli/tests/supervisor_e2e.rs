@@ -165,6 +165,27 @@ fn run_start_with(
 /// stage chain to reach its stop point.
 const RUN_WAIT: Duration = Duration::from_secs(60);
 
+/// A `(code, line)` stop at a run's `--until <stage>` cap (#376, D-03): exit 0 and
+/// the cap's line.
+fn assert_until_cap(phase: PhaseId, stage: &str, (code, line): (i32, String)) {
+    assert_eq!(code, 0, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase {phase}: stopped after {stage} completed (--until {stage}) — "
+        )),
+        "{line}"
+    );
+}
+
+/// A `(code, line)` stop at a finished run (#376, D-03): exit 0 and the finish line.
+fn assert_finished(phase: PhaseId, (code, line): (i32, String)) {
+    assert_eq!(code, 0, "{line}");
+    assert!(
+        line.starts_with(&format!("phase {phase}: finished — ")),
+        "{line}"
+    );
+}
+
 /// A fake `claude` that answers `--version` and the canary like
 /// [`WAITING_CLAUDE`], commits one empty commit as its "work", prints the
 /// success marker and exits 0 on its own.
@@ -289,11 +310,8 @@ fn sigterm_stops_for(shape: Shape, phase: PhaseId) {
     let _reaper = common::LaunchedRunReaper::for_home(&home, &root, phase);
 
     let output = run_start(&home, &root, phase, &fake_bin, shape);
-    assert!(
-        output.status.success(),
-        "{shape:?}: start failed\nstderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Rule case 2 (#376): the agent parks by design, so start follows to 75.
+    common::the_still_running_line(&output, &phase.to_string());
     let pid = recorded_runner_pid(&home, &root, phase)
         .unwrap_or_else(|| panic!("{shape:?}: start launched no runner"));
     assert!(
@@ -366,10 +384,11 @@ fn finishing_run_advances_for(shape: Shape, phase: PhaseId) {
     let _reaper = common::LaunchedRunReaper::for_home(&home, &root, phase);
 
     let output = run_start_with(&home, &root, phase, &fake_bin, shape, &["--until", "code"]);
-    assert!(
-        output.status.success(),
-        "{shape:?}: start failed\nstderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+    // Rule case 3 (#376): the chain stops at its cap, perhaps after a 75.
+    assert_until_cap(
+        phase,
+        "code",
+        common::follow_to_a_stop(&home, &root, &phase.to_string(), output, None),
     );
     assert!(
         holds_within(RUN_WAIT, || stage_launched_count(&root, phase) >= 2),
@@ -431,10 +450,10 @@ fn capture_supervisor_owns_a_fake_agent_and_records_devflow_result() {
         Shape::Capture,
         &["--until", "plan"],
     );
-    assert!(
-        output.status.success(),
-        "start failed\nstderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_until_cap(
+        phase,
+        "plan",
+        common::follow_to_a_stop(&home, &root, &phase.to_string(), output, None),
     );
     assert!(
         holds_within(RUN_WAIT, || devflow_core::workflow::load_state(
@@ -561,10 +580,8 @@ fn two_concurrent_starts_yield_exactly_one_live_supervisor() {
     let first = spawn_start(&home, &root, phase, &fake_bin);
     let second = spawn_start(&home, &root, phase, &fake_bin);
     let outputs = [
-        first.wait_with_output().expect("wait for the first start"),
-        second
-            .wait_with_output()
-            .expect("wait for the second start"),
+        common::output_within_the_follow(first, "the first start"),
+        common::output_within_the_follow(second, "the second start"),
     ];
 
     let report = |output: &Output| {
@@ -575,21 +592,28 @@ fn two_concurrent_starts_yield_exactly_one_live_supervisor() {
             String::from_utf8_lossy(&output.stderr)
         )
     };
-    let winners = outputs
+    // Rule case 2 (#376): the winner's agent parks, so it follows to 75.
+    let winners: Vec<&Output> = outputs
         .iter()
-        .filter(|output| output.status.success())
-        .count();
+        .filter(|output| output.status.code() == Some(common::STILL_RUNNING))
+        .collect();
     assert_eq!(
-        winners,
+        winners.len(),
         1,
-        "exactly one racing start must succeed\nfirst: {}\nsecond: {}",
+        "exactly one racing start must launch and follow its run\nfirst: {}\nsecond: {}",
         report(&outputs[0]),
         report(&outputs[1])
     );
+    common::the_still_running_line(winners[0], &phase.to_string());
     let loser = outputs
         .iter()
-        .find(|output| !output.status.success())
+        .find(|output| output.status.code() != Some(common::STILL_RUNNING))
         .expect("one start lost");
+    assert!(
+        !loser.status.success(),
+        "the loser is refused\n{}",
+        report(loser)
+    );
     let stderr = String::from_utf8_lossy(&loser.stderr);
     // While the winner launches its unit, its phase holder decides, and the loser is
     // told to run again once that verb returns; once its runner holds the runner lock,
@@ -657,12 +681,10 @@ fn two_starts_for_different_phases_yield_two_live_supervisors() {
     let first = spawn_start(&home, &roots[0], phases[0], &fake_bin);
     let second = spawn_start(&home, &roots[1], phases[1], &fake_bin);
     for (child, phase) in [first, second].into_iter().zip(phases) {
-        let output = child.wait_with_output().expect("wait for start");
-        assert!(
-            output.status.success(),
-            "phase {phase}: a start with no rival for its phase must succeed\nstderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = common::output_within_the_follow(child, &format!("phase {phase}'s start"));
+        // Rule case 2 (#376): a start with no rival launches, and its parked agent
+        // makes the follow exit 75.
+        common::the_still_running_line(&output, &phase.to_string());
     }
 
     let runners = live_runners(&home);
@@ -1121,7 +1143,8 @@ impl FinishRig {
     }
 
     /// `devflow start --phase N --agent claude --mode auto`, plus `extra`, in
-    /// a phase worktree. Asserts the start itself succeeded.
+    /// a phase worktree. The start follows its run (#376), so the caller passes
+    /// the output to [`follow`](Self::follow) and asserts the stop it expects.
     fn start(&self, extra: &[&str]) -> Output {
         self.start_in("auto", extra)
     }
@@ -1138,7 +1161,7 @@ impl FinishRig {
             "printf 'notify stage=%s\\n' \"$DEVFLOW_GATE_STAGE\" >> '{}'",
             self.notify_log().display()
         );
-        let output = common::hermetic_devflow(&self.home)
+        common::hermetic_devflow(&self.home)
             .args([
                 "start",
                 "--phase",
@@ -1154,14 +1177,40 @@ impl FinishRig {
             .hermetic_path(path)
             .env("DEVFLOW_GATE_NOTIFY_CMD", notify_cmd)
             .output()
-            .expect("run devflow start");
+            .expect("run devflow start")
+    }
+
+    /// Rule case 3 (#376): `output`, a following verb's, followed to the run's next
+    /// stop with `devflow wait`; that stop's code and line. `answered` is the gate the
+    /// verb answered, which the stop must not name.
+    fn follow(&self, output: Output, answered: Option<&str>) -> (i32, String) {
+        common::follow_to_a_stop(
+            &self.home,
+            &self.root,
+            &self.phase.to_string(),
+            output,
+            answered,
+        )
+    }
+
+    /// A `(code, line)` stop at the run's open Validate gate (#376, D-03): exit 0
+    /// and the gate line naming its approve command with the gate file's
+    /// `--gate-id` (Plan 02).
+    fn assert_at_validate_gate(&self, (code, line): (i32, String)) {
+        let phase = self.phase;
+        assert_eq!(code, 0, "{line}");
         assert!(
-            output.status.success(),
-            "start failed\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            line.starts_with(&format!("phase {phase}: waiting at its validate gate — ")),
+            "{line}"
         );
-        output
+        let gate = self.validate_gate();
+        let gate_id = gate["gate_id"].as_str().expect("a gate id");
+        assert!(
+            line.contains(&format!(
+                "`devflow gate approve {phase} --stage validate --gate-id {gate_id}`"
+            )),
+            "{line}"
+        );
     }
 
     fn events(&self) -> Vec<serde_json::Value> {
@@ -1237,7 +1286,7 @@ fn a_run_that_passes_validate_finishes_and_keeps_its_worktree() {
     let rig = FinishRig::new(phase);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    assert_finished(phase, rig.follow(rig.start(&[]), None));
     rig.wait_for_end();
     let log = rig.events_text();
     let events = rig.events();
@@ -1245,15 +1294,8 @@ fn a_run_that_passes_validate_finishes_and_keeps_its_worktree() {
     let finished = rig.positions("workflow_finished");
     assert_eq!(finished.len(), 1, "one workflow_finished; events:\n{log}");
     let finish = &events[finished[0]];
-    let payload: serde_json::Map<String, serde_json::Value> = finish
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(key, _)| !["v", "ts", "phase", "event"].contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
     assert_eq!(
-        serde_json::Value::Object(payload),
+        payload_fields(finish),
         serde_json::json!({"reason": "finished", "shipped": false}),
         "the terminal payload; events:\n{log}"
     );
@@ -1321,18 +1363,30 @@ fn finished_payloads(rig: &FinishRig) -> Vec<serde_json::Value> {
     rig.events()
         .into_iter()
         .filter(|event| event["event"] == "workflow_finished")
-        .map(|event| {
-            serde_json::Value::Object(
-                event
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .filter(|(key, _)| !["v", "ts", "phase", "event"].contains(&key.as_str()))
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-            )
-        })
+        .map(|event| payload_fields(&event))
         .collect()
+}
+
+/// A `workflow_finished` event's payload fields. Its `launch_id` (Plan 12: every stop
+/// record names its launch) must be a 16-digit hex id and is left out, because each
+/// run draws a fresh one.
+fn payload_fields(event: &serde_json::Value) -> serde_json::Value {
+    let launch = event["launch_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the stop record names its launch: {event}"));
+    assert!(
+        launch.len() == 16 && launch.chars().all(|digit| digit.is_ascii_hexdigit()),
+        "a 16-digit hex launch id: {event}"
+    );
+    serde_json::Value::Object(
+        event
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| !["v", "ts", "phase", "event", "launch_id"].contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 /// The kept state file of `rig`'s run, read as JSON so an absent field fails
@@ -1354,7 +1408,11 @@ fn an_until_halt_finishes_with_stopped_at_and_notifies_once() {
     let rig = FinishRig::new(phase);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&["--until", "plan"]);
+    assert_until_cap(
+        phase,
+        "plan",
+        rig.follow(rig.start(&["--until", "plan"]), None),
+    );
     rig.wait_for_end();
     let log = rig.events_text();
 
@@ -1392,7 +1450,7 @@ fn an_until_validate_run_that_passes_finishes_as_finished() {
     let rig = FinishRig::new(phase);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&["--until", "validate"]);
+    assert_finished(phase, rig.follow(rig.start(&["--until", "validate"]), None));
     rig.wait_for_end();
     let log = rig.events_text();
 
@@ -1420,7 +1478,7 @@ fn a_finished_run_is_kept_by_cleanup_and_refused_by_resume() {
     let rig = FinishRig::new(phase);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    assert_finished(phase, rig.follow(rig.start(&[]), None));
     rig.wait_for_end();
     let state = rig.state();
     assert!(state.finished, "premise: the run finished: {state:?}");
@@ -1528,7 +1586,7 @@ fn a_gaps_found_report_never_reads_as_passed() {
     )]);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_in("supervise", &[]);
+    rig.assert_at_validate_gate(rig.follow(rig.start_in("supervise", &[]), None));
     common::wait_for(
         || {
             rig.events().iter().any(|event| {
@@ -1712,7 +1770,7 @@ fn a_gaps_found_validate_runs_plan_gaps_then_execute_gaps_only_then_passes() {
     rig.stub_gsd(&gap_round_replies());
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&[]);
+    assert_finished(phase, rig.follow(rig.start(&[]), None));
     rig.wait_for_end();
     let log = rig.events_text();
     let prompts = logged_prompts(&rig);
@@ -1769,6 +1827,8 @@ fn an_until_validate_run_with_gaps_runs_the_gap_loop() {
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
     let output = rig.start(&["--until", "validate"]);
+    let start_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_finished(phase, rig.follow(output, None));
     rig.wait_for_end();
     let log = rig.events_text();
     let prompts = logged_prompts(&rig);
@@ -1791,11 +1851,11 @@ fn an_until_validate_run_with_gaps_runs_the_gap_loop() {
         vec![serde_json::json!({"reason": "finished", "shipped": false})],
         "exactly one finish; events:\n{log}"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Plan 13: start writes its pre-follow notes on stderr.
     assert_eq!(
-        stdout.matches(UNTIL_VALIDATE_NOTICE).count(),
+        start_stderr.matches(UNTIL_VALIDATE_NOTICE).count(),
         1,
-        "start prints the notice once:\n{stdout}"
+        "start prints the notice once, on stderr:\n{start_stderr}"
     );
     let noop: Vec<_> = rig
         .events()
@@ -1812,6 +1872,8 @@ fn an_until_validate_run_with_gaps_runs_the_gap_loop() {
     let _control_reaper =
         common::LaunchedRunReaper::for_home(&control.home, &control.root, control_phase);
     let control_output = control.start(&["--until", "plan"]);
+    let control_stderr = String::from_utf8_lossy(&control_output.stderr).into_owned();
+    assert_until_cap(control_phase, "plan", control.follow(control_output, None));
     control.wait_for_end();
     let control_log = control.events_text();
     assert_eq!(
@@ -1825,8 +1887,8 @@ fn an_until_validate_run_with_gaps_runs_the_gap_loop() {
         "control: no Code launched; prompts: {control_prompts:?}"
     );
     assert!(
-        !String::from_utf8_lossy(&control_output.stdout).contains(UNTIL_VALIDATE_NOTICE),
-        "control: --until plan prints no notice"
+        !control_stderr.contains(UNTIL_VALIDATE_NOTICE),
+        "control: --until plan prints no notice: {control_stderr}"
     );
     assert!(
         !control_log.contains("until_noop"),
@@ -1846,8 +1908,13 @@ impl FinishRig {
             .expect("the worktree exists")
     }
 
-    /// `devflow gate <answer> N --stage validate`, asserting it exits 0.
-    fn answer_validate(&self, answer: &str) {
+    /// `devflow gate <answer> N --stage validate`, followed to the run's next stop
+    /// (#376, rule case 3), which must not name the gate it answered; that stop.
+    fn answer_validate(&self, answer: &str) -> (i32, String) {
+        let answered = self.validate_gate()["gate_id"]
+            .as_str()
+            .expect("the answered gate's id")
+            .to_string();
         let output = common::hermetic_devflow(&self.home)
             .args([
                 "gate",
@@ -1860,12 +1927,7 @@ impl FinishRig {
             .arg(&self.root)
             .output()
             .expect("run devflow gate");
-        assert!(
-            output.status.success(),
-            "gate {answer} exits 0\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        self.follow(output, Some(&answered))
     }
 
     /// The Validate gates fired so far.
@@ -1941,7 +2003,7 @@ fn approving_a_clean_pass_after_a_new_commit_runs_validate_again() {
     rig.stub_gsd(&always_passed());
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_in("supervise", &[]);
+    rig.assert_at_validate_gate(rig.follow(rig.start_in("supervise", &[]), None));
     rig.wait_for_validate_gates(1);
     let worktree = rig.worktree();
     fs::write(worktree.join("after-validate.txt"), "new\n").unwrap();
@@ -1950,7 +2012,7 @@ fn approving_a_clean_pass_after_a_new_commit_runs_validate_again() {
         &worktree,
         &["commit", "-q", "-m", "a commit after Validate"],
     );
-    rig.answer_validate("approve");
+    rig.assert_at_validate_gate(rig.answer_validate("approve"));
     rig.wait_for_validate_gates(2);
     let log = rig.events_text();
     assert!(
@@ -1968,7 +2030,7 @@ fn approving_a_clean_pass_after_a_new_commit_runs_validate_again() {
     assert_eq!(first["gsd_status"], "passed", "{first}");
 
     // Control: the same approve over the PASS on HEAD finishes.
-    rig.answer_validate("approve");
+    assert_finished(phase, rig.answer_validate("approve"));
     common::wait_for(
         || !rig.positions("workflow_finished").is_empty(),
         RUN_WAIT,
@@ -2009,12 +2071,12 @@ fn approving_a_clean_pass_over_an_uncommitted_change_runs_validate_again() {
     rig.stub_gsd(&always_passed());
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_in("supervise", &[]);
+    rig.assert_at_validate_gate(rig.follow(rig.start_in("supervise", &[]), None));
     rig.wait_for_validate_gates(1);
     let worktree = rig.worktree();
     let loose = worktree.join("uncommitted.txt");
     fs::write(&loose, "not committed\n").unwrap();
-    rig.answer_validate("approve");
+    rig.assert_at_validate_gate(rig.answer_validate("approve"));
     rig.wait_for_validate_gates(2);
     let log = rig.events_text();
     assert!(
@@ -2047,7 +2109,7 @@ fn approving_a_clean_pass_over_an_uncommitted_change_runs_validate_again() {
     );
 
     fs::remove_file(&loose).unwrap();
-    rig.answer_validate("approve");
+    rig.assert_at_validate_gate(rig.answer_validate("approve"));
     rig.wait_for_validate_gates(3);
     let log = rig.events_text();
     assert!(
@@ -2064,7 +2126,7 @@ fn approving_a_clean_pass_over_an_uncommitted_change_runs_validate_again() {
     assert_eq!(second["agent_pass_on_head"], false, "{second}");
 
     // Control: after a Validate over the clean tree, the same approve finishes.
-    rig.answer_validate("approve");
+    assert_finished(phase, rig.answer_validate("approve"));
     common::wait_for(
         || !rig.positions("workflow_finished").is_empty(),
         RUN_WAIT,
@@ -2094,8 +2156,12 @@ fn rejecting_a_clean_validate_pass_runs_gsd_quick_with_the_note() {
     rig.stub_gsd(&always_passed());
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start_in("supervise", &[]);
+    rig.assert_at_validate_gate(rig.follow(rig.start_in("supervise", &[]), None));
     rig.wait_for_validate_gates(1);
+    let answered = rig.validate_gate()["gate_id"]
+        .as_str()
+        .expect("the answered gate's id")
+        .to_string();
     let output = common::hermetic_devflow(&rig.home)
         .args(["gate", "reject", &phase.to_string(), "--stage", "validate"])
         .args(["--note", NOTE])
@@ -2103,12 +2169,8 @@ fn rejecting_a_clean_validate_pass_runs_gsd_quick_with_the_note() {
         .arg(&rig.root)
         .output()
         .expect("run devflow gate reject");
-    assert!(
-        output.status.success(),
-        "gate reject exits 0\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Rule case 3 (#376): the reject follows to the next Validate gate.
+    rig.assert_at_validate_gate(rig.follow(output, Some(&answered)));
     rig.wait_for_validate_gates(2);
     let log = rig.events_text();
     let prompts = logged_prompts(&rig);
@@ -2174,11 +2236,12 @@ fn response_files(rig: &FinishRig) -> Vec<String> {
 /// anything is written: it exits non-zero, names the answers that apply,
 /// writes no response file, and the gate stays pending. That refused answer is
 /// the control, the same command with only the note changed. The reject with
-/// a note then exits 0 and prints the `/gsd-quick` route with the note, and the
-/// next Code prompt runs `/gsd-quick` with that note byte for byte: the
-/// printed route is the route run.
+/// a note then follows the run to its next Validate gate (#376: exit 0 and that
+/// gate's line, no route report), its `gate_resolved` records the `quick` route,
+/// and the next Code prompt runs `/gsd-quick` with that note byte for byte: the
+/// recorded route is the route run.
 #[test]
-fn a_validate_gate_names_the_route_its_reject_prints_and_runs() {
+fn a_validate_gate_names_the_route_its_reject_records_and_runs() {
     const NOTE: &str = "keep the --quiet alias and document it in the help";
     let phase = PhaseId::new(94);
     let rig = FinishRig::with_claude(phase, |dir| gap_loop_claude(dir, phase));
@@ -2194,7 +2257,7 @@ fn a_validate_gate_names_the_route_its_reject_prints_and_runs() {
             .expect("run devflow gate reject")
     };
 
-    rig.start_in("supervise", &[]);
+    rig.assert_at_validate_gate(rig.follow(rig.start_in("supervise", &[]), None));
     rig.wait_for_validate_gates(1);
     let gate = rig.validate_gate();
     assert_eq!(gate["gate_kind"], "clean_pass", "{gate}");
@@ -2231,21 +2294,18 @@ fn a_validate_gate_names_the_route_its_reject_prints_and_runs() {
         "the gate stays pending"
     );
 
+    let answered = gate["gate_id"].as_str().expect("the answered gate's id");
     let output = reject(NOTE);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    // D-04 (#376): the reject's one stdout line is its follow's, not a route report;
+    // the route it ran is the one `gate_resolved` records.
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
-        output.status.success(),
-        "gate reject exits 0\nstdout: {stdout}\nstderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !stdout.contains("route:"),
+        "the reject prints no route report: {stdout}"
     );
-    assert!(
-        stdout.contains("route: quick") && stdout.contains("`/gsd-quick`"),
-        "the reject prints the /gsd-quick route: {stdout}"
-    );
-    assert!(
-        stdout.contains(NOTE),
-        "the print carries the note: {stdout}"
-    );
+    rig.assert_at_validate_gate(rig.follow(output, Some(answered)));
+    let resolved = rig.resolved()[0].clone();
+    assert_eq!(resolved["route"], "quick", "{resolved}");
     rig.wait_for_validate_gates(2);
     let prompts = logged_prompts(&rig);
     let quick = prompts
@@ -2290,7 +2350,7 @@ fn a_no_worktree_run_that_passes_validate_finishes_the_same_way() {
     let rig = FinishRig::new(phase);
     let _reaper = common::LaunchedRunReaper::for_home(&rig.home, &rig.root, phase);
 
-    rig.start(&["--no-worktree"]);
+    assert_finished(phase, rig.follow(rig.start(&["--no-worktree"]), None));
     rig.wait_for_end();
     let log = rig.events_text();
     let events = rig.events();
@@ -2299,15 +2359,8 @@ fn a_no_worktree_run_that_passes_validate_finishes_the_same_way() {
     let finished = rig.positions("workflow_finished");
     assert_eq!(finished.len(), 1, "one workflow_finished; events:\n{log}");
     let finish = &events[finished[0]];
-    let payload: serde_json::Map<String, serde_json::Value> = finish
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(key, _)| !["v", "ts", "phase", "event"].contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
     assert_eq!(
-        serde_json::Value::Object(payload),
+        payload_fields(finish),
         serde_json::json!({"reason": "finished", "shipped": false}),
         "the terminal payload; events:\n{log}"
     );
