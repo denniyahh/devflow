@@ -33,7 +33,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
 /// The service-manager tools DevFlow runs by name, each faked in
@@ -1003,4 +1003,117 @@ fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
             files.push(path);
         }
     }
+}
+
+/// The exit code `devflow wait`, and every verb that follows its own launch or
+/// answer, returns while the run is still running (D-03).
+pub const STILL_RUNNING: i32 = 75;
+
+/// How many `devflow wait --phase N` calls [`follow_to_a_stop`] makes after a
+/// still-running result before it gives up. Each call is bounded by the 8 s
+/// follow, so the helper ends within `FOLLOW_CALLS` x 8 s plus process start.
+pub const FOLLOW_CALLS: u32 = 8;
+
+/// D-04, operator decision 4: `output`'s stdout is exactly one line; that line.
+pub fn the_one_stdout_line(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly one stdout line\nstatus: {:?}\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    lines[0].to_string()
+}
+
+/// Rule case 3 of the e2e adaptation (#376, R2-M7): a scenario that expects a
+/// stop but whose timing may return 75 (still running) first. Returns `first`'s
+/// code and its one stdout line when that code is not 75; otherwise runs
+/// `devflow wait --phase <phase>` in `root` until a code other than 75, at most
+/// [`FOLLOW_CALLS`] times, and returns that result. 75 alone is never an
+/// outcome here: it says the stop has not come yet, not which stop it will be,
+/// so the caller asserts the stop it expects on what this returns, and a stop
+/// that never comes panics with the last still-running line.
+///
+/// `answered` is the id of a gate the test just answered. Until the runner
+/// closes it that gate is still running (Plan 03's answer-on-disk rule, R3-M3),
+/// so a returned line naming it is a stale report and this panics.
+///
+/// Use it only where a runner runs: a fixture that holds the runner lock with
+/// no runner reads as still running on every call (rule case 2, R3-M7).
+pub fn follow_to_a_stop(
+    home: &HermeticHome,
+    root: &Path,
+    phase: &str,
+    first: Output,
+    answered: Option<&str>,
+) -> (i32, String) {
+    let mut code = first.status.code().expect("the verb exited with a code");
+    let mut line = the_one_stdout_line(&first);
+    let mut calls = 0;
+    while code == STILL_RUNNING {
+        assert!(
+            calls < FOLLOW_CALLS,
+            "phase {phase}: no stop after {FOLLOW_CALLS} `devflow wait` calls; last line: {line}"
+        );
+        calls += 1;
+        let output = hermetic_devflow(home)
+            .args(["wait", "--phase", phase])
+            .current_dir(root)
+            .output()
+            .expect("run devflow wait");
+        code = output
+            .status
+            .code()
+            .expect("devflow wait exited with a code");
+        line = the_one_stdout_line(&output);
+    }
+    if let Some(gate) = answered {
+        assert!(
+            !line.contains(gate),
+            "the follow reported the gate it just answered ({gate}): {line}"
+        );
+    }
+    (code, line)
+}
+
+/// Rule case 2 of the e2e adaptation (#376): a verb whose agent parks by design
+/// exits 75 with the still-running line, naming `devflow wait --phase N`, as its
+/// only stdout line; that line.
+pub fn the_still_running_line(output: &Output, phase: &str) -> String {
+    let line = the_one_stdout_line(output);
+    assert_eq!(output.status.code(), Some(STILL_RUNNING), "{line}");
+    assert!(
+        line.starts_with(&format!("phase {phase}: still running")),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!("`devflow wait --phase {phase}`")),
+        "{line}"
+    );
+    line
+}
+
+/// How long a spawned following verb gets to exit: its launch, then the 8 s
+/// follow bound, with room for a loaded machine.
+pub const FOLLOWING_VERB_EXIT_WAIT: Duration = Duration::from_secs(60);
+
+/// Rule case 5 of the e2e adaptation (#376): `child`, a spawned verb that now
+/// follows its run instead of returning at launch, awaited for at most
+/// [`FOLLOWING_VERB_EXIT_WAIT`]. On timeout it is killed and reaped, and this
+/// panics naming `what`. `child`'s output must be small enough for its pipes.
+pub fn output_within_the_follow(mut child: Child, what: &str) -> Output {
+    let started = Instant::now();
+    while child.try_wait().expect("poll child").is_none() {
+        if started.elapsed() >= FOLLOWING_VERB_EXIT_WAIT {
+            kill_and_reap(&mut child);
+            panic!("{what} did not exit within {FOLLOWING_VERB_EXIT_WAIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    child
+        .wait_with_output()
+        .expect("collect the child's output")
 }
