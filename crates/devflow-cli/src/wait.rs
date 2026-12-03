@@ -401,11 +401,18 @@ fn observe(
 ) -> Observation {
     let observed = match from {
         WaitFrom::Now => observe_reads(project_root, phase, liveness, reads),
-        WaitFrom::After { cursor, launch, .. } => follow_reads(
+        WaitFrom::After {
+            cursor,
+            launch,
+            answered,
+        } => follow_reads(
             project_root,
             phase,
-            cursor,
-            launch.as_deref(),
+            Followed {
+                cursor,
+                launch: launch.as_deref(),
+                answered: answered.as_ref(),
+            },
             liveness,
             reads,
         ),
@@ -449,7 +456,7 @@ fn observe_reads(
         return Ok(no_run(phase, liveness));
     }
     match workflow::load_state(project_root, phase) {
-        Ok(state) => state_observation(project_root, &state, liveness, reads),
+        Ok(state) => state_observation(project_root, &state, None, liveness, reads),
         Err(error) => Ok(Observation::Unloadable(error.to_string())),
     }
 }
@@ -463,11 +470,15 @@ fn observe_reads(
 fn follow_reads(
     project_root: &Path,
     phase: PhaseId,
-    cursor: &LogCursor,
-    launch: Option<&str>,
+    followed: Followed<'_>,
     liveness: &Result<RunnerLiveness, LivenessError>,
     reads: &mut Reads<'_>,
 ) -> Result<Observation, Late> {
+    let Followed {
+        cursor,
+        launch,
+        answered,
+    } = followed;
     reads.begin(ReadPhase::State)?;
     let state = if workflow::state_path(project_root, phase).exists() {
         match workflow::load_state(project_root, phase) {
@@ -495,9 +506,45 @@ fn follow_reads(
             once_exited(runner_held(liveness), outcome)
         }
         (None, Some(_)) if !own => Observation::Stop(superseded(phase)),
-        (None, Some(state)) => state_observation(project_root, state, liveness, reads)?,
+        (None, Some(state)) => {
+            let held = match answered {
+                Some(gate) if !released(project_root, phase, cursor, gate, &|| reads.check())? => {
+                    Some(gate)
+                }
+                _ => None,
+            };
+            state_observation(project_root, state, held, liveness, reads)?
+        }
         (None, None) => no_run(phase, liveness),
     })
+}
+
+/// What a follow follows: its cursor, its launch and the gate its verb answered.
+#[derive(Clone, Copy)]
+struct Followed<'a> {
+    cursor: &'a LogCursor,
+    launch: Option<&'a str>,
+    answered: Option<&'a GateId>,
+}
+
+/// Whether the log records, after `cursor`, that the runner is done with the answered
+/// `gate`: `gate_resolved`, `question_answered` or `question_closed` naming it (Pitfall
+/// 1, M3). `gate_answer_refused` does not release it: the runner reopens the stage's
+/// gate with a fresh id, and until then the refused id is still the open one (R2-C3).
+fn released(
+    project_root: &Path,
+    phase: PhaseId,
+    cursor: &LogCursor,
+    gate: &GateId,
+    check: &dyn Fn() -> Result<(), Late>,
+) -> Result<bool, Late> {
+    let found = first_after(project_root, phase, cursor, true, check, |record| {
+        matches!(
+            record["event"].as_str(),
+            Some("gate_resolved" | events::QUESTION_ANSWERED | events::QUESTION_CLOSED)
+        ) && record["gate_id"] == gate.as_str()
+    })?;
+    Ok(found.is_some())
 }
 
 /// The observation of a phase with no state and no terminal record to report.
@@ -518,6 +565,7 @@ fn no_run(phase: PhaseId, liveness: &Result<RunnerLiveness, LivenessError>) -> O
 fn state_observation(
     project_root: &Path,
     state: &State,
+    held: Option<&GateId>,
     liveness: &Result<RunnerLiveness, LivenessError>,
     reads: &mut Reads<'_>,
 ) -> Result<Observation, Late> {
@@ -534,7 +582,7 @@ fn state_observation(
         Err(LivenessError::Failed(why)) => Observation::Stop(liveness_error(phase, why)),
         Ok(RunnerLiveness::NotLive) => Observation::Stop(runner_dead(state)),
         Ok(RunnerLiveness::Live { .. }) => {
-            live_stop(project_root, state, reads)?.map_or(running, Observation::Stop)
+            live_stop(project_root, state, held, reads)?.map_or(running, Observation::Stop)
         }
     })
 }
@@ -658,12 +706,13 @@ fn liveness_error(phase: PhaseId, why: &str) -> WaitOutcome {
 fn live_stop(
     project_root: &Path,
     state: &State,
+    held: Option<&GateId>,
     reads: &mut Reads<'_>,
 ) -> Result<Option<WaitOutcome>, Late> {
     let phase = state.phase;
     if !state.gate_pending {
         reads.begin(ReadPhase::Question)?;
-        return Ok(open_question(project_root, state));
+        return Ok(open_question(project_root, state, held));
     }
     reads.begin(ReadPhase::Gate)?;
     let gate = commands::read_pending_gate(project_root, phase, Some(state.stage));
@@ -683,7 +732,7 @@ fn live_stop(
             gate_id,
         } => (*stage, *kind, gate_id),
     };
-    if answered(project_root, phase, stage, gate_id) {
+    if answered(project_root, phase, stage, gate_id) || is_held(held, gate_id) {
         return Ok(None);
     }
     let kind = match kind {
@@ -726,11 +775,12 @@ fn gate_outcome(stop: StopKind, phase: PhaseId, stage: Stage, gate: &PendingGate
 /// The question gate open at `state`'s stage, read from that stage's gate file alone,
 /// reported unless its answer is on disk (R3-M3). The answer command is
 /// [`commands::question_answer_line`]'s, never one of `wait`'s own (R3-M5).
-fn open_question(project_root: &Path, state: &State) -> Option<WaitOutcome> {
+fn open_question(project_root: &Path, state: &State, held: Option<&GateId>) -> Option<WaitOutcome> {
     let (phase, stage) = (state.phase, state.stage);
     let gate = read_gate_file(project_root, phase, stage)?;
     if gate.gate_kind != Some(GateKind::Question)
         || answered(project_root, phase, stage, &gate.gate_id)
+        || is_held(held, &gate.gate_id)
     {
         return None;
     }
@@ -740,6 +790,12 @@ fn open_question(project_root: &Path, state: &State) -> Option<WaitOutcome> {
          `{answer}`; end it with `devflow stop --phase {phase}`",
         answer = commands::question_answer_line(phase, stage, &gate_id),
     )))
+}
+
+/// Whether `gate_id` is the gate a following verb answered and the runner is not yet
+/// done with: it counts as still running, never as the stop (#376, Pitfall 1).
+fn is_held(held: Option<&GateId>, gate_id: &str) -> bool {
+    held.is_some_and(|held| held.as_str() == gate_id)
 }
 
 /// Whether the answer or the claim of gate `gate_id` is on disk: the runner has its
@@ -1022,6 +1078,42 @@ fn terminal_record_within(
     launch: Option<&str>,
     check: &dyn Fn() -> Result<(), Late>,
 ) -> Result<Option<TerminalRecord>, Late> {
+    let record = first_after(
+        project_root,
+        phase,
+        cursor,
+        launch.is_some(),
+        check,
+        |record| {
+            let id = record.get("launch_id").filter(|id| !id.is_null());
+            let ours = match launch {
+                Some(launch) => id.and_then(serde_json::Value::as_str) == Some(launch),
+                None => id.is_none(),
+            };
+            ours && terminal_kind(record).is_some()
+        },
+    )?;
+    Ok(record.and_then(|record| {
+        terminal_kind(&record).map(|stop| TerminalRecord {
+            event: record["event"].as_str().unwrap_or_default().to_string(),
+            stop,
+            record,
+        })
+    }))
+}
+
+/// The first record of `phase` after `cursor` for which `wanted` holds. The log is read
+/// from the cursor's offset while the cursor still holds; otherwise from its start when
+/// `restart` allows it, and not at all when it does not. `check` runs between the
+/// digest's chunks and after each line (R3-M4). Torn and unparsable lines are skipped.
+fn first_after(
+    project_root: &Path,
+    phase: PhaseId,
+    cursor: &LogCursor,
+    restart: bool,
+    check: &dyn Fn() -> Result<(), Late>,
+    wanted: impl Fn(&serde_json::Value) -> bool,
+) -> Result<Option<serde_json::Value>, Late> {
     use std::io::{BufRead as _, Seek as _};
     let Ok(mut file) = std::fs::File::open(events::events_path(project_root)) else {
         return Ok(None);
@@ -1031,10 +1123,10 @@ fn terminal_record_within(
     };
     let from = if cursor.still_holds(&mut file, &metadata, check)? {
         cursor.offset
-    } else if launch.is_none() {
-        return Ok(None);
-    } else {
+    } else if restart {
         0
+    } else {
+        return Ok(None);
     };
     if file.seek(std::io::SeekFrom::Start(from)).is_err() {
         return Ok(None);
@@ -1047,20 +1139,8 @@ fn terminal_record_within(
         let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
             continue;
         };
-        if !phase.matches_json(record.get("phase")) {
-            continue;
-        }
-        let id = record.get("launch_id").filter(|id| !id.is_null());
-        let ours = match launch {
-            Some(launch) => id.and_then(serde_json::Value::as_str) == Some(launch),
-            None => id.is_none(),
-        };
-        if let Some(stop) = terminal_kind(&record).filter(|_| ours) {
-            return Ok(Some(TerminalRecord {
-                event: record["event"].as_str().unwrap_or_default().to_string(),
-                stop,
-                record,
-            }));
+        if phase.matches_json(record.get("phase")) && wanted(&record) {
+            return Ok(Some(record));
         }
     }
     Ok(None)
