@@ -21,22 +21,6 @@ const CALL_ID: u64 = 3;
 
 const OPTIONS: [&str; 3] = ["budget-30", "budget-120", "budget-300"];
 
-/// `devflow gate <args>` in the fixture root, asserting it exited 0.
-fn gate(fixture: &AskFixture, args: &[&str]) {
-    let output = fixture
-        .devflow()
-        .arg("gate")
-        .args(args)
-        .output()
-        .expect("run devflow gate");
-    assert!(
-        output.status.success(),
-        "devflow gate {args:?} failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 /// The option the reply to the call carries.
 fn chosen_option(client: &AskClient) -> String {
     let reply = client
@@ -60,17 +44,7 @@ fn a_call_blocks_until_answered_and_returns_the_option() {
         "reply arrived before the gate was answered"
     );
 
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-120",
-        ],
-    );
+    answer(&fixture, &gate_id, "budget-120");
 
     let reply = client
         .reply(CALL_ID, REPLY_WAIT)
@@ -129,17 +103,7 @@ fn gate_approve_on_a_question_gate_is_refused_and_writes_no_answer() {
     );
 
     // Control: the right verb resolves the same question.
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-30",
-        ],
-    );
+    answer(&fixture, &gate_id, "budget-30");
     assert_eq!(chosen_option(&client), "budget-30");
 }
 
@@ -322,17 +286,7 @@ fn question_events_record_the_question_and_its_answer() {
     client.handshake();
     client.ask(CALL_ID, "Pick a budget", &OPTIONS);
     let gate_id = fixture.wait_for_gate_id();
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-120",
-        ],
-    );
+    answer(&fixture, &gate_id, "budget-120");
     assert_eq!(chosen_option(&client), "budget-120");
 
     let asked = wait_for_event(&fixture, "question_asked");
@@ -406,17 +360,7 @@ fn a_hook_that_never_exits_does_not_delay_the_question() {
     }
     assert!(marker.exists(), "the notify hook was started");
 
-    gate(
-        &fixture,
-        &[
-            "answer",
-            "1",
-            "--gate-id",
-            &gate_id,
-            "--option",
-            "budget-30",
-        ],
-    );
+    answer(&fixture, &gate_id, "budget-30");
     let answered_at = Instant::now();
     let reply = client.reply(CALL_ID, Duration::from_secs(5));
     assert!(
@@ -651,11 +595,34 @@ fn open_gate_id(fixture: &AskFixture) -> Option<String> {
     gate["gate_id"].as_str().map(str::to_string)
 }
 
-/// Answer the question gate `gate_id` with `option`.
+/// `devflow gate answer` on the question gate `gate_id` with `option`.
+fn answer_output(fixture: &AskFixture, gate_id: &str, option: &str) -> std::process::Output {
+    fixture
+        .devflow()
+        .args([
+            "gate",
+            "answer",
+            "1",
+            "--gate-id",
+            gate_id,
+            "--option",
+            option,
+        ])
+        .output()
+        .expect("run devflow gate answer")
+}
+
+/// Answer the question gate `gate_id` with `option`. `AskFixture` holds the
+/// runner lock with no runner behind it, so nothing ever closes the answered
+/// question's stop: the answering call follows for its whole bound and exits
+/// 75 (still running) with that line as its one stdout line (rule case 2,
+/// #376), and the line never names the question it just answered.
 fn answer(fixture: &AskFixture, gate_id: &str, option: &str) {
-    gate(
-        fixture,
-        &["answer", "1", "--gate-id", gate_id, "--option", option],
+    let output = answer_output(fixture, gate_id, option);
+    let line = common::the_still_running_line(&output, "1");
+    assert!(
+        !line.contains(gate_id),
+        "the answering call reported the question it answered ({gate_id}): {line}"
     );
 }
 
@@ -702,7 +669,7 @@ fn wait_for_next_gate_id(fixture: &AskFixture, previous: &str) -> String {
 
 /// Answer the queued question's gate and check each reply carries its own answer.
 fn answer_both_in_turn(fixture: &AskFixture, first: &str, replies: [(&AskClient, u64); 2]) {
-    answer(fixture, first, "budget-120");
+    let answered = answer_output(fixture, first, "budget-120");
     let [(first_client, first_id), (second_client, second_id)] = replies;
     let reply = first_client
         .reply(first_id, REPLY_WAIT)
@@ -710,6 +677,20 @@ fn answer_both_in_turn(fixture: &AskFixture, first: &str, replies: [(&AskClient,
     assert_eq!(option_of(&reply), "budget-120", "{reply}");
     let second = wait_for_next_gate_id(fixture, first);
     assert_ne!(second, first, "a reused gate id");
+    // The queued question opens as soon as the first closes, so the answering
+    // call's follow stops at it (exit 0) and never reports the one it answered.
+    let line = common::the_one_stdout_line(&answered);
+    assert_eq!(answered.status.code(), Some(0), "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "phase 1: waiting at its code question gate {second} "
+        )),
+        "{line}"
+    );
+    assert!(
+        !line.contains(first),
+        "the answered question reported: {line}"
+    );
     answer(fixture, &second, "budget-300");
     let reply = second_client
         .reply(second_id, REPLY_WAIT)
