@@ -13005,10 +13005,13 @@ mod tests {
             match family {
                 AnswerFamily::Verification => {
                     let printed = reject(root, phase, stage, NOTE).expect(&row);
+                    let (route, runs) = if kind == Some(GateKind::HumanNeeded) {
+                        ("route: verify_work", "`/gsd-verify-work` with the note")
+                    } else {
+                        ("route: quick", "`/gsd-quick` with the note")
+                    };
                     assert!(
-                        printed.contains("route: quick")
-                            && printed.contains("`/gsd-quick` with the note")
-                            && printed.contains(NOTE),
+                        printed.contains(route) && printed.contains(runs) && printed.contains(NOTE),
                         "{row}: {printed}"
                     );
                 }

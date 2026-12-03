@@ -420,6 +420,11 @@ pub enum FixType {
     /// (GATE-02, D-10, 52-29): Code runs `/gsd-quick` with the operator's note
     /// as the task, never the whole phase, and Validate runs after it.
     Quick,
+    /// The sign-off pass an operator asked for by rejecting a `human_needed`
+    /// Validate gate (#409): Code runs `/gsd-verify-work {N}`, GSD's own route
+    /// for that status, with the operator's note as their answers to the UAT
+    /// tests, so GSD records them and sets the report's status itself.
+    VerifyWork,
 }
 
 /// What GSD said about the phase when Validate chose the re-verify pass
@@ -789,7 +794,10 @@ fn workflow_reviews_plan_prompt(phase: PhaseId, workflow_root: &str, notes: &str
 /// be classified here rather than falling into either answer by default.
 fn code_policy_applies_to_fix_arm(fix: Option<FixType>) -> bool {
     match fix {
-        Some(FixType::FullExecute | FixType::StaleReverify | FixType::Quick) | None => true,
+        Some(
+            FixType::FullExecute | FixType::StaleReverify | FixType::Quick | FixType::VerifyWork,
+        )
+        | None => true,
         Some(FixType::GapsOnly) => false,
     }
 }
@@ -799,6 +807,19 @@ fn code_policy_applies_to_fix_arm(fix: Option<FixType>) -> bool {
 /// another pass over the whole phase.
 const QUICK_FIX_LEAD: &str = "The operator rejected the Validate result and asked for a small \
 fix, not another pass over the whole phase.";
+
+/// The sign-off pass's lead (#409), shared by both renderers: the operator
+/// rejected a `human_needed` Validate gate with their sign-off results, which
+/// GSD's verify-work workflow records. A check that can only run after the run
+/// ends is recorded in the one form GSD's UAT predicate accepts as deferred.
+const VERIFY_WORK_LEAD: &str = "The operator rejected a Validate gate where GSD needed a human \
+sign-off, and the note below holds their sign-off results. Record them with GSD's sign-off \
+workflow, GSD's own route for `human_needed`: give each UAT test the result the note states. A \
+check the note says can only run after this run ends is recorded as skipped, with a reason that \
+starts `Deferred follow-up:`, never as a pass. A test the note does not answer goes to the \
+operator through devflow_ask; never guess a result. When the workflow offers to promote deferred \
+follow-ups to the roadmap backlog, keep them in the UAT file. Do not edit VERIFICATION.md \
+yourself: the workflow sets its status.";
 
 /// The re-verify pass's lead (D-32 part 1), shared by both renderers so they
 /// cannot drift: GSD's status, route and next action quoted verbatim (the next
@@ -863,6 +884,10 @@ fn workflow_code_prompt(
             "{QUICK_FIX_LEAD} Run it with GSD's quick task (`/gsd-quick`): read and follow \
             the GSD workflow file at {workflow_root}/quick.md, with the operator's note below \
             as the task. Do not run the whole phase."
+        ),
+        Some(FixType::VerifyWork) => format!(
+            "{VERIFY_WORK_LEAD} Read and follow the GSD workflow file at \
+            {workflow_root}/verify-work.md for phase {phase}."
         ),
         Some(FixType::FullExecute) | None => format!(
             "Read and follow the GSD workflow file at {workflow_root}/execute-phase.md for \
@@ -940,6 +965,7 @@ fn fix_prompt_with_notes(
             "{QUICK_FIX_LEAD} Run it with GSD's quick command, with the operator's note below \
              as the task:"
         ),
+        FixType::VerifyWork => format!("{VERIFY_WORK_LEAD} Run GSD's sign-off command:"),
         FixType::GapsOnly | FixType::FullExecute => {
             "Validation reported issues. Run the fix command for this loop:".to_string()
         }
@@ -954,6 +980,9 @@ fn fix_prompt_with_notes(
         // `/gsd-quick` never reaches execute-phase's sync-clear step, so it
         // carries no chain-flag token.
         FixType::Quick => "/gsd-quick".to_string(),
+        // Like `/gsd-quick`, verify-work never reaches execute-phase's
+        // sync-clear step.
+        FixType::VerifyWork => format!("/gsd-verify-work {phase}"),
     };
     // Signature bridge: the helper takes `Option<FixType>`, where `None` means
     // the first Code pass, and a loop-back always has a fix type, so the bridge
@@ -1580,7 +1609,8 @@ mod tests {
                 Some(FixType::GapsOnly) => Some(Some(FixType::FullExecute)),
                 Some(FixType::FullExecute) => Some(Some(FixType::StaleReverify)),
                 Some(FixType::StaleReverify) => Some(Some(FixType::Quick)),
-                Some(FixType::Quick) => None,
+                Some(FixType::Quick) => Some(Some(FixType::VerifyWork)),
+                Some(FixType::VerifyWork) => None,
             }
         }
         let mut intents = vec![
@@ -1671,10 +1701,33 @@ mod tests {
             .collect()
     }
 
+    /// #409: the sign-off pass runs GSD's verify-work route with the operator's
+    /// note, names the deferred form GSD's UAT predicate accepts, and keeps
+    /// VERIFICATION.md GSD's to write. Control: the quick pass names none of it.
+    #[test]
+    fn the_sign_off_pass_runs_verify_work_with_the_note() {
+        const NOTE: &str = "D-16 passed; D-17 runs at close-out";
+        let phase = PhaseId::new(7);
+        let sign_off = fix_prompt(FixType::VerifyWork, phase, Some(NOTE));
+        for needle in [
+            "/gsd-verify-work 7",
+            "`Deferred follow-up:`",
+            "Do not edit VERIFICATION.md yourself",
+            NOTE,
+        ] {
+            assert!(sign_off.contains(needle), "missing {needle:?}: {sign_off}");
+        }
+        let quick = fix_prompt(FixType::Quick, phase, Some(NOTE));
+        assert!(
+            !quick.contains("/gsd-verify-work") && !quick.contains("Deferred follow-up:"),
+            "{quick}"
+        );
+    }
+
     #[test]
     fn every_stage_prompt_routes_questions_through_devflow_ask() {
         let prompts = every_rendered_prompt();
-        assert_eq!(prompts.len(), 6 * 9, "six drivers times nine intents");
+        assert_eq!(prompts.len(), 6 * 10, "six drivers times ten intents");
         let mut wrong = Vec::new();
         for (label, prompt) in &prompts {
             let completion = prompt
@@ -2240,6 +2293,7 @@ mod tests {
                 unreachable!("the pre-fix builder predates the re-verify pass")
             }
             FixType::Quick => unreachable!("the pre-fix builder predates the quick pass"),
+            FixType::VerifyWork => unreachable!("the pre-fix builder predates the sign-off pass"),
         };
         if code_policy_applies_to_fix_arm(Some(fix_type)) {
             format!(
