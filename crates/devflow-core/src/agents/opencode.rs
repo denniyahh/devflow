@@ -652,7 +652,7 @@ fn opencode_subagent_dispatch_available_with(
 /// multi-word configured agent name exists to confirm whether OpenCode
 /// permits one at all (same A4 honest-limit as the rest of this probe).
 fn parse_opencode_agent_list_for_subagent(stdout: &str) -> bool {
-    stdout.lines().any(|line| {
+    strip_ansi_escapes(stdout).lines().any(|line| {
         let line = line.trim();
         if line.starts_with(['[', '{']) {
             return false;
@@ -1580,6 +1580,24 @@ mod tests {
     fn agent_list_ignores_prose_line_ending_in_the_literal_marker_text() {
         let prose_line = "build (primary)\na fallback description mentions (subagent)\n";
         assert!(!parse_opencode_agent_list_for_subagent(prose_line));
+    }
+
+    #[test]
+    fn agent_list_strips_ansi_escapes_before_matching_mode_marker() {
+        let ansi_subagent = "\x1b[1mbuild\x1b[0m \x1b[90m(primary)\x1b[0m\n\x1b[1mreviewer\x1b[0m \x1b[36m(subagent)\x1b[0m\n";
+        assert!(parse_opencode_agent_list_for_subagent(ansi_subagent));
+        assert!(opencode_subagent_dispatch_available_with(|| Ok(
+            mock_output(0, ansi_subagent)
+        )));
+
+        let ansi_all = "helper \x1b[32m(all)\x1b[0m\n";
+        assert!(parse_opencode_agent_list_for_subagent(ansi_all));
+
+        let ansi_primary_only = "\x1b[1mbuild\x1b[0m \x1b[90m(primary)\x1b[0m\n";
+        assert!(!parse_opencode_agent_list_for_subagent(ansi_primary_only));
+
+        let ansi_prose = "\x1b[33ma fallback description mentions (subagent)\x1b[0m\n";
+        assert!(!parse_opencode_agent_list_for_subagent(ansi_prose));
     }
 
     #[test]
