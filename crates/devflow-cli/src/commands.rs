@@ -20575,7 +20575,7 @@ mod tests {
             format!(
                 "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.91, \
                  pre-check 0.32 (option 29 of 30 agree, pre-check 39 of 40 agree; window of 40 \
-                 labels)"
+                 labels); approve with devflow calibration approve {CALIBRATION_ID}"
             )
         );
         let escalate_all = calibration_project("");
