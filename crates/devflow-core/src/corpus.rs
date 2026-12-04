@@ -1056,7 +1056,7 @@ impl ThresholdChoice {
 
 /// The distinct finite scores of `points`, ascending: the only candidate
 /// thresholds, so none lies below the lowest observed score.
-fn threshold_candidates(points: &[(f64, bool)]) -> Vec<f64> {
+pub(crate) fn threshold_candidates(points: &[(f64, bool)]) -> Vec<f64> {
     let mut candidates: Vec<f64> = points
         .iter()
         .map(|(score, _)| *score)
@@ -1067,20 +1067,32 @@ fn threshold_candidates(points: &[(f64, bool)]) -> Vec<f64> {
     candidates
 }
 
+/// Whether `answered` points, `agreeing` of them, meet the rule (D-07): at
+/// least [`MIN_ANSWERED`] answered and at least [`MIN_AGREEMENT_PERCENT`]
+/// percent agreeing, decided in integers. The condition's one home.
+pub(crate) fn meets_rule(answered: usize, agreeing: usize) -> bool {
+    answered >= MIN_ANSWERED && agreeing * 100 >= MIN_AGREEMENT_PERCENT * answered
+}
+
+/// The points scoring `>= threshold` (D-24) and how many of them agree.
+fn counts_reaching(points: &[(f64, bool)], threshold: f64) -> (usize, usize) {
+    let answered: Vec<bool> = points
+        .iter()
+        .filter(|(score, _)| auto_answer::reaches(*score, threshold))
+        .map(|(_, agrees)| *agrees)
+        .collect();
+    let agreeing = answered.iter().filter(|agrees| **agrees).count();
+    (answered.len(), agreeing)
+}
+
 /// [`lowest_qualifying_threshold`] with the counts at the threshold.
-fn threshold_rule(points: &[(f64, bool)]) -> ThresholdChoice {
+pub(crate) fn threshold_rule(points: &[(f64, bool)]) -> ThresholdChoice {
     for threshold in threshold_candidates(points) {
-        let answered: Vec<bool> = points
-            .iter()
-            .filter(|(score, _)| auto_answer::reaches(*score, threshold))
-            .map(|(_, agrees)| *agrees)
-            .collect();
-        let n = answered.len();
-        let agreeing = answered.iter().filter(|agrees| **agrees).count();
-        if n >= MIN_ANSWERED && agreeing * 100 >= MIN_AGREEMENT_PERCENT * n {
+        let (answered, agreeing) = counts_reaching(points, threshold);
+        if meets_rule(answered, agreeing) {
             return ThresholdChoice::Chosen {
                 threshold,
-                answered: n,
+                answered,
                 agreeing,
             };
         }
@@ -1118,6 +1130,59 @@ impl ChosenThresholds {
     }
 }
 
+/// The eligible entries' pre-check points: `(accept, answered with an
+/// option)`. `blocking-human` entries and failed requests are left out.
+pub(crate) fn pre_check_points(scores: &[ScoredEntry]) -> Vec<(f64, bool)> {
+    scores
+        .iter()
+        .filter_map(|entry| {
+            let (accept, _) = entry.scores()?;
+            Some((accept, entry.answered_with_option()))
+        })
+        .collect()
+}
+
+/// The option points `(top probability, Jev's pick chosen)` of the eligible
+/// entries whose `accept` reaches `pre_check`.
+pub(crate) fn option_points(scores: &[ScoredEntry], pre_check: f64) -> Vec<(f64, bool)> {
+    scores
+        .iter()
+        .filter_map(|entry| {
+            let (accept, top) = entry.scores()?;
+            auto_answer::reaches(accept, pre_check).then(|| (top, entry.option_hit()))
+        })
+        .collect()
+}
+
+/// The counts at one threshold pair, as [`choose_thresholds`] counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PairCounts {
+    /// Eligible entries whose `accept` reaches the pre-check threshold.
+    pub(crate) pre_check_answered: usize,
+    /// Of those, the entries answered with an option.
+    pub(crate) pre_check_agreeing: usize,
+    /// Of those, the entries whose top probability reaches the option
+    /// threshold.
+    pub(crate) option_answered: usize,
+    /// Of those, the entries answered with Jev's pick.
+    pub(crate) option_agreeing: usize,
+}
+
+/// The counts at `(pre_check, option)`, counted exactly as
+/// [`choose_thresholds`] counts them at its own pair.
+pub(crate) fn counts_at(scores: &[ScoredEntry], pre_check: f64, option: f64) -> PairCounts {
+    let (pre_check_answered, pre_check_agreeing) =
+        counts_reaching(&pre_check_points(scores), pre_check);
+    let (option_answered, option_agreeing) =
+        counts_reaching(&option_points(scores, pre_check), option);
+    PairCounts {
+        pre_check_answered,
+        pre_check_agreeing,
+        option_answered,
+        option_agreeing,
+    }
+}
+
 /// Choose the pre-check threshold, then the option threshold on the entries
 /// that pass it (D-24 order, D-07 rule). `blocking-human` entries and failed
 /// requests are left out and counted.
@@ -1130,25 +1195,10 @@ pub fn choose_thresholds(scores: &[ScoredEntry]) -> ChosenThresholds {
         .iter()
         .filter(|entry| entry.kind != QuestionKind::BlockingHuman && entry.error.is_some())
         .count();
-    let eligible: Vec<(f64, f64, &ScoredEntry)> = scores
-        .iter()
-        .filter_map(|entry| entry.scores().map(|(accept, top)| (accept, top, entry)))
-        .collect();
-    let pre_points: Vec<(f64, bool)> = eligible
-        .iter()
-        .map(|(accept, _, entry)| (*accept, entry.answered_with_option()))
-        .collect();
-    let pre_check = threshold_rule(&pre_points);
+    let pre_check = threshold_rule(&pre_check_points(scores));
     let option = match pre_check.threshold() {
         None => ThresholdChoice::NotComputed,
-        Some(pre_threshold) => {
-            let option_points: Vec<(f64, bool)> = eligible
-                .iter()
-                .filter(|(accept, _, _)| auto_answer::reaches(*accept, pre_threshold))
-                .map(|(_, top, entry)| (*top, entry.option_hit()))
-                .collect();
-            threshold_rule(&option_points)
-        }
+        Some(pre_threshold) => threshold_rule(&option_points(scores, pre_threshold)),
     };
     ChosenThresholds {
         pre_check,
