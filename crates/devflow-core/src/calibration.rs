@@ -1352,6 +1352,39 @@ mod tests {
         assert_eq!(history_lines(&root).len(), 2);
     }
 
+    #[test]
+    fn a_busy_calibration_lock_is_given_up_within_its_wait() {
+        let (_dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 20));
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(calibration_lock_path(&root))
+            .unwrap();
+        lock.lock().unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        let root_writer = root.clone();
+        let writer = std::thread::spawn(move || {
+            sender.send(record_if_due(&root_writer, &config())).unwrap();
+        });
+        let receive_wait = Duration::from_secs(10);
+        let result = receiver.recv_timeout(receive_wait).unwrap_or_else(|_| {
+            panic!(
+                "record_if_due still waited for the calibration lock after {} s: the wait is unbounded",
+                receive_wait.as_secs()
+            )
+        });
+        writer.join().unwrap();
+        assert_eq!(result.unwrap(), None);
+        assert!(!calibration_path(&root).exists());
+
+        drop(lock);
+        assert!(record_if_due(&root, &config()).unwrap().is_some());
+        assert_eq!(history_lines(&root).len(), 1);
+    }
+
     fn overridden(qid: &str, ts: u64, answer: Value, by: &str) -> Value {
         json!({
             "v": 1, "ts": ts, "phase": 54, "event": "question_overridden",
