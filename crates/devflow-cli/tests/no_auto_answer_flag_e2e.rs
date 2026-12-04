@@ -1,6 +1,6 @@
-//! D-09 (Phase 54): `--no-triage` turns decision triage off for one run, on
-//! `devflow start` and `devflow resume`, and is refused where it would change
-//! nothing.
+//! D-09 (Phase 54), renamed by D-03 (Phase 54.4): `--no-auto-answer` turns
+//! auto-answer (Jev) off for one run, on `devflow start` and `devflow resume`,
+//! and is refused where it would change nothing. `--no-triage` is gone.
 //!
 //! The `start_*` launch cases read what `start` saved in `state-NN.json`; the
 //! refusal runs through `--dry-run`. The `resume_*` cases drive `devflow resume`
@@ -34,8 +34,8 @@ case "$turn" in
 esac
 sleep 120"#;
 
-/// A `devflow.toml` that turns triage on for the project.
-const TRIAGE_ENABLED: &str = "[auto_answer]\nenabled = true\n";
+/// A `devflow.toml` that turns auto-answer on for the project.
+const AUTO_ANSWER_ENABLED: &str = "[auto_answer]\nenabled = true\n";
 
 fn git(root: &Path, args: &[&str]) {
     let output = devflow_core::test_support::git_command(root)
@@ -62,7 +62,7 @@ fn init_repo(root: &Path, phase: PhaseId) {
     fs::write(root.join("README.md"), "base\n").unwrap();
     fs::write(
         root.join(".planning/ROADMAP.md"),
-        format!("# Roadmap\n\n### Phase {phase}: no-triage fixture\n"),
+        format!("# Roadmap\n\n### Phase {phase}: no-auto-answer fixture\n"),
     )
     .unwrap();
     git(root, &["add", "README.md", ".planning/ROADMAP.md"]);
@@ -120,7 +120,7 @@ fn assert_launched_and_still_running(output: &Output, phase: PhaseId, what: &str
 }
 
 /// The saved run state of a real `start` with `extra` on a project whose
-/// devflow.toml enables triage, indexed so a missing field panics.
+/// devflow.toml enables auto-answer, indexed so a missing field panics.
 fn saved_state_after_start(
     phase: PhaseId,
     extra: &[&str],
@@ -129,7 +129,7 @@ fn saved_state_after_start(
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path().canonicalize().unwrap();
     init_repo(&root, phase);
-    fs::write(root.join("devflow.toml"), TRIAGE_ENABLED).unwrap();
+    fs::write(root.join("devflow.toml"), AUTO_ANSWER_ENABLED).unwrap();
     let fake = common::fake_bin_dir_for("claude", WAITING_CLAUDE);
     let _reaper = common::LaunchedRunReaper::for_home(&home, &root, phase);
     let state_path = devflow_core::workflow::state_path(&root, phase);
@@ -142,37 +142,42 @@ fn saved_state_after_start(
     let mut args = vec!["--until", "plan"];
     args.extend_from_slice(extra);
     let output = run_start(&home, &root, phase, &path, &args);
-    assert_launched_and_still_running(&output, phase, "a triage-enabled start");
+    assert_launched_and_still_running(&output, phase, "an auto-answer-enabled start");
     serde_json::from_str(&fs::read_to_string(&state_path).expect("start saved the state"))
         .expect("the state is a JSON object")
 }
 
-/// `start --no-triage` saves triage off in the run's state, which `__ask`
-/// reads before it would send a Jev request.
+/// `start --no-auto-answer` saves auto-answer off in the run's state, under
+/// the key `auto_answer_off` only, which `__ask` reads before it would send a
+/// Jev request.
 #[test]
-fn start_with_no_triage_saves_it_in_the_run_state() {
-    let saved = saved_state_after_start(PhaseId::new(5481), &["--no-triage"]);
+fn start_with_no_auto_answer_saves_it_in_the_run_state() {
+    let saved = saved_state_after_start(PhaseId::new(5481), &["--no-auto-answer"]);
     assert_eq!(
-        saved["triage_off"], true,
-        "the run carries triage off: {saved:?}"
+        saved["auto_answer_off"], true,
+        "the run carries auto-answer off: {saved:?}"
+    );
+    assert!(
+        !saved.contains_key("triage_off"),
+        "the pre-rename key is never written: {saved:?}"
     );
 }
 
-/// Control: the same start without the flag leaves triage on for the run.
+/// Control: the same start without the flag leaves auto-answer on for the run.
 #[test]
-fn start_without_no_triage_leaves_triage_on() {
+fn start_without_no_auto_answer_leaves_auto_answer_on() {
     let saved = saved_state_after_start(PhaseId::new(5482), &[]);
     assert_eq!(
-        saved["triage_off"], false,
-        "a run started without the flag keeps triage on: {saved:?}"
+        saved["auto_answer_off"], false,
+        "a run started without the flag keeps auto-answer on: {saved:?}"
     );
 }
 
-/// Restrictive verbs: on a project whose devflow.toml does not enable triage the
-/// flag would change nothing, so even a dry run refuses it, naming the file, and
-/// writes nothing under `.devflow/`.
+/// Restrictive verbs: on a project whose devflow.toml does not enable
+/// auto-answer the flag would change nothing, so even a dry run refuses it,
+/// naming the flag, the table and the file, and writes nothing under `.devflow/`.
 #[test]
-fn start_with_no_triage_is_refused_when_triage_is_not_enabled() {
+fn start_with_no_auto_answer_is_refused_when_auto_answer_is_not_enabled() {
     let home = common::HermeticHome::new();
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -185,7 +190,7 @@ fn start_with_no_triage_is_refused_when_triage_is_not_enabled() {
         root,
         phase,
         &fake.path.display().to_string(),
-        &["--no-triage", "--dry-run"],
+        &["--no-auto-answer", "--dry-run"],
     );
 
     assert!(
@@ -196,8 +201,12 @@ fn start_with_no_triage_is_refused_when_triage_is_not_enabled() {
     );
     let refused = stderr(&output);
     assert!(
-        refused.contains("--no-triage"),
+        refused.contains("--no-auto-answer"),
         "names the flag\nstderr: {refused}"
+    );
+    assert!(
+        refused.contains("[auto_answer]"),
+        "names the table\nstderr: {refused}"
     );
     assert!(
         refused.contains("devflow.toml"),
@@ -206,6 +215,38 @@ fn start_with_no_triage_is_refused_when_triage_is_not_enabled() {
     assert!(
         !root.join(".devflow").exists(),
         "a refused start writes nothing under .devflow/"
+    );
+}
+
+/// `--no-triage` is gone, with no alias: clap refuses it as an unknown flag.
+#[test]
+fn start_with_no_triage_is_an_unknown_flag() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5486);
+    init_repo(root, phase);
+    fs::write(root.join("devflow.toml"), AUTO_ANSWER_ENABLED).unwrap();
+    let fake = common::fake_bin_dir_for("claude", "exit 0");
+
+    let output = run_start(
+        &home,
+        root,
+        phase,
+        &fake.path.display().to_string(),
+        &["--no-triage", "--dry-run"],
+    );
+
+    assert!(
+        !output.status.success(),
+        "the old flag must be refused\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains("unexpected argument '--no-triage'"),
+        "clap names the unknown flag\nstderr: {refused}"
     );
 }
 
@@ -220,27 +261,28 @@ fn state_copying_codex(state_path: &Path, marker: &Path) -> String {
 }
 
 /// `devflow resume --phase <phase> <extra>` of a stopped Code run saved with
-/// `triage_off` on a project whose devflow.toml enables triage. Returns the
+/// auto-answer off as `auto_answer_off` on a project whose devflow.toml enables
+/// auto-answer. Returns the
 /// state the relaunched stage ran with and the `started_at` the run was saved
 /// with, each indexed so a missing field panics.
 fn resumed_stage_state(
     phase: PhaseId,
-    triage_off: bool,
+    auto_answer_off: bool,
     extra: &[&str],
 ) -> (serde_json::Value, serde_json::Value) {
     let home = common::HermeticHome::new();
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path().canonicalize().unwrap();
     init_repo(&root, phase);
-    fs::write(root.join("devflow.toml"), TRIAGE_ENABLED).unwrap();
+    fs::write(root.join("devflow.toml"), AUTO_ANSWER_ENABLED).unwrap();
     let context = common::write_phase_context(&root, phase);
     git(&root, &["add", "devflow.toml", &context]);
-    git(&root, &["commit", "-q", "-m", "triage on"]);
+    git(&root, &["commit", "-q", "-m", "auto-answer on"]);
     let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.clone());
     state.verification_baseline_captured = true;
     state.stage = devflow_core::stage::Stage::Code;
     state.stopped = true;
-    state.triage_off = triage_off;
+    state.triage_off = auto_answer_off;
     devflow_core::workflow::save_state(&state).unwrap();
     let state_path = devflow_core::workflow::state_path(&root, phase);
     let saved: serde_json::Value =
@@ -273,14 +315,15 @@ fn resumed_stage_state(
     (launched, started_at)
 }
 
-/// D-09: `resume --no-triage` turns triage off for the resumed run, the same
-/// run (its `started_at`), in the state the relaunched stage runs with.
+/// D-09: `resume --no-auto-answer` turns auto-answer off for the resumed run,
+/// the same run (its `started_at`), in the state the relaunched stage runs with.
 #[test]
-fn resume_with_no_triage_turns_triage_off_for_the_run() {
-    let (launched, started_at) = resumed_stage_state(PhaseId::new(5484), false, &["--no-triage"]);
+fn resume_with_no_auto_answer_turns_auto_answer_off_for_the_run() {
+    let (launched, started_at) =
+        resumed_stage_state(PhaseId::new(5484), false, &["--no-auto-answer"]);
     assert_eq!(
-        launched["triage_off"], true,
-        "the resumed stage runs with triage off: {launched}"
+        launched["auto_answer_off"], true,
+        "the resumed stage runs with auto-answer off: {launched}"
     );
     assert_eq!(
         launched["started_at"], started_at,
@@ -288,12 +331,12 @@ fn resume_with_no_triage_turns_triage_off_for_the_run() {
     );
 }
 
-/// Control: a resume without the flag keeps a run's triage off as it was.
+/// Control: a resume without the flag keeps a run's auto-answer off as it was.
 #[test]
 fn resume_without_the_flag_keeps_the_runs_setting() {
     let (launched, _) = resumed_stage_state(PhaseId::new(5485), true, &[]);
     assert_eq!(
-        launched["triage_off"], true,
-        "a plain resume keeps the run's triage off: {launched}"
+        launched["auto_answer_off"], true,
+        "a plain resume keeps the run's auto-answer off: {launched}"
     );
 }
