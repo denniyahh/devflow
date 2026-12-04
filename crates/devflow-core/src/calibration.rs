@@ -496,6 +496,18 @@ pub fn read_history(project_root: &Path) -> std::io::Result<CalibrationHistory> 
     Ok(history)
 }
 
+/// Whether a proposal read from the file agrees with itself: a valid id,
+/// both thresholds for a `thresholds` outcome and neither for
+/// `escalate_all` (R1 minor). An unknown outcome never deserializes.
+fn consistent(proposal: &Proposal) -> bool {
+    let values = [proposal.pre_check_threshold, proposal.threshold];
+    is_proposal_id(&proposal.proposal_id)
+        && match proposal.outcome {
+            ProposalOutcome::Thresholds => values.iter().all(Option::is_some),
+            ProposalOutcome::EscalateAll => values.iter().all(Option::is_none),
+        }
+}
+
 /// Add one line's record to `history`; `false` when it is unreadable.
 fn read_record(line: &str, history: &mut CalibrationHistory) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -506,40 +518,70 @@ fn read_record(line: &str, history: &mut CalibrationHistory) -> bool {
     }
     match value.get("record").and_then(Value::as_str) {
         Some(PROPOSAL_RECORD) => match serde_json::from_value::<Proposal>(value) {
-            Ok(proposal) => history.proposals.push(proposal),
-            Err(_) => return false,
+            Ok(proposal) if consistent(&proposal) => history.proposals.push(proposal),
+            _ => return false,
         },
         Some(APPROVAL_RECORD) => match serde_json::from_value::<Approval>(value) {
-            Ok(approval) => history.approvals.push(approval),
-            Err(_) => return false,
+            Ok(approval) if is_proposal_id(&approval.proposal_id) => {
+                history.approvals.push(approval);
+            }
+            _ => return false,
         },
         _ => return false,
     }
     true
 }
 
-/// Whether a proposal is due (RED scaffolding: none exists for the model).
+/// Whether a proposal is due: the window has [`TRIGGER_LABELS`] labels and
+/// either no proposal exists for its model or [`TRIGGER_LABELS`] labels have
+/// come since the latest one (D-15). A total that shrank below the last
+/// proposal's (a phase newly excluded) is not due and never underflows
+/// (R1-M4); a model change restarts the count.
 pub fn due(window: &Window, history: &CalibrationHistory) -> bool {
-    window.labels_total >= TRIGGER_LABELS
-        && !history
-            .proposals
+    due_for(&window.model, window.labels_total, history)
+}
+
+fn due_for(model: &str, labels_total: usize, history: &CalibrationHistory) -> bool {
+    if labels_total < TRIGGER_LABELS {
+        return false;
+    }
+    latest_proposal(history, model)
+        .is_none_or(|last| labels_total.saturating_sub(last.labels_total) >= TRIGGER_LABELS)
+}
+
+fn latest_proposal<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&'a Proposal> {
+    history
+        .proposals
+        .iter()
+        .rev()
+        .find(|proposal| proposal.model == model)
+}
+
+/// The model's latest proposal, unless an approval names it: a later
+/// proposal supersedes an earlier one, so only one is ever pending.
+pub fn pending<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&'a Proposal> {
+    latest_proposal(history, model).filter(|proposal| {
+        !history
+            .approvals
             .iter()
-            .any(|proposal| proposal.model == window.model)
+            .any(|approval| approval.proposal_id == proposal.proposal_id)
+    })
 }
 
-/// The pending proposal (RED scaffolding).
-pub fn pending<'a>(_history: &'a CalibrationHistory, _model: &str) -> Option<&'a Proposal> {
-    None
+/// The proposal named by the latest approval whose proposal is for `model`.
+pub fn approved<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&'a Proposal> {
+    history.approvals.iter().rev().find_map(|approval| {
+        history.proposals.iter().find(|proposal| {
+            proposal.proposal_id == approval.proposal_id && proposal.model == model
+        })
+    })
 }
 
-/// The approved proposal (RED scaffolding).
-pub fn approved<'a>(_history: &'a CalibrationHistory, _model: &str) -> Option<&'a Proposal> {
-    None
-}
-
-/// Whether `id` is a proposal id (RED scaffolding).
-pub fn is_proposal_id(_id: &str) -> bool {
-    false
+/// Whether `id` has a proposal id's format: 16 lowercase hex digits, the
+/// launch id format. An id read from the file is printed into copy-paste
+/// approval lines, so every reader checks it first.
+pub fn is_proposal_id(id: &str) -> bool {
+    liveness::is_launch_id(id)
 }
 
 /// The window's proposal, if it has enough labels: no write, no lock.
@@ -552,8 +594,9 @@ pub fn prepare_proposal(
 }
 
 /// Append `proposal` with `append` unless, under the calibration lock, the
-/// re-read history already holds a proposal for its model with the same
-/// `last_label` (R1-C5). `Ok(true)` when it was appended.
+/// re-read history shows it is no longer [`due`] or already holds a
+/// proposal for its model with the same `last_label` (R1-C5). `Ok(true)`
+/// when it was appended.
 pub(crate) fn commit_proposal_with(
     project_root: &Path,
     proposal: &Proposal,
@@ -564,7 +607,7 @@ pub(crate) fn commit_proposal_with(
         let repeated = history.proposals.iter().any(|existing| {
             existing.model == proposal.model && existing.last_label == proposal.last_label
         });
-        if repeated {
+        if repeated || !due_for(&proposal.model, proposal.labels_total, &history) {
             return Ok(false);
         }
         append(project_root, proposal)?;
@@ -602,15 +645,20 @@ fn append_proposal_line(project_root: &Path, proposal: &Proposal) -> std::io::Re
         .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
 }
 
-/// Prepare the window's proposal and append it when there is one. Returns
-/// the proposal only when this call appended it. The lock is taken only
-/// when there is a proposal to write, so a project below
-/// [`TRIGGER_LABELS`] labels gets no `.devflow/` entry.
+/// Append the window's proposal when one is [`due`]. Returns the proposal
+/// only when this call appended it. Due-ness is checked before any write
+/// and the lock is taken only when there is a proposal to write, so a
+/// project below [`TRIGGER_LABELS`] labels gets no `.devflow/` entry. An
+/// unreadable event log or history is returned as an error.
 pub fn record_if_due(
     project_root: &Path,
     config: &AutoAnswerConfig,
 ) -> std::io::Result<Option<Proposal>> {
-    let Some(proposal) = prepare_proposal(project_root, config)? else {
+    let window = window(project_root, config)?;
+    if !due(&window, &read_history(project_root)?) {
+        return Ok(None);
+    }
+    let Some(proposal) = propose(&window, &InForce::of(config)) else {
         return Ok(None);
     };
     Ok(commit_proposal(project_root, &proposal)?.then_some(proposal))
