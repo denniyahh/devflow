@@ -277,11 +277,20 @@ fn an_answer_is_sent_before_calibration_takes_its_lock() {
         &["a", "b"],
     );
     let gate_id = fixture.wait_for_gate_id();
-    answer_gate(&fixture, &gate_id, "a");
-    let reply = answered(&client, CALL_ID);
+    // The lock is released the moment the reply arrives, not after
+    // `devflow gate answer` exits, which can outlast the server's bounded
+    // lock wait on a loaded host.
+    let reply = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let reply = answered(&client, CALL_ID);
+            drop(lock);
+            reply
+        });
+        answer_gate(&fixture, &gate_id, "a");
+        waiter.join().expect("the reply waiter")
+    });
     assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
 
-    drop(lock);
     let started = std::time::Instant::now();
     loop {
         let lines = calibration_lines(root);
