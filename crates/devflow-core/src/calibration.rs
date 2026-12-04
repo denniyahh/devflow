@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +78,50 @@ pub fn with_calibration_lock<T>(project_root: &Path, f: impl FnOnce() -> T) -> s
     // Closing the file is the release.
     drop(file);
     Ok(result)
+}
+
+/// How long a proposal write waits for a busy calibration lock before it
+/// gives up; the next label retries it (WR-02). It stays above the 2 s the
+/// overlapping-writer tests hold the lock, so their second writer still gets
+/// it, and bounds how long another process holding the lock can stall the
+/// ask server.
+const CALIBRATION_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How often a waiting proposal write tries the calibration lock again.
+const CALIBRATION_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// [`with_calibration_lock`] that waits at most `wait` for the lock, trying
+/// it every [`CALIBRATION_LOCK_POLL`]. `Ok(None)` when it stayed busy, so `f`
+/// did not run. Proposal writes use it; `devflow calibration approve`, the
+/// operator's verb, keeps the blocking wait.
+fn try_with_calibration_lock<T>(
+    project_root: &Path,
+    wait: Duration,
+    f: impl FnOnce() -> T,
+) -> std::io::Result<Option<T>> {
+    workflow::ensure_devflow_dir(&workflow::devflow_dir(project_root))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(calibration_lock_path(project_root))?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(CALIBRATION_LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    let result = f();
+    // Closing the file is the release.
+    drop(file);
+    Ok(Some(result))
 }
 
 /// The operator's labels the rule runs on (D-13, D-14, D-15).
@@ -1040,13 +1085,14 @@ pub fn prepare_proposal(
 /// re-read history shows it is no longer [`due`] or already holds a
 /// proposal for its model with the same `last_label` (R1-C5), or it now
 /// sits past the move cap of the thresholds in force (R3-C2). `Ok(true)`
-/// when it was appended.
+/// when it was appended. A lock still busy after [`CALIBRATION_LOCK_WAIT`]
+/// appends nothing and returns `Ok(false)`; the next label retries it (WR-02).
 pub(crate) fn commit_proposal_with(
     project_root: &Path,
     proposal: &Proposal,
     append: impl FnOnce(&Path, &Proposal) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    with_calibration_lock(project_root, || {
+    let committed = try_with_calibration_lock(project_root, CALIBRATION_LOCK_WAIT, || {
         let history = read_history(project_root)?;
         let repeated = history.proposals.iter().any(|existing| {
             existing.model == proposal.model && existing.last_label == proposal.last_label
@@ -1066,7 +1112,11 @@ pub(crate) fn commit_proposal_with(
         }
         append(project_root, proposal)?;
         Ok(true)
-    })?
+    })?;
+    committed.unwrap_or_else(|| {
+        tracing::warn!("calibration lock busy; the next label retries it");
+        Ok(false)
+    })
 }
 
 /// [`commit_proposal_with`] appending the proposal's line.
@@ -1369,7 +1419,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             sender.send(record_if_due(&root_writer, &config())).unwrap();
         });
-        let receive_wait = Duration::from_secs(10);
+        let receive_wait = CALIBRATION_LOCK_WAIT + Duration::from_secs(5);
         let result = receiver.recv_timeout(receive_wait).unwrap_or_else(|_| {
             panic!(
                 "record_if_due still waited for the calibration lock after {} s: the wait is unbounded",
