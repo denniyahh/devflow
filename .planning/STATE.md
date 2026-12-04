@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-16-PLAN.md
-last_updated: "2026-12-04T19:29:03.275Z"
+stopped_at: Completed 54.4-17-PLAN.md
+last_updated: "2026-12-04T20:07:47.968Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: 12f5d50cdd393eb18fc59cb2752ad419232090a0
+state_head: b98a1cd105433b01c2dfe6523518b40d1cb02760
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 167
-  completed_plans: 164
+  completed_plans: 165
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 17 of 19
+Plan: 18 of 19
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1186,6 +1186,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-15: standing_answer_skipped docs follow match_rules: for recommendation_differs, rules lists only the rules whose recommended option differs
 - [Phase 54.4]: An unreadable event line is an error for the calibration epoch and window; config clears the free keys with UNAVAILABLE_EVENT_LOG (DR-5)
 - [Phase 54.4]: A held window reports the lowest allowed pair whose pre-check meets the rule; Held stays the outcome (DR-6)
+- [Phase 54.4]: Calibration runs from the ask server's after_reply hook, after the operator's answer is sent and the ask lock is released (WR-02)
+- [Phase 54.4]: A proposal write waits at most 5 s for the calibration lock, then skips; the next label retries it; calibration approve keeps blocking (WR-02)
 
 ## Roadmap Evolution
 
@@ -1459,11 +1461,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P14 | 45min | 3 tasks | 5 files |
 | Phase 54.4 P15 | 13min | 3 tasks | 4 files |
 | Phase 54.4 P16 | 22min | 2 tasks | 1 files |
+| Phase 54.4 P17 | 38min | 3 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-04T19:28:59.164Z
-**Stopped at:** Completed 54.4-16-PLAN.md
+**Last session:** 2026-12-04T20:07:43.019Z
+**Stopped at:** Completed 54.4-17-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

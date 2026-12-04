@@ -660,7 +660,7 @@ Plans:
 **Goal:** Decision triage is renamed auto-answer (#380), operator standing rules answer matching agent questions without a gate (#379), and auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
 **Requirements**: in this order: #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #379 (standing answers, operator 2026-11-30); #386 (continual calibration with an audit sample, operator 2026-12-01). To settle in discuss (operator 2026-12-01): whether an answer given by a standing rule counts as an operator decision when Jev recalibrates. Before this phase starts (operator 2026-12-02): #305 and #292 land on a fix branch
 **Depends on:** Phase 54.3
-**Plans:** 16/19 plans executed
+**Plans:** 17/19 plans executed
 
 Plans:
 **Wave 1**
@@ -708,7 +708,7 @@ Plans:
 - [x] 54.4-16-PLAN.md — #386: a torn event line is an error for the epoch and the window, a held window counted at a pre-check that meets the rule (G-54.4-8, G-54.4-9)
 
 **Wave 15** *(blocked on Wave 14 completion)*
-- [ ] 54.4-17-PLAN.md — #386: the answer is sent before calibration takes its lock, a bounded lock wait, an audited question's answer is a window label (G-54.4-18, G-54.4-10)
+- [x] 54.4-17-PLAN.md — #386: the answer is sent before calibration takes its lock, a bounded lock wait, an audited question's answer is a window label (G-54.4-18, G-54.4-10)
 
 **Wave 16** *(blocked on Wave 15 completion)*
 - [ ] 54.4-18-PLAN.md — #386: an unusable re-read under the lock refuses the write, the approval cap recheck proven under overlap, approve refuses a proposal outside the floors (G-54.4-6, G-54.4-7, G-54.4-12)
@@ -922,7 +922,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
 | 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
-| 54.4. Continual Jev calibration | 16/19 | In Progress | - |
+| 54.4. Continual Jev calibration | 17/19 | In Progress | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 
