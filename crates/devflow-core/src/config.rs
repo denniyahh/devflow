@@ -534,7 +534,7 @@ fn fallback_agent_to(
         .transpose()
 }
 
-/// Resolve `devflow.toml`'s `[triage]` table (D-07, D-09), writing a
+/// Resolve `devflow.toml`'s `[auto_answer]` table (D-07, D-09), writing a
 /// `warning:` line to stderr for every value it cannot use.
 pub fn triage_config(project_root: &Path) -> TriageConfig {
     triage_config_to(project_root, &mut std::io::stderr())
@@ -549,7 +549,10 @@ pub fn triage_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> Tr
             return TriageConfig::default();
         }
         Err(error) => {
-            config_warning(err, &format!("could not be read ({error}); triage is off"));
+            config_warning(
+                err,
+                &format!("could not be read ({error}); auto-answer is off"),
+            );
             return TriageConfig::default();
         }
     };
@@ -557,24 +560,27 @@ pub fn triage_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> Tr
         Ok(table) => table,
         Err(error) => {
             let error = error.message().to_string();
-            config_warning(err, &format!("does not parse ({error}); triage is off"));
+            config_warning(
+                err,
+                &format!("does not parse ({error}); auto-answer is off"),
+            );
             return TriageConfig::default();
         }
     };
-    match table.get("triage") {
+    match table.get("auto_answer") {
         None => TriageConfig::default(),
         Some(toml::Value::Table(triage)) => triage_from_table(triage, err),
         Some(other) => {
             config_warning(
                 err,
-                &format!("triage = {other} is not a table; triage is off"),
+                &format!("auto_answer = {other} is not a table; auto-answer is off"),
             );
             TriageConfig::default()
         }
     }
 }
 
-/// The `[triage]` keys [`triage_config`] reads.
+/// The `[auto_answer]` keys [`triage_config`] reads.
 const TRIAGE_KEYS: [&str; 6] = [
     "enabled",
     "threshold",
@@ -584,7 +590,7 @@ const TRIAGE_KEYS: [&str; 6] = [
     "exclude_label_phases",
 ];
 
-/// Resolve each `[triage]` key on its own, so one bad key cannot hide the
+/// Resolve each `[auto_answer]` key on its own, so one bad key cannot hide the
 /// others. A value that could make triage decide wrongly escalates every
 /// question instead.
 fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> TriageConfig {
@@ -601,7 +607,7 @@ fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> Tria
         Some(other) => {
             triage_warning(
                 err,
-                &format!("enabled = {other} is not true or false; triage is off"),
+                &format!("enabled = {other} is not true or false; auto-answer is off"),
             );
             false
         }
@@ -661,7 +667,7 @@ fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> Tria
 /// The end of a warning whose value makes triage escalate every question.
 const ESCALATE_ALL: &str = "escalating every question";
 
-/// A `[triage]` probability key: a finite number in [0, 1] (TOML integers 0
+/// An `[auto_answer]` probability key: a finite number in [0, 1] (TOML integers 0
 /// and 1 included), `default` when absent, and `None` with a warning
 /// otherwise.
 fn triage_probability(
@@ -709,15 +715,18 @@ fn phase_ids(value: &toml::Value) -> Result<Vec<PhaseId>, String> {
         .collect()
 }
 
-/// Write one `warning: devflow.toml [triage] …` line and its tracing event.
+/// Write one `warning: devflow.toml [auto_answer] …` line and its tracing event.
 fn triage_warning(err: &mut dyn std::io::Write, message: &str) {
-    config_warning(err, &format!("[triage] {message}"));
+    config_warning(err, &format!("[auto_answer] {message}"));
 }
 
-/// Write one `warning: devflow.toml …` line about triage and its tracing
-/// event.
+/// Write one `warning: devflow.toml …` line about auto-answer and its
+/// tracing event.
 fn config_warning(err: &mut dyn std::io::Write, message: &str) {
-    tracing::warn!(detail = message, "devflow.toml triage setting not used");
+    tracing::warn!(
+        detail = message,
+        "devflow.toml auto-answer setting not used"
+    );
     let _ = writeln!(err, "warning: devflow.toml {message}");
 }
 
@@ -1450,7 +1459,7 @@ mod tests {
         for key in ["threshold", "pre_check_threshold"] {
             for value in ["\"high\"", "-0.1", "1.5", "nan", "2"] {
                 let (config, warnings) = triage_for(Some(&format!(
-                    "[triage]\nenabled = true\n{key} = {value}\n"
+                    "[auto_answer]\nenabled = true\n{key} = {value}\n"
                 )));
                 let resolved = if key == "threshold" {
                     config.threshold
@@ -1459,7 +1468,7 @@ mod tests {
                 };
                 assert_eq!(resolved, None, "{key} = {value} must escalate everything");
                 assert!(
-                    warnings.contains(&format!("warning: devflow.toml [triage] {key}"))
+                    warnings.contains(&format!("warning: devflow.toml [auto_answer] {key}"))
                         && warnings.contains("escalating every question"),
                     "{key} = {value} must warn: {warnings:?}"
                 );
@@ -1471,7 +1480,7 @@ mod tests {
     fn a_valid_threshold_is_used() {
         for (value, expected) in [("0.9", 0.9), ("1", 1.0), ("0", 0.0)] {
             let (config, warnings) = triage_for(Some(&format!(
-                "[triage]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
+                "[auto_answer]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
             )));
             assert_eq!(config.threshold, Some(expected), "threshold = {value}");
             assert_eq!(
@@ -1485,7 +1494,7 @@ mod tests {
 
     #[test]
     fn a_configured_threshold_overrides_the_default() {
-        let (absent, _) = triage_for(Some("[triage]\nenabled = true\n"));
+        let (absent, _) = triage_for(Some("[auto_answer]\nenabled = true\n"));
         assert_eq!(absent.threshold, crate::triage::DEFAULT_THRESHOLD);
         assert_eq!(
             absent.pre_check_threshold,
@@ -1493,7 +1502,7 @@ mod tests {
         );
         for value in [0.25, 0.75] {
             let (config, warnings) = triage_for(Some(&format!(
-                "[triage]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
+                "[auto_answer]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
             )));
             assert_eq!(config.threshold, Some(value));
             assert_eq!(config.pre_check_threshold, Some(value));
@@ -1503,13 +1512,13 @@ mod tests {
 
     #[test]
     fn a_non_bool_enabled_turns_triage_off() {
-        let (config, warnings) = triage_for(Some("[triage]\nenabled = \"yes\"\n"));
+        let (config, warnings) = triage_for(Some("[auto_answer]\nenabled = \"yes\"\n"));
         assert!(!config.enabled);
         assert!(
-            warnings.contains("warning: devflow.toml [triage] enabled"),
+            warnings.contains("warning: devflow.toml [auto_answer] enabled"),
             "a non-bool enabled must warn: {warnings:?}"
         );
-        let (control, control_warnings) = triage_for(Some("[triage]\nenabled = true\n"));
+        let (control, control_warnings) = triage_for(Some("[auto_answer]\nenabled = true\n"));
         assert!(control.enabled, "a bool enabled turns triage on");
         assert_eq!(control_warnings, "");
     }

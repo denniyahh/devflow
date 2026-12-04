@@ -1,6 +1,6 @@
 //! End-to-end tests of triage's fallback in `devflow __ask` (Phase 54,
 //! TRIAGE-04, D-19): a model that is missing or fails sends the question to
-//! the operator's gate and appends a `triage_fallback` event naming why, and
+//! the operator's gate and appends an `auto_answer_fallback` event naming why, and
 //! an answering model decides the same fixture.
 //!
 //! No test reaches TypeSafe: the hermetic command drops `TYPESAFE_*`, and
@@ -32,7 +32,7 @@ const EVENT_WAIT: Duration = Duration::from_secs(30);
 fn triage_fixture(timeout_secs: u64) -> AskFixture {
     let fixture = AskFixture::new(Stage::Code);
     let toml = format!(
-        "[triage]\nenabled = true\nthreshold = 0.5\npre_check_threshold = 0.5\n\
+        "[auto_answer]\nenabled = true\nthreshold = 0.5\npre_check_threshold = 0.5\n\
          model = \"{MODEL}\"\ntimeout_secs = {timeout_secs}\n"
     );
     std::fs::write(fixture.root().join("devflow.toml"), toml)
@@ -82,27 +82,27 @@ fn ask(client: &mut AskClient, question: &str) {
     );
 }
 
-/// The fixture's `triage_fallback` lines, waiting until there are `count`.
+/// The fixture's `auto_answer_fallback` lines, waiting until there are `count`.
 fn wait_for_fallbacks(fixture: &AskFixture, count: usize) -> Vec<Value> {
     common::wait_for(
-        || fixture.events_named("triage_fallback").len() >= count,
+        || fixture.events_named("auto_answer_fallback").len() >= count,
         EVENT_WAIT,
-        "the triage_fallback lines",
+        "the auto_answer_fallback lines",
     );
-    fixture.events_named("triage_fallback")
+    fixture.events_named("auto_answer_fallback")
 }
 
-/// `question_answered` lines whose policy is `triage`.
+/// `question_answered` lines whose policy is `auto_answer`.
 fn triage_answers(fixture: &AskFixture) -> Vec<Value> {
     fixture
         .events_named("question_answered")
         .into_iter()
-        .filter(|line| line["policy"] == "triage")
+        .filter(|line| line["policy"] == "auto_answer")
         .collect()
 }
 
 /// Assert the fixture's one question went to the operator's gate because
-/// triage fell back with `reason`, and return its `triage_fallback` line:
+/// triage fell back with `reason`, and return its `auto_answer_fallback` line:
 /// the gate opened, its `question_asked` names the gate, one fallback names
 /// that question and this run, and triage answered nothing.
 fn assert_fell_back(fixture: &AskFixture, reason: &str) -> Value {
@@ -111,7 +111,13 @@ fn assert_fell_back(fixture: &AskFixture, reason: &str) -> Value {
     let asked = fixture.events_named("question_asked");
     assert_eq!(asked.len(), 1, "one question_asked: {asked:#?}");
     assert_eq!(asked[0]["gate_id"], gate_id.as_str(), "{asked:#?}");
-    assert_eq!(fallbacks.len(), 1, "one triage_fallback: {fallbacks:#?}");
+    assert_eq!(
+        fallbacks.len(),
+        1,
+        "one auto_answer_fallback: {fallbacks:#?}"
+    );
+    let old_name = fixture.events_named("triage_fallback");
+    assert!(old_name.is_empty(), "a triage_fallback line: {old_name:#?}");
     let fallback = fallbacks[0].clone();
     assert_eq!(fallback["reason"], reason, "{fallback}");
     assert_eq!(
@@ -175,10 +181,10 @@ fn a_question_that_never_got_the_ask_lock_writes_no_fallback() {
         "only the first question was asked: {asked:#?}"
     );
     assert_eq!(asked[0]["question"], "First question", "{asked:#?}");
-    let fallbacks = fixture.events_named("triage_fallback");
+    let fallbacks = fixture.events_named("auto_answer_fallback");
     assert_eq!(
         fallbacks, first_fallbacks,
-        "the waiting call wrote a triage_fallback"
+        "the waiting call wrote an auto_answer_fallback"
     );
     assert_eq!(
         fallbacks[0]["question_id"], asked[0]["question_id"],
@@ -286,7 +292,7 @@ fn an_answering_model_decides_the_same_fixture() {
     assert_eq!(triage_answers(&fixture).len(), 1, "triage answered once");
     assert!(!fixture.gate_path().exists(), "a gate opened");
     assert!(
-        fixture.events_named("triage_fallback").is_empty(),
+        fixture.events_named("auto_answer_fallback").is_empty(),
         "a fallback was recorded"
     );
 }

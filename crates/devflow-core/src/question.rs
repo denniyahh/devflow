@@ -328,20 +328,21 @@ pub enum AnswererKind {
     Operator,
     /// An agent answering for the operator, `agent:<name>`.
     Agent,
-    /// DevFlow's own triage, `triage:<model>`.
+    /// DevFlow's own auto-answer, `auto:<model>` (or `triage:<model>` in a
+    /// log written before the rename).
     Triage,
     /// Nobody recorded: `unknown`, which `devflow_ask` writes when a response
     /// names no answerer, or a blank string.
     Unknown,
 }
 
-/// Classify `answered_by` by its prefix: `agent:` is an agent, `triage:` is
-/// triage, `unknown` or blank is unknown, and every other name is the operator.
+/// Classify `answered_by` by its prefix: `agent:` is an agent, `auto:` (and
+/// the recorded `triage:`) is auto-answer, `unknown` or blank is unknown, and every other name is the operator.
 #[must_use]
 pub fn answerer_kind(answered_by: &str) -> AnswererKind {
     if answered_by.starts_with("agent:") {
         AnswererKind::Agent
-    } else if answered_by.starts_with("triage:") {
+    } else if answered_by.starts_with("auto:") || answered_by.starts_with("triage:") {
         AnswererKind::Triage
     } else if answered_by.trim().is_empty() || answered_by == "unknown" {
         AnswererKind::Unknown
@@ -386,6 +387,7 @@ mod tests {
             ("devflow-cli", AnswererKind::Operator),
             ("agent:claude", AnswererKind::Agent),
             ("triage:jev", AnswererKind::Triage),
+            ("auto:jev", AnswererKind::Triage),
             ("unknown", AnswererKind::Unknown),
             ("", AnswererKind::Unknown),
         ] {

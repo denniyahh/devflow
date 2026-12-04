@@ -925,10 +925,12 @@ fn answered_result(answer: &AskAnswer) -> Value {
     let by = &answer.answered_by;
     let text = match (answerer_kind(by), &answer.answer) {
         (AnswererKind::Triage, QuestionChoice::Option { option_id }) => format!(
-            "DevFlow triage (Jev) chose option `{option_id}` on the operator's triage policy."
+            "DevFlow auto-answer (Jev) chose option `{option_id}` on the operator's auto-answer policy."
         ),
         (AnswererKind::Triage, QuestionChoice::Text { text }) => {
-            format!("DevFlow triage (Jev) answered on the operator's triage policy: {text}")
+            format!(
+                "DevFlow auto-answer (Jev) answered on the operator's auto-answer policy: {text}"
+            )
         }
         (AnswererKind::Agent, QuestionChoice::Option { option_id }) => {
             format!("An agent answering for the operator (`{by}`) chose option `{option_id}`.")
@@ -1211,7 +1213,7 @@ fn emit_question_asked(
     );
 }
 
-/// Record `triage_fallback` for `spec` (D-19), beside its `question_asked`
+/// Record `auto_answer_fallback` for `spec` (D-19), beside its `question_asked`
 /// once its gate is open, so a question that never got the ask lock has
 /// neither. `detail` is a failure name or `HTTP <code> <reason>`, never
 /// response-body text or the key.
@@ -1252,7 +1254,7 @@ fn question_asked_fields(
         fields["gate_id"] = json!(gate_id.as_str());
     }
     if let Some(triage) = triage {
-        fields["triage"] = triage.clone();
+        fields[events::AUTO_ANSWER_KEY] = triage.clone();
     }
     fields
 }

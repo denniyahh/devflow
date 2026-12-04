@@ -20,22 +20,22 @@ use crate::phase_id::PhaseId;
 use crate::question::{QuestionKind, QuestionOption, QuestionSpec};
 
 /// The `answered_by` value of a question triage decided (D-12).
-pub const TRIAGE_ANSWERER: &str = "triage:jev";
+pub const TRIAGE_ANSWERER: &str = "auto:jev";
 
-/// The Jev model asked when `[triage] model` is absent. A versioned id, not
+/// The Jev model asked when `[auto_answer] model` is absent. A versioned id, not
 /// the moving `jev-latest` alias, so a threshold measured against one model
 /// is applied to that model.
 pub const DEFAULT_MODEL: &str = "jev-1.14.0";
 
-/// The request timeout when `[triage] timeout_secs` is absent (the SDK's
+/// The request timeout when `[auto_answer] timeout_secs` is absent (the SDK's
 /// per-operation default).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
-/// The option threshold when `[triage] threshold` is absent: the value the
+/// The option threshold when `[auto_answer] threshold` is absent: the value the
 /// Phase 54 measurement chose (54-BAKEOFF.md, D-07).
 pub const DEFAULT_THRESHOLD: Option<f64> = Some(0.92);
 
-/// The pre-check threshold when `[triage] pre_check_threshold` is absent:
+/// The pre-check threshold when `[auto_answer] pre_check_threshold` is absent:
 /// the value the Phase 54 measurement chose (54-BAKEOFF.md, D-07).
 pub const DEFAULT_PRE_CHECK_THRESHOLD: Option<f64> = Some(0.37);
 
@@ -57,7 +57,7 @@ pub const PROBABILITY_SUM_TOLERANCE: f64 = 0.01;
 /// repeats. A detail repeats no value the response supplied.
 const DETAIL_VALUE_MAX_CHARS: usize = 64;
 
-/// How triage is configured for a project (`devflow.toml` `[triage]`).
+/// How triage is configured for a project (`devflow.toml` `[auto_answer]`).
 ///
 /// A threshold of `None` means escalate every question.
 #[derive(Debug, Clone, PartialEq)]

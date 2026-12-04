@@ -3701,7 +3701,7 @@ fn status_triage_config(project_root: &Path) -> Option<TriageConfig> {
     let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
     let table = toml::from_str::<toml::Table>(&contents).ok()?;
     table
-        .contains_key("triage")
+        .contains_key("auto_answer")
         .then(|| config::triage_config(project_root))
 }
 

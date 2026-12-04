@@ -212,7 +212,7 @@ fn an_environment_proxy_never_carries_the_jev_call() {
     let result = &reply["result"];
     assert_ne!(result["isError"], true, "{reply}");
     assert_eq!(
-        result["structuredContent"]["answered_by"], "triage:jev",
+        result["structuredContent"]["answered_by"], "auto:jev",
         "{reply}"
     );
     assert!(!fixture.gate_path().exists(), "a gate file was written");
@@ -249,22 +249,22 @@ fn wait_for_questions_asked(fixture: &AskFixture, count: usize) -> Vec<Value> {
     fixture.events_named("question_asked")
 }
 
-/// The `triage` object of the fixture's only `question_asked`, once its gate
+/// The `auto_answer` object of the fixture's only `question_asked`, once its gate
 /// has opened, asserting the line names the gate.
 fn gated_triage(fixture: &AskFixture) -> Value {
     let gate_id = fixture.wait_for_gate_id();
     let asked = wait_for_questions_asked(fixture, 1);
     assert_eq!(asked.len(), 1, "one question_asked: {asked:#?}");
     assert_eq!(asked[0]["gate_id"], gate_id.as_str(), "{asked:#?}");
-    asked[0]["triage"].clone()
+    asked[0]["auto_answer"].clone()
 }
 
-/// `question_answered` lines whose policy is `triage`.
+/// `question_answered` lines whose policy is `auto_answer`.
 fn triage_answers(fixture: &AskFixture) -> Vec<Value> {
     fixture
         .events_named("question_answered")
         .into_iter()
-        .filter(|line| line["policy"] == "triage")
+        .filter(|line| line["policy"] == "auto_answer")
         .collect()
 }
 
@@ -318,7 +318,7 @@ fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
     answer_gate(&fixture, &fixture.wait_for_gate_id(), "b");
     let answer = answered(&client, CALL_ID);
     assert_eq!(answer["answer"]["option_id"], "b", "{answer}");
-    assert_ne!(answer["answered_by"], "triage:jev", "{answer}");
+    assert_ne!(answer["answered_by"], "auto:jev", "{answer}");
     assert_eq!(fake.request_count(), 1);
 
     // Control: a threshold at the scores decides (D-24's `>=`).
@@ -332,9 +332,9 @@ fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
         "How long should the budget be?",
     );
     let answer = answered(&client, CALL_ID);
-    assert_eq!(answer["answered_by"], "triage:jev", "{answer}");
+    assert_eq!(answer["answered_by"], "auto:jev", "{answer}");
     assert_eq!(
-        only_question_asked(&control)["triage"]["outcome"],
+        only_question_asked(&control)["auto_answer"]["outcome"],
         "decided"
     );
 }
@@ -348,14 +348,14 @@ fn a_zero_threshold_never_opens_a_gate() {
     for (id, kind) in [(CALL_ID, "discuss"), (SECOND_ID, "decision")] {
         ask(&mut client, id, kind, &format!("A {kind} question"));
         let answer = answered(&client, id);
-        assert_eq!(answer["answered_by"], "triage:jev", "{kind}: {answer}");
+        assert_eq!(answer["answered_by"], "auto:jev", "{kind}: {answer}");
         assert!(!fixture.gate_path().exists(), "{kind} wrote a gate file");
     }
     let asked = fixture.events_named("question_asked");
     assert_eq!(asked.len(), 2, "{asked:#?}");
     for line in &asked {
         assert!(line.get("gate_id").is_none(), "a gate id: {line}");
-        assert_eq!(line["triage"]["outcome"], "decided", "{line}");
+        assert_eq!(line["auto_answer"]["outcome"], "decided", "{line}");
     }
     assert!(
         fixture.events_named("gate_fired").is_empty(),
@@ -408,7 +408,7 @@ fn a_single_option_question_is_never_triaged() {
 
     let asked = wait_for_questions_asked(&fixture, 1);
     assert_eq!(asked.len(), 1, "one question_asked: {asked:#?}");
-    let triage = &asked[0]["triage"];
+    let triage = &asked[0]["auto_answer"];
     assert_eq!(triage["outcome"], "escalated", "{triage}");
     assert_eq!(triage["reason"], "single_option", "{triage}");
     assert!(asked[0]["gate_id"].is_string(), "{asked:#?}");
@@ -665,7 +665,7 @@ fn a_decision_that_cannot_be_recorded_is_not_returned() {
     assert_eq!(fake.request_count(), 1, "Jev was asked");
     if let Some(reply) = client.reply(CALL_ID, NO_REPLY_WATCH) {
         assert_ne!(
-            reply["result"]["structuredContent"]["answered_by"], "triage:jev",
+            reply["result"]["structuredContent"]["answered_by"], "auto:jev",
             "an unrecorded decision was returned: {reply}"
         );
     }
@@ -714,9 +714,12 @@ fn a_capped_call_keeps_the_triage_result_for_the_recall() {
         .find(|line| line["question_id"] == question_id.as_str())
         .unwrap_or_else(|| panic!("no question_asked for {question_id}: {asked:#?}"));
     assert!(recalled["gate_id"].is_string(), "{recalled}");
-    assert_eq!(recalled["triage"]["outcome"], "escalated", "{recalled}");
     assert_eq!(
-        recalled["triage"]["reason"], "pre_check_below_threshold",
+        recalled["auto_answer"]["outcome"], "escalated",
+        "{recalled}"
+    );
+    assert_eq!(
+        recalled["auto_answer"]["reason"], "pre_check_below_threshold",
         "{recalled}"
     );
     assert_eq!(

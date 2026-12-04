@@ -35,7 +35,7 @@ esac
 sleep 120"#;
 
 /// A `devflow.toml` that turns triage on for the project.
-const TRIAGE_ENABLED: &str = "[triage]\nenabled = true\n";
+const TRIAGE_ENABLED: &str = "[auto_answer]\nenabled = true\n";
 
 fn git(root: &Path, args: &[&str]) {
     let output = devflow_core::test_support::git_command(root)
