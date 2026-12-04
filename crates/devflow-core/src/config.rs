@@ -591,7 +591,7 @@ pub fn auto_answer_config_to(
     }
     match table.get("auto_answer") {
         None => AutoAnswerConfig::default(),
-        Some(toml::Value::Table(triage)) => triage_from_table(triage, err),
+        Some(toml::Value::Table(table)) => auto_answer_from_table(table, err),
         Some(other) => {
             config_warning(
                 err,
@@ -603,7 +603,7 @@ pub fn auto_answer_config_to(
 }
 
 /// The `[auto_answer]` keys [`auto_answer_config`] reads.
-const TRIAGE_KEYS: [&str; 6] = [
+const AUTO_ANSWER_KEYS: [&str; 6] = [
     "enabled",
     "threshold",
     "pre_check_threshold",
@@ -615,52 +615,52 @@ const TRIAGE_KEYS: [&str; 6] = [
 /// Resolve each `[auto_answer]` key on its own, so one bad key cannot hide the
 /// others. A value that could make triage decide wrongly escalates every
 /// question instead.
-fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> AutoAnswerConfig {
+fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> AutoAnswerConfig {
     let mut config = AutoAnswerConfig::default();
-    for key in triage
+    for key in table
         .keys()
-        .filter(|key| !TRIAGE_KEYS.contains(&key.as_str()))
+        .filter(|key| !AUTO_ANSWER_KEYS.contains(&key.as_str()))
     {
-        triage_warning(err, &format!("{key} is not a known key; it is ignored"));
+        auto_answer_warning(err, &format!("{key} is not a known key; it is ignored"));
     }
-    config.enabled = match triage.get("enabled") {
+    config.enabled = match table.get("enabled") {
         None => false,
         Some(toml::Value::Boolean(enabled)) => *enabled,
         Some(other) => {
-            triage_warning(
+            auto_answer_warning(
                 err,
                 &format!("enabled = {other} is not true or false; auto-answer is off"),
             );
             false
         }
     };
-    config.threshold = triage_probability(triage, "threshold", DEFAULT_THRESHOLD, err);
-    config.pre_check_threshold = triage_probability(
-        triage,
+    config.threshold = auto_answer_probability(table, "threshold", DEFAULT_THRESHOLD, err);
+    config.pre_check_threshold = auto_answer_probability(
+        table,
         "pre_check_threshold",
         DEFAULT_PRE_CHECK_THRESHOLD,
         err,
     );
     let mut escalate_all = false;
-    match triage.get("model") {
+    match table.get("model") {
         None => {}
         Some(toml::Value::String(model)) if !model.trim().is_empty() => {
             config.model = model.clone();
         }
         Some(other) => {
-            triage_warning(
+            auto_answer_warning(
                 err,
                 &format!("model = {other} is not a model id; {ESCALATE_ALL}"),
             );
             escalate_all = true;
         }
     }
-    match triage.get("timeout_secs") {
+    match table.get("timeout_secs") {
         None => {}
         Some(toml::Value::Integer(secs)) if *secs > 0 => {
             config.timeout = std::time::Duration::from_secs(secs.unsigned_abs());
         }
-        Some(other) => triage_warning(
+        Some(other) => auto_answer_warning(
             err,
             &format!(
                 "timeout_secs = {other} is not a positive whole number of seconds; \
@@ -668,11 +668,11 @@ fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> Auto
             ),
         ),
     }
-    match triage.get("exclude_label_phases").map(phase_ids) {
+    match table.get("exclude_label_phases").map(phase_ids) {
         None => {}
         Some(Ok(phases)) => config.exclude_label_phases = phases,
         Some(Err(entry)) => {
-            triage_warning(
+            auto_answer_warning(
                 err,
                 &format!("exclude_label_phases entry {entry} is not a phase id; {ESCALATE_ALL}"),
             );
@@ -692,13 +692,13 @@ const ESCALATE_ALL: &str = "escalating every question";
 /// An `[auto_answer]` probability key: a finite number in [0, 1] (TOML integers 0
 /// and 1 included), `default` when absent, and `None` with a warning
 /// otherwise.
-fn triage_probability(
-    triage: &toml::Table,
+fn auto_answer_probability(
+    table: &toml::Table,
     key: &str,
     default: Option<f64>,
     err: &mut dyn std::io::Write,
 ) -> Option<f64> {
-    let Some(value) = triage.get(key) else {
+    let Some(value) = table.get(key) else {
         return default;
     };
     let probability = match value {
@@ -712,7 +712,7 @@ fn triage_probability(
             Some(probability)
         }
         _ => {
-            triage_warning(
+            auto_answer_warning(
                 err,
                 &format!("{key} = {value} is not a probability in [0, 1]; {ESCALATE_ALL}"),
             );
@@ -738,7 +738,7 @@ fn phase_ids(value: &toml::Value) -> Result<Vec<PhaseId>, String> {
 }
 
 /// Write one `warning: devflow.toml [auto_answer] …` line and its tracing event.
-fn triage_warning(err: &mut dyn std::io::Write, message: &str) {
+fn auto_answer_warning(err: &mut dyn std::io::Write, message: &str) {
     config_warning(err, &format!("[auto_answer] {message}"));
 }
 
