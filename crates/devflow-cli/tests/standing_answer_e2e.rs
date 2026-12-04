@@ -268,3 +268,257 @@ fn a_rule_answer_that_cannot_be_recorded_goes_to_the_gate_not_to_jev() {
     fixture.wait_for_gate_id();
     assert_eq!(fake.request_count(), 0, "Jev was asked");
 }
+
+/// Two rules for the research question naming different options.
+const CONFLICTING: &str = "[[standing_answer]]\nname = \"a\"\n\
+     question_prefix = \"Research before planning\"\noption = \"research\"\n\n\
+     [[standing_answer]]\nname = \"b\"\n\
+     question_prefix = \"Research before planning\"\noption = \"skip\"\n";
+
+/// A question no rule here matches.
+const UNRULED_QUESTION: &str = "Should the plan research first?";
+
+/// The id of a second `devflow_ask` call.
+const SECOND_ID: u64 = 4;
+
+/// The id of a third `devflow_ask` call.
+const THIRD_ID: u64 = 5;
+
+/// The id of a ping.
+const PING_ID: u64 = 6;
+
+/// How long a reply that must not come is watched for.
+const NO_REPLY_WATCH: Duration = Duration::from_secs(2);
+
+/// The `standing_answer_skipped` events, waiting until `count` are logged.
+fn wait_for_skips(fixture: &AskFixture, count: usize) -> Vec<Value> {
+    let started = std::time::Instant::now();
+    loop {
+        let skips = fixture.events_named("standing_answer_skipped");
+        if skips.len() >= count || started.elapsed() >= REPLY_WAIT {
+            return skips;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The log position of `event` for `question_id`.
+fn position(fixture: &AskFixture, event: &str, question_id: &Value) -> usize {
+    fixture
+        .events()
+        .iter()
+        .position(|line| line["event"] == event && line["question_id"] == *question_id)
+        .unwrap_or_else(|| panic!("no {event} for question {question_id}"))
+}
+
+/// Assert `skip` records `reason` for `rules` and follows its question's
+/// `question_asked` in the log.
+fn assert_skip(fixture: &AskFixture, skip: &Value, reason: &str, rules: &[&str]) {
+    assert_eq!(skip["reason"], reason, "{skip}");
+    assert_eq!(skip["rules"], json!(rules), "{skip}");
+    let question_id = &skip["question_id"];
+    assert!(
+        position(fixture, "question_asked", question_id)
+            < position(fixture, "standing_answer_skipped", question_id),
+        "the skip precedes its question_asked: {:#?}",
+        fixture.events()
+    );
+}
+
+#[test]
+fn the_same_question_recommending_skip_reaches_the_operator() {
+    let fixture = rules_fixture(&format!("{AUTO_ANSWER_ON}\n{RESEARCH_FIRST}"));
+    let fake = jev_deciding("skip");
+    let mut client = client_with_jev(&fixture, &fake);
+
+    ask_research(&mut client, CALL_ID, Some("skip"));
+
+    fixture.wait_for_gate_id();
+    let skips = wait_for_skips(&fixture, 1);
+    assert_eq!(fake.request_count(), 0, "Jev was asked");
+    assert!(
+        fixture.events_named("question_answered").is_empty(),
+        "the question was answered"
+    );
+    assert_eq!(skips.len(), 1, "one standing_answer_skipped: {skips:#?}");
+    assert_skip(
+        &fixture,
+        &skips[0],
+        "recommendation_differs",
+        &["research-first"],
+    );
+}
+
+#[test]
+fn with_the_same_jev_a_question_no_rule_matches_is_auto_answered() {
+    let fixture = rules_fixture(&format!("{AUTO_ANSWER_ON}\n{RESEARCH_FIRST}"));
+    let fake = jev_deciding("skip");
+    let mut client = client_with_jev(&fixture, &fake);
+
+    ask_with(
+        &mut client,
+        CALL_ID,
+        "decision",
+        UNRULED_QUESTION,
+        &["research", "skip"],
+        Some("skip"),
+    );
+
+    let reply = reply(&client, CALL_ID);
+    let content = &reply["result"]["structuredContent"];
+    assert_eq!(content["answered_by"], "auto:jev", "{reply}");
+    assert_eq!(content["answer"]["option_id"], "skip", "{reply}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+}
+
+#[test]
+fn a_non_matching_question_opens_a_gate() {
+    let fixture = rules_fixture(RESEARCH_FIRST);
+    let mut client = client_with(&fixture, AskOverrides::default());
+
+    ask_with(
+        &mut client,
+        CALL_ID,
+        "decision",
+        UNRULED_QUESTION,
+        &["research", "skip"],
+        Some("research"),
+    );
+
+    fixture.wait_for_gate_id();
+    assert_no_rule_answer(&fixture);
+}
+
+#[test]
+fn a_rule_answers_with_auto_answer_on_and_jev_is_not_asked() {
+    let fixture = rules_fixture(&format!("{AUTO_ANSWER_ON}\n{RESEARCH_FIRST}"));
+    let fake = jev_deciding("skip");
+    let mut client = client_with_jev(&fixture, &fake);
+
+    ask_research(&mut client, CALL_ID, Some("research"));
+
+    assert_rule_answered(&reply(&client, CALL_ID));
+    assert_eq!(fake.request_count(), 0, "Jev was asked");
+}
+
+#[test]
+fn a_rule_answers_with_auto_answer_off_for_the_run() {
+    let fixture = rules_fixture(&format!("{AUTO_ANSWER_ON}\n{RESEARCH_FIRST}"));
+    fixture.edit_state(|state| state.auto_answer_off = true);
+    let fake = jev_deciding("skip");
+    let mut client = client_with_jev(&fixture, &fake);
+
+    ask_research(&mut client, CALL_ID, Some("research"));
+
+    assert_rule_answered(&reply(&client, CALL_ID));
+}
+
+#[test]
+fn a_blocking_human_question_is_never_answered_by_a_rule() {
+    let fixture = rules_fixture(RESEARCH_FIRST);
+    let mut client = client_with(&fixture, AskOverrides::default());
+
+    ask_with(
+        &mut client,
+        CALL_ID,
+        "blocking-human",
+        RESEARCH_QUESTION,
+        &["research", "skip"],
+        Some("research"),
+    );
+
+    fixture.wait_for_gate_id();
+    assert_no_rule_answer(&fixture);
+}
+
+#[test]
+fn conflicting_rules_send_the_question_to_a_gate_and_say_why() {
+    let fixture = rules_fixture(CONFLICTING);
+    let mut client = client_with(&fixture, AskOverrides::default());
+
+    ask_research(&mut client, CALL_ID, Some("research"));
+
+    fixture.wait_for_gate_id();
+    let skips = wait_for_skips(&fixture, 1);
+    assert_no_rule_answer(&fixture);
+    assert_eq!(skips.len(), 1, "one standing_answer_skipped: {skips:#?}");
+    assert_skip(&fixture, &skips[0], "conflict", &["a", "b"]);
+}
+
+#[test]
+fn a_question_that_never_got_the_ask_lock_writes_no_skip_event() {
+    let fixture = rules_fixture(CONFLICTING);
+    let mut client = client_with(&fixture, AskOverrides::default());
+    ask_with(
+        &mut client,
+        CALL_ID,
+        "decision",
+        UNRULED_QUESTION,
+        &["research", "skip"],
+        None,
+    );
+    let first = fixture.wait_for_gate_id();
+    ask_research(&mut client, SECOND_ID, Some("research"));
+    client.cancel(json!(SECOND_ID));
+    // The reader handles lines in order: once the ping is answered, the cancel was read.
+    client.request(PING_ID, "ping", json!({}));
+    reply(&client, PING_ID);
+
+    fixture
+        .devflow()
+        .args([
+            "gate",
+            "answer",
+            "1",
+            "--gate-id",
+            &first,
+            "--option",
+            "skip",
+        ])
+        .output()
+        .expect("run devflow gate answer");
+
+    reply(&client, CALL_ID);
+    assert!(
+        client.reply(SECOND_ID, NO_REPLY_WATCH).is_none(),
+        "a reply sent for the cancelled queued call"
+    );
+    assert!(
+        fixture.events_named("standing_answer_skipped").is_empty(),
+        "a skip for a question never asked: {:#?}",
+        fixture.events()
+    );
+    assert_eq!(fixture.events_named("question_asked").len(), 1);
+
+    ask_research(&mut client, THIRD_ID, Some("research"));
+    fixture.wait_for_gate_id();
+    let skips = wait_for_skips(&fixture, 1);
+    assert_eq!(skips.len(), 1, "one standing_answer_skipped: {skips:#?}");
+    assert_skip(&fixture, &skips[0], "conflict", &["a", "b"]);
+}
+
+#[test]
+fn a_skipped_rule_is_recorded_after_the_auto_answer_it_led_to() {
+    let fixture = rules_fixture(&format!("{AUTO_ANSWER_ON}\n{CONFLICTING}"));
+    let fake = jev_deciding("research");
+    let mut client = client_with_jev(&fixture, &fake);
+
+    ask_research(&mut client, CALL_ID, Some("research"));
+
+    let reply = reply(&client, CALL_ID);
+    assert_eq!(
+        reply["result"]["structuredContent"]["answered_by"], "auto:jev",
+        "{reply}"
+    );
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+    let skips = wait_for_skips(&fixture, 1);
+    assert_eq!(skips.len(), 1, "one standing_answer_skipped: {skips:#?}");
+    assert_skip(&fixture, &skips[0], "conflict", &["a", "b"]);
+    let question_id = &skips[0]["question_id"];
+    assert!(
+        position(&fixture, "question_answered", question_id)
+            < position(&fixture, "standing_answer_skipped", question_id),
+        "the skip precedes the auto-answer: {:#?}",
+        fixture.events()
+    );
+}

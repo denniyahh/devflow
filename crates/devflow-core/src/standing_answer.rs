@@ -168,3 +168,180 @@ pub fn match_rules(spec: &QuestionSpec, rules: &[StandingAnswer]) -> RuleMatch {
         option_id: first.option_id().to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREFIX: &str = "Research before planning";
+    const QUESTION: &str = "Research before planning? This phase has no research yet.";
+
+    /// A question asking `question` of `kind`, offering `research` and `skip`.
+    fn spec_of(question: &str, kind: &str, recommended: Option<&str>) -> QuestionSpec {
+        let mut arguments = serde_json::json!({
+            "question": question,
+            "options": [{ "id": "research", "label": "R" }, { "id": "skip", "label": "S" }],
+            "kind": kind,
+        });
+        if let Some(recommended) = recommended {
+            arguments["recommended"] = serde_json::json!(recommended);
+        }
+        QuestionSpec::from_arguments(&arguments).expect("a valid question")
+    }
+
+    fn decision(recommended: Option<&str>) -> QuestionSpec {
+        spec_of(QUESTION, "decision", recommended)
+    }
+
+    fn rule(name: &str, answer: RuleAnswer) -> StandingAnswer {
+        StandingAnswer {
+            name: name.to_string(),
+            question_prefix: PREFIX.to_string(),
+            answer,
+        }
+    }
+
+    fn recommended(name: &str, id: &str) -> StandingAnswer {
+        rule(name, RuleAnswer::Recommended(id.to_string()))
+    }
+
+    fn option(name: &str, id: &str) -> StandingAnswer {
+        rule(name, RuleAnswer::Option(id.to_string()))
+    }
+
+    fn answer(rule: &str, option_id: &str) -> RuleMatch {
+        RuleMatch::Answer {
+            rule: rule.to_string(),
+            option_id: option_id.to_string(),
+        }
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_blocking_human_question_never_matches() {
+        let spec = spec_of(QUESTION, "blocking-human", Some("research"));
+        let rules = [recommended("research-first", "research")];
+        assert_eq!(match_rules(&spec, &rules), RuleMatch::NoMatch);
+        // Control: the same question as a decision is answered.
+        assert_eq!(
+            match_rules(&decision(Some("research")), &rules),
+            answer("research-first", "research")
+        );
+    }
+
+    #[test]
+    fn a_recommended_rule_needs_the_named_recommendation() {
+        let rules = [recommended("research-first", "research")];
+        assert_eq!(
+            match_rules(&decision(Some("skip")), &rules),
+            RuleMatch::ToOperator {
+                rules: names(&["research-first"])
+            }
+        );
+        assert_eq!(
+            match_rules(&decision(Some("research")), &rules),
+            answer("research-first", "research")
+        );
+    }
+
+    #[test]
+    fn a_question_without_a_recommendation_goes_to_the_operator() {
+        let rules = [recommended("research-first", "research")];
+        assert_eq!(
+            match_rules(&decision(None), &rules),
+            RuleMatch::ToOperator {
+                rules: names(&["research-first"])
+            }
+        );
+    }
+
+    #[test]
+    fn a_recommendation_mismatch_wins_over_an_applying_rule() {
+        let rules = [
+            option("always-research", "research"),
+            recommended("research-first", "research"),
+        ];
+        assert_eq!(
+            match_rules(&decision(Some("skip")), &rules),
+            RuleMatch::ToOperator {
+                rules: names(&["research-first"])
+            }
+        );
+    }
+
+    #[test]
+    fn a_fixed_option_rule_answers_when_offered() {
+        let rules = [option("always-skip", "skip")];
+        assert_eq!(
+            match_rules(&decision(Some("research")), &rules),
+            answer("always-skip", "skip")
+        );
+    }
+
+    #[test]
+    fn a_fixed_option_not_offered_is_skipped() {
+        let rules = [option("always-defer", "defer")];
+        assert_eq!(
+            match_rules(&decision(None), &rules),
+            RuleMatch::Skipped {
+                reason: SkipReason::OptionNotOffered,
+                rules: names(&["always-defer"])
+            }
+        );
+    }
+
+    #[test]
+    fn two_rules_naming_the_same_option_answer_with_the_first() {
+        let rules = [
+            option("first", "research"),
+            recommended("second", "research"),
+        ];
+        assert_eq!(
+            match_rules(&decision(Some("research")), &rules),
+            answer("first", "research")
+        );
+    }
+
+    #[test]
+    fn two_rules_naming_different_options_conflict() {
+        let rules = [option("a", "research"), option("b", "skip")];
+        assert_eq!(
+            match_rules(&decision(None), &rules),
+            RuleMatch::Skipped {
+                reason: SkipReason::Conflict,
+                rules: names(&["a", "b"])
+            }
+        );
+    }
+
+    #[test]
+    fn a_prefix_match_is_exact_and_case_sensitive() {
+        let rules = [option("always-research", "research")];
+        for question in [
+            "research before planning? lower case",
+            " Research before planning? leading space",
+        ] {
+            assert_eq!(
+                match_rules(&spec_of(question, "decision", None), &rules),
+                RuleMatch::NoMatch,
+                "{question:?}"
+            );
+        }
+        assert_eq!(
+            match_rules(&spec_of(QUESTION, "decision", None), &rules),
+            answer("always-research", "research")
+        );
+    }
+
+    #[test]
+    fn rule_names_follow_the_agent_name_charset() {
+        assert!(is_rule_name("research-first"));
+        assert!(is_rule_name(&"a".repeat(RULE_NAME_MAX)));
+        for bad in ["Research", "-x", &"a".repeat(RULE_NAME_MAX + 1), ""] {
+            assert!(!is_rule_name(bad), "{bad:?}");
+        }
+    }
+}
