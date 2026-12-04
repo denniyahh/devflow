@@ -3694,15 +3694,47 @@ fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackT
     tallies
 }
 
-/// The project's triage configuration for `status`; `None` when
-/// `devflow.toml` has no `[triage]` table (or is missing or unparsable), so
-/// a project that never configured triage gets no triage line.
-fn status_triage_config(project_root: &Path) -> Option<TriageConfig> {
+/// What `status` knows of the project's auto-answer configuration.
+enum StatusAutoAnswer {
+    /// devflow.toml has an `[auto_answer]` table.
+    Configured(TriageConfig),
+    /// devflow.toml has only a leftover `[triage]` table.
+    RenamedTable,
+    /// devflow.toml exists but does not parse.
+    Unparsable,
+}
+
+impl StatusAutoAnswer {
+    /// The configuration, when devflow.toml has an `[auto_answer]` table.
+    fn config(&self) -> Option<&TriageConfig> {
+        match self {
+            StatusAutoAnswer::Configured(config) => Some(config),
+            StatusAutoAnswer::RenamedTable | StatusAutoAnswer::Unparsable => None,
+        }
+    }
+}
+
+/// The project's auto-answer configuration for `status`; `None` when
+/// devflow.toml is missing or unreadable or has neither an `[auto_answer]`
+/// nor a leftover `[triage]` table, so a project that never configured
+/// auto-answer gets no auto-answer line. Every form but `None` goes through
+/// the config reader, whose warning reaches stderr.
+fn status_triage_config(project_root: &Path) -> Option<StatusAutoAnswer> {
     let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
-    let table = toml::from_str::<toml::Table>(&contents).ok()?;
-    table
-        .contains_key("auto_answer")
-        .then(|| config::triage_config(project_root))
+    let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
+        config::triage_config(project_root);
+        return Some(StatusAutoAnswer::Unparsable);
+    };
+    if table.contains_key("auto_answer") {
+        Some(StatusAutoAnswer::Configured(config::triage_config(
+            project_root,
+        )))
+    } else if table.contains_key(config::LEGACY_AUTO_ANSWER_TABLE) {
+        config::triage_config(project_root);
+        Some(StatusAutoAnswer::RenamedTable)
+    } else {
+        None
+    }
 }
 
 /// The host `base_url` names; `None` when it does not parse as a URL.
@@ -3711,11 +3743,60 @@ fn url_host(base_url: &str) -> Option<String> {
     uri.host().map(str::to_owned)
 }
 
-/// `status`'s line about triage for `state`'s run (TRIAGE-04, D-19): `None`
-/// without a `[triage]` table; otherwise its fallbacks this run when there
-/// are any, else whether it is off, escalating everything, or on with its
-/// thresholds. `base_url` is `TYPESAFE_BASE_URL`, named when its host is not
-/// TypeSafe's.
+/// ` via <host>` when `base_url` (`TYPESAFE_BASE_URL`) names a host other
+/// than TypeSafe's; empty otherwise.
+fn via_host(base_url: Option<&str>) -> String {
+    base_url
+        .and_then(url_host)
+        .filter(|host| host != crate::triage_client::TYPESAFE_API_HOST)
+        .map_or(String::new(), |host| format!(" via {host}"))
+}
+
+/// `status`'s project-level auto-answer line (TRIAGE-04, D-03, D-05),
+/// printed once per call: `None` for a project with no auto-answer
+/// configuration; otherwise whether it is on (Jev and its thresholds, never
+/// the model id, D-06), escalating everything, off in devflow.toml, off
+/// because only a leftover `[triage]` table is there, or off because
+/// devflow.toml does not parse.
+fn project_auto_answer_line(
+    status: Option<&StatusAutoAnswer>,
+    base_url: Option<&str>,
+) -> Option<String> {
+    let via = via_host(base_url);
+    let line = match status? {
+        StatusAutoAnswer::Unparsable => "  auto-answer: off (devflow.toml does not parse)".into(),
+        StatusAutoAnswer::RenamedTable => {
+            format!(
+                "  auto-answer: off (devflow.toml {})",
+                config::RENAMED_TABLE_NOTE
+            )
+        }
+        StatusAutoAnswer::Configured(config) if !config.enabled => {
+            "  auto-answer: off (enabled = false in devflow.toml)".into()
+        }
+        StatusAutoAnswer::Configured(config) => {
+            match (config.threshold, config.pre_check_threshold) {
+                (Some(threshold), Some(pre_check)) => format!(
+                    "  auto-answer: on (Jev, threshold {threshold}, pre-check {pre_check}){via}"
+                ),
+                _ => format!(
+                    "  auto-answer: on (Jev), escalating every question (no threshold){via}"
+                ),
+            }
+        }
+    };
+    Some(line)
+}
+
+/// The fixed text `status` shows for a model-mismatch fallback, whose
+/// recorded detail names the configured model (R1-M1, D-06).
+const MODEL_MISMATCH_TEXT: &str = "Jev answered with a model other than the configured one";
+
+/// `status`'s run-level auto-answer line for `state`'s run (TRIAGE-04,
+/// D-19): its fallbacks this run when there are any, else that auto-answer
+/// is off for this run; `None` otherwise, or when the project has no
+/// `[auto_answer]` table. A model-mismatch fallback shows
+/// [`MODEL_MISMATCH_TEXT`] instead of its detail.
 fn triage_line(
     state: &State,
     config: Option<&TriageConfig>,
@@ -3723,26 +3804,27 @@ fn triage_line(
     base_url: Option<&str>,
 ) -> Option<String> {
     let config = config?;
-    let via = base_url
-        .and_then(url_host)
-        .filter(|host| host != crate::triage_client::TYPESAFE_API_HOST)
-        .map_or(String::new(), |host| format!(" via {host}"));
-    let line = match tally.filter(|tally| tally.count > 0) {
-        Some(tally) => format!(
-            "  triage: fell back to the operator {} time(s) this run; last: {} ({}){via}",
-            tally.count, tally.last_reason, tally.last_detail
-        ),
-        None if !config.enabled => "  triage: off (enabled = false in devflow.toml)".to_string(),
-        None if state.triage_off => "  triage: off for this run (--no-triage)".to_string(),
-        None => match (config.threshold, config.pre_check_threshold) {
-            (Some(threshold), Some(pre_check)) => format!(
-                "  triage: on (threshold {threshold}, pre-check {pre_check}, model {}){via}",
-                config.model
-            ),
-            _ => format!("  triage: on, escalating every question (no threshold){via}"),
-        },
-    };
-    Some(line)
+    match tally.filter(|tally| tally.count > 0) {
+        Some(tally) => {
+            let detail = if tally.last_reason
+                == devflow_core::triage::FallbackReason::ModelMismatch.as_str()
+            {
+                MODEL_MISMATCH_TEXT
+            } else {
+                tally.last_detail.as_str()
+            };
+            Some(format!(
+                "  auto-answer: fell back to the operator {} time(s) this run; last: {} ({detail}){}",
+                tally.count,
+                tally.last_reason,
+                via_host(base_url)
+            ))
+        }
+        None if config.enabled && state.triage_off => {
+            Some("  auto-answer: off for this run (--no-triage)".to_string())
+        }
+        None => None,
+    }
 }
 
 /// D-09 (review codex-8): every phase `status` lists, found by file name only, never
@@ -3811,9 +3893,17 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         })
         .collect();
     let mut current_worktree: Option<PathBuf> = None;
+    // devflow.toml is read once per call, not per phase; the project-level
+    // auto-answer line is printed once, right after `project_root:`.
+    let auto_answer = status_triage_config(project_root);
+    let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
+    let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
     if rows.is_empty() {
         println!("stage: idle");
         println!("project_root: {}", project_root.display());
+        if let Some(line) = &project_line {
+            println!("{line}");
+        }
     } else {
         let states: Vec<State> = rows
             .iter()
@@ -3825,15 +3915,16 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         // 14-CR-10: one pass over events.jsonl for every phase's last event,
         // instead of a full-file scan per phase.
         let mut last_events = events::last_events_by_phase(project_root);
-        // devflow.toml and the fallback tallies are read once per call, not
-        // per phase; neither is read for a project without `[triage]`.
-        let triage = status_triage_config(project_root);
+        // The fallback tallies are read once per call, not per phase, and
+        // not at all for a project without an `[auto_answer]` table.
+        let triage = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
         let fallbacks = triage
-            .as_ref()
             .map(|_| triage_fallback_tallies(project_root))
             .unwrap_or_default();
-        let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
         println!("project_root: {}", project_root.display());
+        if let Some(line) = &project_line {
+            println!("{line}");
+        }
         println!("{}", active_phases_line(&states));
         for (phase, _, row) in &rows {
             println!("\nphase {phase}: {}", row.line(*phase));
@@ -3849,8 +3940,7 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
                     println!("{line}");
                 }
                 let tally = fallbacks.get(&(*phase, state.started_at.clone()));
-                if let Some(line) = triage_line(state, triage.as_ref(), tally, base_url.as_deref())
-                {
+                if let Some(line) = triage_line(state, triage, tally, base_url.as_deref()) {
                     println!("{line}");
                 }
                 current_worktree = current_worktree.or_else(|| state.worktree_path.clone());
