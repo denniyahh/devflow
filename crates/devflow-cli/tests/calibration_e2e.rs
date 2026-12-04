@@ -595,7 +595,8 @@ fn count_lines(text: &str, line: &str) -> usize {
 #[test]
 fn status_prints_the_calibration_lines_once() {
     const CALIBRATION: &str = "  calibration: 8 of 20 labels";
-    const THRESHOLDS: &str = "  auto-answer thresholds: option from default, pre-check from default";
+    const THRESHOLDS: &str =
+        "  auto-answer thresholds: option from default, pre-check from default";
     let home = common::HermeticHome::new();
     let root = tempfile::tempdir().expect("create the project root");
     std::fs::write(

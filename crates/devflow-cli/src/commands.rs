@@ -26,6 +26,9 @@ use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
 use devflow_core::auto_answer::AutoAnswerConfig;
+use devflow_core::calibration::{
+    self, Assessment, CalibrationHistory, InForce, TRIGGER_LABELS, Window,
+};
 use devflow_core::config::{self, DEVELOP, FEATURE_PREFIX, MAIN};
 use devflow_core::events;
 use devflow_core::gates::{
@@ -3829,6 +3832,55 @@ fn auto_answer_line(
     }
 }
 
+/// `status`'s project-level thresholds line (D-17, R2-C5): where each
+/// threshold in force came from.
+fn thresholds_line(config: &AutoAnswerConfig) -> String {
+    format!(
+        "  auto-answer thresholds: option from {}, pre-check from {}",
+        config.threshold_source.label(),
+        config.pre_check_source.label()
+    )
+}
+
+/// `status`'s project-level calibration line (D-16): how far the next
+/// proposal is. `window` is `None` when it was not computed.
+fn calibration_line(
+    config: &AutoAnswerConfig,
+    window: Option<Result<&Window, &std::io::Error>>,
+    _history: Result<&CalibrationHistory, &std::io::Error>,
+) -> String {
+    let Some(Ok(window)) = window else {
+        return "  calibration: not computed".to_string();
+    };
+    match calibration::assess(window, &InForce::of(config)) {
+        Assessment::TooFewLabels { labels } => {
+            format!("  calibration: {labels} of {TRIGGER_LABELS} labels")
+        }
+        _ => format!("  calibration: {} labels", window.labels_total),
+    }
+}
+
+/// `status`'s project-level calibration lines for `config`: none when
+/// auto-answer is off. The history is read even when the window is not
+/// computed; neither read creates a file.
+fn calibration_status_lines(project_root: &Path, config: &AutoAnswerConfig) -> Vec<String> {
+    if !config.enabled {
+        return Vec::new();
+    }
+    let history = calibration::read_history(project_root);
+    let window = calibration::skip_reason(config)
+        .is_none()
+        .then(|| calibration::window(project_root, config));
+    vec![
+        thresholds_line(config),
+        calibration_line(
+            config,
+            window.as_ref().map(Result::as_ref),
+            history.as_ref(),
+        ),
+    ]
+}
+
 /// D-09 (review codex-8): every phase `status` lists, found by file name only, never
 /// by file contents: `.runner-NN` locks in `.devflow/`, gate request files
 /// `NN-{stage}.json` in [`Gates::dir`] and state files through
@@ -3904,10 +3956,20 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
     let auto_answer = status_auto_answer_config(project_root);
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
     let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
+    // The calibration lines belong to the project: computed and printed once
+    // per call, right after the project-level auto-answer line (R1-C8).
+    let calibration_lines = auto_answer
+        .as_ref()
+        .and_then(StatusAutoAnswer::config)
+        .map(|config| calibration_status_lines(project_root, config))
+        .unwrap_or_default();
     if rows.is_empty() {
         println!("stage: idle");
         println!("project_root: {}", project_root.display());
         if let Some(line) = &project_line {
+            println!("{line}");
+        }
+        for line in &calibration_lines {
             println!("{line}");
         }
     } else {
@@ -3929,6 +3991,9 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
             .unwrap_or_default();
         println!("project_root: {}", project_root.display());
         if let Some(line) = &project_line {
+            println!("{line}");
+        }
+        for line in &calibration_lines {
             println!("{line}");
         }
         println!("{}", active_phases_line(&states));
