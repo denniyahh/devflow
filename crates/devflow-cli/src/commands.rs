@@ -6229,6 +6229,25 @@ fn record_override(
     events::try_emit(project_root, phase, events::QUESTION_OVERRIDDEN, fields)
 }
 
+/// Append a calibration proposal when the override's label made one due
+/// (D-15). A calibration that does not run under the config, or a write
+/// that fails, is one stderr line; the override stands either way.
+fn record_calibration(project_root: &Path) {
+    let config = config::auto_answer_config(project_root);
+    if let Some(reason) = calibration::skip_reason(&config) {
+        if config.enabled {
+            eprintln!("devflow ledger override: calibration skipped: {reason}");
+        }
+        return;
+    }
+    if let Err(error) = calibration::record_if_due(project_root, &config) {
+        eprintln!(
+            "devflow ledger override: could not record a calibration proposal ({error}); the \
+             next label retries it"
+        );
+    }
+}
+
 /// `devflow ledger override <phase> --question-id <id>`: replace the answer of
 /// one answered question of the phase's ledger (D-15, D-18). It is the
 /// operator's verb, recorded as one `question_overridden` event.
@@ -6304,6 +6323,9 @@ fn ledger_override_report_by(
             events::events_path(project_root).display()
         ))
     })?;
+    // A label the override added can make a proposal due, as a gate
+    // answer's does (D-15); only an appended override reaches here.
+    record_calibration(project_root);
     let current_run = workflow::load_state(project_root, phase)
         .ok()
         .map(|state| state.started_at);
