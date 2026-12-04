@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-08-PLAN.md
-last_updated: "2026-12-04T12:56:49.210Z"
+stopped_at: Completed 54.4-12-PLAN.md
+last_updated: "2026-12-04T13:13:14.439Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: e7510115b8c9732fc54893828d3d65587eb8e09a
+state_head: d712fda59ab22a2880f060c6ee3cce12928629df
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 156
+  completed_plans: 157
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 9 of 13
+Plan: 10 of 13
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1172,6 +1172,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-07: an invalid audit_rate audits every would-decide question (rate 1.0) instead of escalating everything, so scoring continues
 - [Phase 54.4]: 54.4-07: jev_agreed is recorded only when the operator answered an audit first; agent-answered audits stay unscored even after an override (R3-M3)
 - [Phase 54.4]: 54.4-08: calibration Window carries last_label; Proposal.outcome is a serde enum so unknown outcomes are unreadable lines; read_history refuses malformed proposal ids
+- [Phase 54.4]: 54.4-12: escalate-all proposals keep bounded_by computed from the rule's own values
 
 ## Roadmap Evolution
 
@@ -1437,11 +1438,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P06 | 26min | 3 tasks | 8 files |
 | Phase 54.4 P07 | 26min | 3 tasks | 9 files |
 | Phase 54.4 P08 | 18min | 3 tasks | 4 files |
+| Phase 54.4 P12 | 16min | 3 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-04T12:56:45.616Z
-**Stopped at:** Completed 54.4-08-PLAN.md
+**Last session:** 2026-12-04T13:13:10.909Z
+**Stopped at:** Completed 54.4-12-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
