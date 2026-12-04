@@ -51,6 +51,11 @@ A `blocking-human` question always goes to you, whatever the thresholds.
 `devflow start --no-auto-answer` (or `devflow resume --no-auto-answer`) turns
 it off for one run.
 
+Changing `model` starts a new calibration, and a model other than the one the
+defaults were measured for has no default thresholds: it sends every question
+to you, while Jev scores each, until a calibration is approved or thresholds
+are set (see [Calibration](../../OPERATIONS.md#calibration)).
+
 Setting `threshold` or `pre_check_threshold` fixes that value: an approved
 calibration no longer changes it. Leaving them unset lets approved calibrations
 change them (see [Calibration](../../OPERATIONS.md#calibration)).
