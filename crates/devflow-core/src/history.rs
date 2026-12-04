@@ -151,7 +151,7 @@ fn resolved_question_ids(timeline: &AttemptTimeline) -> HashSet<&str> {
 }
 
 /// The indented sub-lines for a question, override, triage fallback,
-/// override delivery or run discard event (D-16); empty for any other event. Only the first answer or close recorded for a `question_id` is
+/// standing-answer skip, override delivery or run discard event (D-16); empty for any other event. Only the first answer or close recorded for a `question_id` is
 /// applied; a later one is shown as ignored.
 fn question_rows<'a>(
     event: &'a serde_json::Value,
@@ -200,6 +200,21 @@ fn question_rows<'a>(
         Some(_) if events::is_auto_answer_fallback(event) => {
             format!(
                 "  auto-answer fell back for {id}: {}\n",
+                text_field(event, "reason")
+            )
+        }
+        Some(events::STANDING_ANSWER_SKIPPED) => {
+            let rules = event.get("rules").and_then(|rules| rules.as_array());
+            let rules = rules.map_or(MISSING_FIELD.into(), |rules| {
+                rules
+                    .iter()
+                    .map(|rule| rule.as_str().map_or(rule.to_string(), String::from))
+                    .map(|rule| gates::render_gate_context(&rule, usize::MAX))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            format!(
+                "  standing answer skipped for {id}: {} ({rules})\n",
                 text_field(event, "reason")
             )
         }
