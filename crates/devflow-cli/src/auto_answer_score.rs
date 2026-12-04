@@ -1,4 +1,4 @@
-//! `devflow __triage-score`: measure Jev on the operator's own past answers
+//! `devflow __auto-answer-score`: measure Jev on the operator's own past answers
 //! (D-01, D-04, D-05, D-06, D-07, D-24).
 //!
 //! Every named project is mined, each question is scored leave-one-out with
@@ -26,8 +26,10 @@ use serde_json::Value;
 use crate::CliError;
 use crate::triage_client::{self, JevEndpoint};
 
-/// The subdirectory of the data dir the tool writes.
-const TRIAGE_DIR: &str = "triage";
+/// The subdirectory of the data dir the tool writes. It keeps its pre-4.0
+/// name: data scored before the rename to auto-answer lives there, so a later
+/// scoring run finds it (no migration).
+const SCORE_DATA_DIR: &str = "triage";
 
 /// Every mined entry, one JSON object per line.
 const CORPUS_FILE: &str = "corpus.jsonl";
@@ -38,7 +40,7 @@ const SCORES_FILE: &str = "scores.jsonl";
 /// The counts-only report.
 const REPORT_FILE: &str = "report.md";
 
-/// The triage directory's mode: the user's alone.
+/// The score data directory's mode: the user's alone.
 const PRIVATE_DIR_MODE: u32 = 0o700;
 
 /// Each written file's mode: the user's alone.
@@ -90,7 +92,7 @@ impl FromStr for ExcludeArg {
     }
 }
 
-/// What `__triage-score` was asked to measure.
+/// What `__auto-answer-score` was asked to measure.
 #[derive(Debug)]
 pub(crate) struct ScoreArgs {
     pub(crate) projects: Vec<ProjectArg>,
@@ -128,7 +130,7 @@ pub(crate) fn run_score(args: &ScoreArgs) -> Result<(), CliError> {
     .ok_or_else(|| {
         CliError::Message("no data dir: set DEVFLOW_DATA_DIR, XDG_DATA_HOME or HOME".to_string())
     })?;
-    let dir = data.join(TRIAGE_DIR);
+    let dir = data.join(SCORE_DATA_DIR);
     private_dir(&dir)?;
     write_corpus(&dir.join(CORPUS_FILE), &mined)?;
     let scores = score_all(&endpoint, &args.model, &mined, &dir.join(SCORES_FILE))?;

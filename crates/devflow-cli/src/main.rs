@@ -24,7 +24,7 @@ mod ask_server;
 
 mod triage_client;
 
-mod triage_score;
+mod auto_answer_score;
 
 mod phase_worktree;
 
@@ -155,14 +155,14 @@ enum Command {
     /// Mines every named project, scores each question leave-one-out with the request
     /// a run sends, and writes the corpus, the scores and a counts-only report under
     /// the user data dir. Hidden: a one-off measurement, not an operator workflow.
-    #[command(name = "__triage-score", hide = true)]
+    #[command(name = "__auto-answer-score", hide = true)]
     Score {
         /// A project to mine, as `<name>=<path>`; repeatable.
         #[arg(long = "project", value_name = "NAME=PATH", required = true)]
-        projects: Vec<triage_score::ProjectArg>,
+        projects: Vec<auto_answer_score::ProjectArg>,
         /// A project's phase whose labels are left out, as `<name>:<phase>`; repeatable.
         #[arg(long = "exclude", value_name = "NAME:PHASE")]
-        excludes: Vec<triage_score::ExcludeArg>,
+        excludes: Vec<auto_answer_score::ExcludeArg>,
         /// The Jev model to score with.
         #[arg(long, default_value = devflow_core::auto_answer::DEFAULT_MODEL)]
         model: String,
@@ -694,7 +694,7 @@ fn run() -> Result<(), CliError> {
             projects,
             excludes,
             model,
-        } => triage_score::run_score(&triage_score::ScoreArgs {
+        } => auto_answer_score::run_score(&auto_answer_score::ScoreArgs {
             projects,
             excludes,
             model,
