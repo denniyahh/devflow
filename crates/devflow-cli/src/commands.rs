@@ -3889,7 +3889,11 @@ fn calibration_line(
         (_, Err(error), _) => format!("history unreadable ({error})"),
         (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
         (_, Ok(history), window) => match calibration::pending(history, &config.model) {
-            Some(proposal) => pending_proposal_text(proposal),
+            Some(proposal) => format!(
+                "{}; approve with devflow calibration approve {}",
+                pending_proposal_text(proposal),
+                proposal.proposal_id
+            ),
             None => match window {
                 Some(Ok(window)) => window_progress_text(config, window, history),
                 _ => "not computed".to_string(),
@@ -20587,7 +20591,8 @@ mod tests {
             calibration_line_of(escalate_all.path()),
             format!(
                 "  calibration: proposal {CALIBRATION_ID} pending: send every question to you \
-                 while Jev keeps scoring (window of 20 labels)"
+                 while Jev keeps scoring (window of 20 labels); approve with devflow calibration \
+                 approve {CALIBRATION_ID}"
             )
         );
     }
@@ -20674,7 +20679,8 @@ mod tests {
     fn pending_at_099_line() -> String {
         format!(
             "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.99, pre-check \
-             0.99 (option 20 of 20 agree, pre-check 20 of 20 agree; window of 20 labels)"
+             0.99 (option 20 of 20 agree, pre-check 20 of 20 agree; window of 20 labels); \
+             approve with devflow calibration approve {CALIBRATION_ID}"
         )
     }
 
