@@ -2059,6 +2059,27 @@ recommended = "research"
     }
 
     #[test]
+    fn a_name_an_invalid_entry_also_uses_skips_the_valid_entry() {
+        let invalid_twin = "[[standing_answer]]\nname = \"research-first\"\n\
+             question_prefix = \"Research before planning\"\nrecommended = \"research\"\n\
+             option = \"skip\"\n";
+        let (rules, warnings) = rules_for(Some(&format!("{VALID_RULE}\n{invalid_twin}")));
+        assert_eq!(rule_names(&rules), Vec::<&str>::new(), "{warnings}");
+        assert!(
+            warnings.contains("it sets both recommended and option"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("the name is used by more than one entry"),
+            "{warnings}"
+        );
+
+        let renamed = invalid_twin.replace("research-first", "other-rule");
+        let (rules, warnings) = rules_for(Some(&format!("{VALID_RULE}\n{renamed}")));
+        assert_eq!(rule_names(&rules), ["research-first"], "{warnings}");
+    }
+
+    #[test]
     fn standing_answers_are_read_in_file_order() {
         let (rules, warnings) = rules_for(Some(&format!(
             "{VALID_RULE}\n[[standing_answer]]\nname = \"always-skip\"\n\
