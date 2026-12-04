@@ -21448,6 +21448,40 @@ mod tests {
     }
 
     #[test]
+    fn calibration_approve_reports_an_epoch_change_during_the_approval() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let result = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                write_other_model_question(root);
+                devflow_core::calibration::append_approval(root, id, by)
+            },
+        );
+        let error = result
+            .expect_err("an approval overtaken by a model change was reported in force")
+            .to_string();
+        assert!(error.contains("was recorded, but"), "{error}");
+        assert!(error.contains("is not in force"), "{error}");
+        assert!(!error.contains("nothing was written"), "{error}");
+        assert_eq!(approval_lines(dir.path()).len(), 1);
+
+        let steady = calibration_project("");
+        write_calibration_history(steady.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let text = calibration_approve_report_by(
+            steady.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            devflow_core::calibration::append_approval,
+        )
+        .unwrap_or_else(|error| panic!("refused: {error}"));
+        assert!(text.starts_with("approved proposal"), "{text}");
+        assert_eq!(approval_lines(steady.path()).len(), 1);
+    }
+
+    #[test]
     fn calibration_approve_refuses_a_proposal_past_the_cap_of_the_thresholds_in_force() {
         let p1 = proposal_json(
             CALIBRATION_ID,
