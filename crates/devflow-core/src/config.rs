@@ -9,7 +9,8 @@
 use std::path::Path;
 
 use crate::auto_answer::{
-    AutoAnswerConfig, DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS,
+    AutoAnswerConfig, DEFAULT_AUDIT_RATE, DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD,
+    DEFAULT_TIMEOUT_SECS,
 };
 use crate::phase_id::PhaseId;
 use crate::standing_answer::{RuleAnswer, StandingAnswer};
@@ -643,11 +644,7 @@ fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> 
         DEFAULT_PRE_CHECK_THRESHOLD,
         err,
     );
-    if let Some(toml::Value::Float(rate)) = table.get("audit_rate") {
-        config.audit_rate = *rate;
-    } else if let Some(toml::Value::Integer(rate @ (0 | 1))) = table.get("audit_rate") {
-        config.audit_rate = *rate as f64;
-    }
+    config.audit_rate = audit_rate(table, err);
     let mut escalate_all = false;
     match table.get("model") {
         None => {}
@@ -708,24 +705,44 @@ fn auto_answer_probability(
     let Some(value) = table.get(key) else {
         return default;
     };
-    let probability = match value {
-        toml::Value::Float(number) => Some(*number),
-        toml::Value::Integer(0) => Some(0.0),
-        toml::Value::Integer(1) => Some(1.0),
-        _ => None,
-    };
-    match probability {
-        Some(probability) if probability.is_finite() && (0.0..=1.0).contains(&probability) => {
-            Some(probability)
-        }
-        _ => {
-            auto_answer_warning(
-                err,
-                &format!("{key} = {value} is not a probability in [0, 1]; {ESCALATE_ALL}"),
-            );
-            None
-        }
+    let probability = probability_value(value);
+    if probability.is_none() {
+        auto_answer_warning(
+            err,
+            &format!("{key} = {value} is not a probability in [0, 1]; {ESCALATE_ALL}"),
+        );
     }
+    probability
+}
+
+/// `[auto_answer] audit_rate`: a probability as [`auto_answer_probability`]
+/// reads one, [`DEFAULT_AUDIT_RATE`] when absent, and 1.0 with a warning
+/// otherwise, so an invalid value never silently stops the audits (D-18).
+fn audit_rate(table: &toml::Table, err: &mut dyn std::io::Write) -> f64 {
+    let Some(value) = table.get("audit_rate") else {
+        return DEFAULT_AUDIT_RATE;
+    };
+    probability_value(value).unwrap_or_else(|| {
+        auto_answer_warning(
+            err,
+            &format!(
+                "audit_rate = {value} is not a probability in [0, 1]; auditing every question"
+            ),
+        );
+        1.0
+    })
+}
+
+/// A TOML value as a finite probability in [0, 1] (integers 0 and 1
+/// included), or `None`.
+fn probability_value(value: &toml::Value) -> Option<f64> {
+    let probability = match value {
+        toml::Value::Float(number) => *number,
+        toml::Value::Integer(0) => 0.0,
+        toml::Value::Integer(1) => 1.0,
+        _ => return None,
+    };
+    (probability.is_finite() && (0.0..=1.0).contains(&probability)).then_some(probability)
 }
 
 /// The phase ids of an `exclude_label_phases` array, or the first entry that
