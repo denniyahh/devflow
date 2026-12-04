@@ -128,7 +128,7 @@ struct QuestionEvents<'a> {
 /// Labels are ordered by the labelling event's place in the log (the
 /// override's for an overridden question), ties in log order.
 pub fn window(project_root: &Path, config: &AutoAnswerConfig) -> std::io::Result<Window> {
-    let (log, _unreadable) = corpus::read_events(project_root);
+    let (log, _unreadable) = corpus::read_events_strict(project_root)?;
     let mut questions: HashMap<&str, QuestionEvents> = HashMap::new();
     for (position, event) in log.iter().enumerate() {
         let Some(qid) = event.get("question_id").and_then(Value::as_str) else {
