@@ -21425,6 +21425,42 @@ mod tests {
         (result, appends.load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    /// P1 (pre-check 0.50) is approved while the approver of P2 (pre-check
+    /// 0.33) waits on the lock. Its pre-lock read has nothing approved, so
+    /// 0.37 is in force and 0.33 passes that cap (0.32); under the lock 0.50
+    /// is in force and the cap is 0.45. Unlike the sequential test above,
+    /// this one fails without the re-read under the lock (DR-4, R3-C2).
+    #[test]
+    fn calibration_approve_rechecks_the_cap_against_an_approval_made_while_it_waited() {
+        let history = [
+            proposal_json(
+                CALIBRATION_ID,
+                20,
+                20,
+                Some(((0.99, 20, 20), (0.50, 20, 20))),
+            ),
+            proposal_json(LATER_ID, 40, 20, Some(((0.99, 20, 20), (0.33, 20, 20)))),
+        ];
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &history);
+        let (result, appends) = approve_while_locked(dir.path(), LATER_ID, |root| {
+            calibration::append_approval(root, CALIBRATION_ID, "op").unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("would loosen the pre-check threshold by more than 0.05"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &history);
+        let (result, appends) = approve_while_locked(control.path(), LATER_ID, |_| {});
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(appends, 1);
+    }
+
     /// devflow.toml gains an `[auto_answer]` error while approve waits on
     /// the lock: the thresholds in force cannot be resolved again, so the
     /// approval is refused (DR-3).
