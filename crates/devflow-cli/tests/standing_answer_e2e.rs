@@ -522,3 +522,39 @@ fn a_skipped_rule_is_recorded_after_the_auto_answer_it_led_to() {
         fixture.events()
     );
 }
+
+/// `devflow status` on a project with no run whose devflow.toml is `toml`:
+/// its exit status and stderr.
+fn status_stderr(toml: &str) -> (std::process::ExitStatus, String) {
+    let home = common::HermeticHome::new();
+    let root = tempfile::tempdir().expect("create the project root");
+    std::fs::write(root.path().join("devflow.toml"), toml).expect("write devflow.toml");
+    let output = common::hermetic_devflow(&home)
+        .arg("status")
+        .arg(root.path())
+        .current_dir(root.path())
+        .output()
+        .expect("run devflow status");
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn status_warns_about_an_invalid_standing_answer() {
+    let (status, stderr) = status_stderr(&format!(
+        "{RESEARCH_FIRST}\n[[standing_answer]]\nname = \"Bad Name\"\n\
+         question_prefix = \"Q\"\noption = \"a\"\n"
+    ));
+    assert!(status.success(), "{stderr}");
+    assert!(
+        stderr.contains("warning: devflow.toml [[standing_answer]] #2 (Bad Name)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("; it is skipped"), "{stderr}");
+
+    let (status, stderr) = status_stderr(RESEARCH_FIRST);
+    assert!(status.success(), "{stderr}");
+    assert!(!stderr.contains("[[standing_answer]]"), "{stderr}");
+}
