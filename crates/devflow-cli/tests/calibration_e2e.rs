@@ -333,6 +333,67 @@ fn window_of(root: &Path) -> devflow_core::calibration::Window {
         .expect("the window reads")
 }
 
+/// An ask fixture at Code whose `devflow.toml` turns auto-answer on with
+/// `audit_rate` (`fixture_with` keeps it at 0).
+fn audited_fixture(audit_rate: &str) -> AskFixture {
+    let fixture = AskFixture::new(Stage::Code);
+    std::fs::write(
+        fixture.root().join("devflow.toml"),
+        format!("[auto_answer]\nenabled = true\ntimeout_secs = 2\naudit_rate = {audit_rate}\n"),
+    )
+    .expect("write the fixture's devflow.toml");
+    fixture
+}
+
+const AUDITED_QUESTION: &str = "How long should the budget be?";
+
+#[test]
+fn an_audited_questions_operator_answer_is_a_window_label() {
+    // Jev at 0.99 / 0.99 is above the default thresholds, so only the audit
+    // sends the question to the operator.
+    let audited = audited_fixture("1.0");
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99)]);
+    let mut client = client_for(&audited, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        AUDITED_QUESTION,
+        &["a", "b"],
+    );
+
+    let auto_answer = gated_auto_answer(&audited);
+    assert_eq!(auto_answer["outcome"], "audit", "{auto_answer}");
+    answer_gate(&audited, &audited.wait_for_gate_id(), "a");
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
+
+    let window = window_of(audited.root());
+    assert_eq!(window.labels_total, 1, "{window:#?}");
+    let label = &window.labels[0];
+    assert_eq!(label.accept, Some(0.99), "{label:#?}");
+    assert_eq!(label.top_probability, Some(0.99), "{label:#?}");
+    assert_eq!(label.top_option.as_deref(), Some("a"), "{label:#?}");
+    assert!(label.hit, "{label:#?}");
+
+    // Control: with no audit the same question is auto-answered, no label.
+    let unaudited = audited_fixture("0");
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99)]);
+    let mut client = client_for(&unaudited, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        AUDITED_QUESTION,
+        &["a", "b"],
+    );
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
+    assert!(!unaudited.gate_path().exists(), "a gate file was written");
+    let window = window_of(unaudited.root());
+    assert_eq!(window.labels_total, 0, "{window:#?}");
+}
+
 #[test]
 fn an_operator_override_of_a_rule_answer_is_not_a_window_label() {
     let fixture = fixture_with("", RESEARCH_FIRST);
