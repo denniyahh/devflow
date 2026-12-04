@@ -9,9 +9,9 @@
 use std::path::Path;
 
 use crate::auto_answer::{
-    AutoAnswerConfig, DEFAULT_AUDIT_RATE, DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD,
-    DEFAULT_TIMEOUT_SECS, EscalateReason, ThresholdSource, UNAVAILABLE_CONFIG_ERROR,
-    UNAVAILABLE_HISTORY,
+    AutoAnswerConfig, DEFAULT_AUDIT_RATE, DEFAULT_MODEL, DEFAULT_PRE_CHECK_THRESHOLD,
+    DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS, EscalateReason, ThresholdSource,
+    UNAVAILABLE_CONFIG_ERROR, UNAVAILABLE_HISTORY,
 };
 use crate::calibration::{self, ProposedThresholds};
 use crate::phase_id::PhaseId;
@@ -609,6 +609,7 @@ pub fn auto_answer_config_to(
                 config.pre_check_source = ThresholdSource::Explicit;
             }
             apply_calibration(project_root, &mut config, err);
+            apply_unmeasured_model(&mut config);
             config
         }
         Some(other) => {
@@ -824,6 +825,31 @@ fn apply_calibration(
                 config.shadow_scoring = Some(EscalateReason::CalibratedEscalateAll);
             }
         }
+    }
+}
+
+/// Clear each key still at its code default when the configured model is
+/// not [`DEFAULT_MODEL`], the model the defaults were measured for, and keep
+/// Jev scoring every question so the window can fill (R1-C2). Only a
+/// `Default` source is rewritten: an explicit key, an approved calibration
+/// (an escalate-all included) and an unavailable reason stand (R2-C5).
+fn apply_unmeasured_model(config: &mut AutoAnswerConfig) {
+    if config.model == DEFAULT_MODEL {
+        return;
+    }
+    let mut unmeasured = false;
+    if config.threshold_source == ThresholdSource::Default {
+        config.threshold = None;
+        config.threshold_source = ThresholdSource::Unmeasured;
+        unmeasured = true;
+    }
+    if config.pre_check_source == ThresholdSource::Default {
+        config.pre_check_threshold = None;
+        config.pre_check_source = ThresholdSource::Unmeasured;
+        unmeasured = true;
+    }
+    if unmeasured && config.shadow_scoring.is_none() {
+        config.shadow_scoring = Some(EscalateReason::UnmeasuredModel);
     }
 }
 

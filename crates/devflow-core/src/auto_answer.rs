@@ -24,19 +24,23 @@ pub const AUTO_ANSWERER: &str = "auto:jev";
 
 /// The Jev model asked when `[auto_answer] model` is absent. A versioned id, not
 /// the moving `jev-latest` alias, so a threshold measured against one model
-/// is applied to that model.
+/// is applied to that model. It is the model [`DEFAULT_THRESHOLD`] and
+/// [`DEFAULT_PRE_CHECK_THRESHOLD`] were measured for, and the only one they
+/// are in force for.
 pub const DEFAULT_MODEL: &str = "jev-1.14.0";
 
 /// The request timeout when `[auto_answer] timeout_secs` is absent (the SDK's
 /// per-operation default).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
-/// The option threshold when `[auto_answer] threshold` is absent: the value the
-/// Phase 54 measurement chose (54-BAKEOFF.md, D-07).
+/// The option threshold when `[auto_answer] threshold` is absent and `model`
+/// is [`DEFAULT_MODEL`]: the value the Phase 54 measurement chose for that
+/// model (54-BAKEOFF.md, D-07). Another model gets no default (R1-C2).
 pub const DEFAULT_THRESHOLD: Option<f64> = Some(0.92);
 
-/// The pre-check threshold when `[auto_answer] pre_check_threshold` is absent:
-/// the value the Phase 54 measurement chose (54-BAKEOFF.md, D-07).
+/// The pre-check threshold when `[auto_answer] pre_check_threshold` is absent
+/// and `model` is [`DEFAULT_MODEL`]: the value the Phase 54 measurement chose
+/// for that model (54-BAKEOFF.md, D-07). Another model gets no default (R1-C2).
 pub const DEFAULT_PRE_CHECK_THRESHOLD: Option<f64> = Some(0.37);
 
 /// The share of would-decide questions sent to the operator anyway when
@@ -110,7 +114,7 @@ pub const UNAVAILABLE_HISTORY: &str = "the calibration history is unreadable";
 
 /// Where a threshold in force came from (D-17): an explicit `devflow.toml`
 /// key wins, else the latest approved calibration for the model, else the
-/// code default.
+/// code default when the model is [`DEFAULT_MODEL`], else no value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ThresholdSource {
@@ -128,6 +132,10 @@ pub enum ThresholdSource {
         /// Why the key has no value.
         reason: &'static str,
     },
+    /// No value is in force: the configured model is not the one the code
+    /// defaults were measured for, and no explicit key or approved
+    /// calibration sets one (R1-C2).
+    Unmeasured,
 }
 
 impl ThresholdSource {
@@ -138,6 +146,7 @@ impl ThresholdSource {
             ThresholdSource::Explicit => "devflow.toml".to_string(),
             ThresholdSource::Calibrated { proposal_id } => format!("calibration {proposal_id}"),
             ThresholdSource::Unavailable { reason } => format!("not in force ({reason})"),
+            ThresholdSource::Unmeasured => "not measured for this model".to_string(),
         }
     }
 }
@@ -226,6 +235,10 @@ pub enum EscalateReason {
     /// An approved calibration proposed escalate-all: every question is
     /// scored and recorded, and none is decided (OQ1 outcome c).
     CalibratedEscalateAll,
+    /// The configured model is not the one the code defaults were measured
+    /// for and has no explicit or approved thresholds: every question is
+    /// scored and escalated so the calibration window can fill (R1-C2).
+    UnmeasuredModel,
 }
 
 impl EscalateReason {
@@ -238,6 +251,7 @@ impl EscalateReason {
             EscalateReason::TopProbabilityBelowThreshold => "top_probability_below_threshold",
             EscalateReason::SingleOption => "single_option",
             EscalateReason::CalibratedEscalateAll => "calibrated_escalate_all",
+            EscalateReason::UnmeasuredModel => "unmeasured_model",
         }
     }
 }
