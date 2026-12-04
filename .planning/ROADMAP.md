@@ -660,7 +660,7 @@ Plans:
 **Goal:** Decision triage is renamed auto-answer (#380), operator standing rules answer matching agent questions without a gate (#379), and auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
 **Requirements**: in this order: #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #379 (standing answers, operator 2026-11-30); #386 (continual calibration with an audit sample, operator 2026-12-01). To settle in discuss (operator 2026-12-01): whether an answer given by a standing rule counts as an operator decision when Jev recalibrates. Before this phase starts (operator 2026-12-02): #305 and #292 land on a fix branch
 **Depends on:** Phase 54.3
-**Plans:** 11 plans
+**Plans:** 13 plans
 
 Plans:
 **Wave 1**
@@ -685,16 +685,22 @@ Plans:
 - [ ] 54.4-07-PLAN.md — #386: audit sample (default 10%) with recorded draw, pick hidden until answered, `Audited` ledger section
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 54.4-08-PLAN.md — #386: calibration window and bounded proposals in `.devflow/calibration.jsonl` (three outcomes, rule re-checked at the capped pair, one writer under a lock)
+- [ ] 54.4-08-PLAN.md — #386: calibration window and the rule's proposals in `.devflow/calibration.jsonl` (three outcomes, strict event-log reader, one writer under a lock with an overlapping-writer test)
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 54.4-09-PLAN.md — #386: proposals triggered by labels, D-17 precedence, escalate-all keeps scoring, a config error stops calibration, status lines once per call
+- [ ] 54.4-12-PLAN.md — #386: guardrails: move cap and floors, the lowest allowed pair that meets the rule or a held window, floors only for an unmeasured model, explicit keys pinned and recorded
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 54.4-10-PLAN.md — #386: `devflow calibration approve`, refusals, discard survival, docs, help snapshot
+- [ ] 54.4-09-PLAN.md — #386: proposals triggered by gate answers, D-17 precedence, escalate-all keeps scoring, sources on every arm, a config error stops calibration, an approval applies only beside the keys it was measured with
 
 **Wave 11** *(blocked on Wave 10 completion)*
-- [ ] 54.4-11-PLAN.md — #386: defaults only for the measured model, other models escalate while scored, a model change starts a new calibration epoch
+- [ ] 54.4-13-PLAN.md — #386: status thresholds and calibration lines once per call in one fixed order, and ledger overrides trigger proposals
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [ ] 54.4-10-PLAN.md — #386: `devflow calibration approve` under the calibration lock, refusals (stale, drifted, raced), discard survival, docs, help snapshot
+
+**Wave 13** *(blocked on Wave 12 completion)*
+- [ ] 54.4-11-PLAN.md — #386: defaults only for the measured model, other models escalate while scored, a model change starts a new calibration epoch, an unreadable log is an error
 
 ### Phase 55: Failover Generalized
 
