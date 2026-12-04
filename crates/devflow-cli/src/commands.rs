@@ -3888,7 +3888,7 @@ fn calibration_line(
         (true, _, _) => format!("not computed ({UNAVAILABLE_CONFIG_ERROR})"),
         (_, Err(error), _) => format!("history unreadable ({error})"),
         (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
-        (_, Ok(history), window) => match calibration::pending(history, &config.model) {
+        (_, Ok(history), window) => match calibration::pending(history, &config.model, None) {
             Some(proposal) => format!(
                 "{}; approve with devflow calibration approve {}",
                 pending_proposal_text(proposal),
@@ -6441,13 +6441,13 @@ fn approvable_proposal(
              nothing was written"
         ));
     }
-    let approved = calibration::approved(&history, &config.model);
+    let approved = calibration::approved(&history, &config.model, None);
     if approved.is_some_and(|approved| approved.proposal_id == proposal_id) {
         return refused(format!(
             "proposal {proposal_id} is already approved; nothing was written"
         ));
     }
-    match (calibration::pending(&history, &config.model), approved) {
+    match (calibration::pending(&history, &config.model, None), approved) {
         (Some(pending), _) if pending.proposal_id == proposal_id => {}
         (Some(latest), _) => {
             return refused(format!(
