@@ -42,6 +42,7 @@ exclude_label_phases = [51, "52.1"]
 | `model` | `jev-1.14.0` | The versioned model id sent; a response from any other model is not used |
 | `timeout_secs` | 10 | How long one auto-answer request may take |
 | `exclude_label_phases` | empty | Phases whose recorded answers are not used as examples of how you answer |
+| `audit_rate` | 0.1 | The share of questions auto-answer would decide that it sends to you anyway, so its accuracy keeps being measured on exactly those questions; `0` turns auditing off |
 
 Both comparisons are "at least": a score equal to its threshold decides. The
 defaults are the values the Phase 54 measurement on the operator's own answers
@@ -54,7 +55,8 @@ Auto-answer fails safe. A threshold that is not a number in [0, 1], a `model`
 that is not a non-empty string, or an `exclude_label_phases` entry that is not a
 phase id makes auto-answer escalate every question; an `enabled` that is not
 `true` or `false`, or a `devflow.toml` that does not parse, turns auto-answer
-off; a bad `timeout_secs` uses the default. Each case writes a `warning:` line
+off; a bad `timeout_secs` uses the default; an `audit_rate` that is not a
+number in [0, 1] audits every question auto-answer would decide. Each case writes a `warning:` line
 naming the key. An unknown key in `[auto_answer]` is ignored with a warning.
 
 Renamed in 4.0: a `devflow.toml` still holding the old `[triage]` table gets a
