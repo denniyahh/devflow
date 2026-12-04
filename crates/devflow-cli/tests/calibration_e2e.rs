@@ -557,3 +557,64 @@ fn a_config_error_writes_no_proposal() {
     assert_eq!(lines[0]["threshold"], 0.99, "{lines:#?}");
     assert_eq!(lines[0]["pre_check_threshold"], 0.99, "{lines:#?}");
 }
+
+/// Save a stopped run state for `phase` in `root`, with no runner lock.
+fn save_stopped_state(root: &Path, phase: u32) {
+    let mut state = devflow_core::state::State::new(
+        devflow_core::phase_id::PhaseId::new(phase),
+        devflow_core::state::AgentKind::Claude,
+        devflow_core::mode::Mode::Supervise,
+        root.to_path_buf(),
+    );
+    state.stopped = true;
+    devflow_core::workflow::save_state(&state).expect("save a stopped run state");
+}
+
+/// `devflow status`'s stdout in `root`; the command must succeed.
+fn status_stdout(home: &common::HermeticHome, root: &Path) -> String {
+    let output = common::hermetic_devflow(home)
+        .current_dir(root)
+        .arg("status")
+        .output()
+        .expect("run devflow status");
+    assert!(
+        output.status.success(),
+        "devflow status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("status prints UTF-8")
+}
+
+/// How many lines of `text` are exactly `line`.
+fn count_lines(text: &str, line: &str) -> usize {
+    text.lines().filter(|candidate| *candidate == line).count()
+}
+
+/// The project-level calibration lines print once per `status` call, with
+/// no run and with two runs (R1-C8).
+#[test]
+fn status_prints_the_calibration_lines_once() {
+    const CALIBRATION: &str = "  calibration: 8 of 20 labels";
+    const THRESHOLDS: &str = "  auto-answer thresholds: option from default, pre-check from default";
+    let home = common::HermeticHome::new();
+    let root = tempfile::tempdir().expect("create the project root");
+    std::fs::write(
+        root.path().join("devflow.toml"),
+        "[auto_answer]\nenabled = true\naudit_rate = 0\n",
+    )
+    .expect("write devflow.toml");
+    seed_labels(root.path(), 8);
+
+    let idle = status_stdout(&home, root.path());
+    assert!(idle.contains("stage: idle"), "{idle}");
+    assert_eq!(count_lines(&idle, CALIBRATION), 1, "{idle}");
+    assert_eq!(count_lines(&idle, THRESHOLDS), 1, "{idle}");
+
+    save_stopped_state(root.path(), 1);
+    save_stopped_state(root.path(), 2);
+    let two_runs = status_stdout(&home, root.path());
+    assert!(two_runs.contains("\nphase 1: "), "{two_runs}");
+    assert!(two_runs.contains("\nphase 2: "), "{two_runs}");
+    assert_eq!(count_lines(&two_runs, CALIBRATION), 1, "{two_runs}");
+    assert_eq!(count_lines(&two_runs, THRESHOLDS), 1, "{two_runs}");
+}
