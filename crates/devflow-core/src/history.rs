@@ -163,7 +163,7 @@ fn question_rows<'a>(
             let mut rows = format!("  question {id}: {}\n", text_field(event, "question"));
             rows.push_str(&format!("  options: {}\n", options_line(event)));
             if let Some(scored) = events::auto_answer_object(event) {
-                rows.push_str(&format!("  {}\n", triage_line(scored, false)));
+                rows.push_str(&format!("  {}\n", auto_answer_line(scored, false)));
             }
             if event.get("recommended").is_none() {
                 rows.push_str(&format!("  recommended: {MISSING_FIELD}\n"));
@@ -354,8 +354,8 @@ pub struct LedgerFallback {
     pub detail: Option<String>,
 }
 
-/// The `reason` of a question that was not triaged at all.
-const NOT_TRIAGED: &str = "not_triaged";
+/// The `reason` of a question that auto-answer did not score at all.
+const NOT_AUTO_ANSWERED: &str = "not_auto_answered";
 
 /// Fold the phase's question events from `.devflow/events.jsonl` into its
 /// ledger. Only the first answer or close of a question applies, as in
@@ -477,15 +477,17 @@ fn apply_event(
 }
 
 /// `None` for a question triage decided; otherwise why it was escalated.
-fn escalation_reason(triage: Option<&serde_json::Value>) -> Option<String> {
-    let Some(triage) = triage else {
-        return Some(NOT_TRIAGED.into());
+fn escalation_reason(auto_answer: Option<&serde_json::Value>) -> Option<String> {
+    let Some(auto_answer) = auto_answer else {
+        return Some(NOT_AUTO_ANSWERED.into());
     };
-    let outcome = triage.get("outcome").and_then(|outcome| outcome.as_str());
+    let outcome = auto_answer
+        .get("outcome")
+        .and_then(|outcome| outcome.as_str());
     if outcome == Some("decided") {
         return None;
     }
-    let reason = triage.get("reason").and_then(|reason| reason.as_str());
+    let reason = auto_answer.get("reason").and_then(|reason| reason.as_str());
     Some(reason.or(outcome).unwrap_or(MISSING_FIELD).into())
 }
 
@@ -633,8 +635,8 @@ fn ledger_entry_block(entry: &LedgerEntry) -> String {
     if let Some(reason) = &entry.reason {
         block.push_str(&format!("    reason: {}\n", safe_text(Some(reason))));
     }
-    if let Some(triage) = &entry.auto_answer {
-        block.push_str(&format!("    {}\n", triage_line(triage, true)));
+    if let Some(auto_answer) = &entry.auto_answer {
+        block.push_str(&format!("    {}\n", auto_answer_line(auto_answer, true)));
     }
     if let Some(fallback) = &entry.fallback {
         block.push_str(&format!(
@@ -714,40 +716,40 @@ fn current_policy(policy: &str) -> String {
 /// `auto-answer: <outcome>, pre-check .., top probability ..[, model ..]`.
 /// `with_model` is the ledger's (D-03 keeps the pinned model there);
 /// history shows no model.
-fn triage_line(triage: &serde_json::Value, with_model: bool) -> String {
-    let outcome = text_field(triage, "outcome");
+fn auto_answer_line(auto_answer: &serde_json::Value, with_model: bool) -> String {
+    let outcome = text_field(auto_answer, "outcome");
     let head = if outcome == "decided" {
-        format!("decided {}", text_field(triage, "top_option"))
-    } else if triage.get("reason").is_some() {
-        format!("{outcome} {}", text_field(triage, "reason"))
+        format!("decided {}", text_field(auto_answer, "top_option"))
+    } else if auto_answer.get("reason").is_some() {
+        format!("{outcome} {}", text_field(auto_answer, "reason"))
     } else {
         outcome
     };
-    let pre_check = match triage.get("pre_check") {
+    let pre_check = match auto_answer.get("pre_check") {
         Some(_) => format!(
             "pre-check {} (threshold {})",
-            text_field(triage, "pre_check"),
-            text_field(triage, "pre_check_threshold")
+            text_field(auto_answer, "pre_check"),
+            text_field(auto_answer, "pre_check_threshold")
         ),
         None => format!(
             "pre-check threshold {}",
-            text_field(triage, "pre_check_threshold")
+            text_field(auto_answer, "pre_check_threshold")
         ),
     };
-    let top = match triage.get("top_probability") {
+    let top = match auto_answer.get("top_probability") {
         Some(_) => format!(
             "top probability {} for {} (threshold {})",
-            text_field(triage, "top_probability"),
-            text_field(triage, "top_option"),
-            text_field(triage, "threshold")
+            text_field(auto_answer, "top_probability"),
+            text_field(auto_answer, "top_option"),
+            text_field(auto_answer, "threshold")
         ),
         None => format!(
             "top probability threshold {}",
-            text_field(triage, "threshold")
+            text_field(auto_answer, "threshold")
         ),
     };
     let model = if with_model {
-        format!(", model {}", text_field(triage, "model"))
+        format!(", model {}", text_field(auto_answer, "model"))
     } else {
         String::new()
     };
@@ -1087,7 +1089,10 @@ mod tests {
         };
         assert_eq!(
             reasons(&new_ledger),
-            [Some("timeout".to_string()), Some(NOT_TRIAGED.to_string())]
+            [
+                Some("timeout".to_string()),
+                Some(NOT_AUTO_ANSWERED.to_string())
+            ]
         );
         assert_eq!(reasons(&old_ledger), reasons(&new_ledger));
         let fallbacks = |ledger: &Ledger| -> Vec<Option<String>> {
@@ -1253,7 +1258,10 @@ mod tests {
         let ledger = ledger_of(&[asked(10, "q-1", "Keep the cache?")]);
         assert!(ledger.decided.is_empty());
         assert_eq!(ids(&ledger.escalated), ["q-1"]);
-        assert_eq!(ledger.escalated[0].reason.as_deref(), Some("not_auto_answered"));
+        assert_eq!(
+            ledger.escalated[0].reason.as_deref(),
+            Some("not_auto_answered")
+        );
     }
 
     #[test]
