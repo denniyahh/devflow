@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.4"
-current_phase_name: Continual Jev calibration
+current_phase: 55
+current_phase_name: Failover Generalized
 status: planning
-stopped_at: Phase 54.4 context gathered
-last_updated: "2026-12-03T22:39:33.905Z"
-last_activity: 2026-12-03
-last_activity_desc: Phase 54.3 complete, transitioned to Phase 54.4
-state_head: 0376b2ecf5b46d701b957568774dbb3d1b19e7e8
+stopped_at: Phase 54.4 complete, ready to plan Phase 55
+last_updated: "2026-12-04T22:21:44.850Z"
+last_activity: 2026-12-04
+last_activity_desc: Phase 54.4 complete, transitioned to Phase 55
+state_head: 62e655c74810eb6b6e990e60e1c711dabb37625c
 progress:
   total_phases: 12
   completed_phases: 1
-  total_plans: 148
-  completed_plans: 148
+  total_plans: 167
+  completed_plans: 167
   percent: 8
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.3 — Agent notification at every stop point
+**Current focus:** Phase 54.4 — Continual Jev calibration
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.4 — Continual Jev calibration
+Phase: 55 — Failover Generalized
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-03 — Phase 54.3 complete, transitioned to Phase 54.4
+Last activity: 2026-12-04 — Phase 54.4 complete, transitioned to Phase 55
 
 
 ## Recently Shipped
@@ -1161,6 +1161,37 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-09: RejectRoute::Verification carries the on-disk gate kind; run_step arms the #389 mark only for a reject at a human_needed Validate gate, in the loop-back's one commit
 - [Phase 54.3]: 54.3-09: route d (stale after the sign-off reject's quick pass) is evaluated ahead of the failure counter and the cap and ambiguous gates, in either mode; the re-verify loop-back commit consumes the mark
 - [Phase 54.3]: 54.3-10: a check.sh all failure on the #407 triage_e2e flake is rerun alone and the full suite rerun on the same head; both results recorded, flake not fixed here
+- [Phase 54.4]: 54.4-01: status shows 'off for this run' only for an enabled [auto_answer]; a disabled table shows the project-level off line
+- [Phase 54.4]: 54.4-01: status runs the config reader for a leftover [triage] table and an unparsable devflow.toml so the warning reaches stderr
+- [Phase 54.4]: 54.4-02: --no-triage renamed to --no-auto-answer with no alias; run state key auto_answer_off (Rust field triage_off until Plan 03), old triage_off key ignored
+- [Phase 54.4]: devflow-core triage API renamed to auto-answer in one breaking commit, no aliases (D-03); semver-checks 7 major failures all mapped to the #380 rename table
+- [Phase 54.4]: 54.4-04: the no-triage scan strips allowed substrings before checking, so an allowlisted phrase cannot hide a second use on the same line
+- [Phase 54.4]: 54.4-05: standing answers run before auto-answer and independent of it; a recommended rule whose option is not the agent's recommendation sends the question to the operator, never to Jev (#379)
+- [Phase 54.4]: 54.4-06: Ledger sorts a standing_answer-policy answer into its own standing section; verbs look questions up through Ledger::entries
+- [Phase 54.4]: 54.4-06: DEVFLOW_ANSWERED_BY=rule:* is refused by name; rule answers stay non-operator in corpus mining, an operator override of one is a label
+- [Phase 54.4]: 54.4-07: an invalid audit_rate audits every would-decide question (rate 1.0) instead of escalating everything, so scoring continues
+- [Phase 54.4]: 54.4-07: jev_agreed is recorded only when the operator answered an audit first; agent-answered audits stay unscored even after an override (R3-M3)
+- [Phase 54.4]: 54.4-08: calibration Window carries last_label; Proposal.outcome is a serde enum so unknown outcomes are unreadable lines; read_history refuses malformed proposal ids
+- [Phase 54.4]: 54.4-12: escalate-all proposals keep bounded_by computed from the rule's own values
+- [Phase 54.4]: 54.4-09: calibration warnings print as 'warning: <message>' (about .devflow/calibration.jsonl), not under the devflow.toml prefix
+- [Phase 54.4]: 54.4-09: under shadow scoring only the NoThreshold pre_decide skip is lifted; single-option and blocking-human questions still skip Jev
+- [Phase 54.4]: 54.4-13: status prints thresholds and calibration lines once per call in the project-level block; calibration_line order is errors, pending, since latest proposal, assess
+- [Phase 54.4]: 54.4-13: a ledger override triggers record_if_due only after its event is appended (D-15)
+- [Phase 54.4]: 54.4-10: calibration approve checks model and measured-with keys with the pre-lock config; only the cap check re-resolves thresholds in force inside the lock
+- [Phase 54.4]: 54.4-10: with neither a pending nor an approved proposal for the model, approval refuses with 'is not pending' instead of unwrapping
+- [Phase 54.4]: 54.4-10: one explicit key appends '. devflow.toml sets <key>, which still wins', naming the key as in devflow.toml
+- [Phase 54.4]: 54.4-11: an unmeasured model (any model other than DEFAULT_MODEL) gets no default thresholds; every question escalates with reason unmeasured_model while Jev scores it
+- [Phase 54.4]: 54.4-11: a model change starts a calibration epoch after the last question another model scored; window, proposals and approvals are epoch-scoped and approve refuses an earlier epoch's proposal under the lock
+- [Phase 54.4]: 54.4-14: a question's standing rules and auto-answer config come from one parse of devflow.toml (config::question_config)
+- [Phase 54.4]: 54.4-15: standing_answer_skipped docs follow match_rules: for recommendation_differs, rules lists only the rules whose recommended option differs
+- [Phase 54.4]: An unreadable event line is an error for the calibration epoch and window; config clears the free keys with UNAVAILABLE_EVENT_LOG (DR-5)
+- [Phase 54.4]: A held window reports the lowest allowed pair whose pre-check meets the rule; Held stays the outcome (DR-6)
+- [Phase 54.4]: Calibration runs from the ask server's after_reply hook, after the operator's answer is sent and the ask lock is released (WR-02)
+- [Phase 54.4]: A proposal write waits at most 5 s for the calibration lock, then skips; the next label retries it; calibration approve keeps blocking (WR-02)
+- [Phase 54.4]: A proposal write or approval is refused when the thresholds in force cannot be resolved again under the calibration lock (skip reason, another model, Unavailable source) (DR-3)
+- [Phase 54.4]: approve refuses a proposal outside its floors via calibration::outside_floors, the check config uses to ignore one (DR-9)
+- [Phase 54.4]: A damaged calibration history (any unreadable line) clears the free keys, shows as history unreadable in status, and stops approve (WR-01)
+- [Phase 54.4]: approve exits non-zero with 'was recorded, but ... is not in force' when the calibration epoch changed during the append (DR-10)
 
 ## Roadmap Evolution
 
@@ -1418,12 +1449,31 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P08 | 42m | 3 tasks | 11 files |
 | Phase 54.3 P09 | 25m | 2 tasks | 6 files |
 | Phase 54.3 P10 | 45min | 2 tasks | 1 files |
+| Phase 54.4 P01 | 35min | 3 tasks | 13 files |
+| Phase 54.4 P02 | 75min | 3 tasks | 17 files |
+| Phase 54.4 P03 | 25min | 2 tasks | 19 files |
+| Phase 54.4 P04 | 18min | 3 tasks | 11 files |
+| Phase 54.4 P05 | 22min | 3 tasks | 16 files |
+| Phase 54.4 P06 | 26min | 3 tasks | 8 files |
+| Phase 54.4 P07 | 26min | 3 tasks | 9 files |
+| Phase 54.4 P08 | 18min | 3 tasks | 4 files |
+| Phase 54.4 P12 | 16min | 3 tasks | 2 files |
+| Phase 54.4 P09 | 31min | 3 tasks | 5 files |
+| Phase 54.4 P13 | 29min | 3 tasks | 2 files |
+| Phase 54.4 P10 | 23min | 3 tasks | 10 files |
+| Phase 54.4 P11 | 37min | 3 tasks | 7 files |
+| Phase 54.4 P14 | 45min | 3 tasks | 5 files |
+| Phase 54.4 P15 | 13min | 3 tasks | 4 files |
+| Phase 54.4 P16 | 22min | 2 tasks | 1 files |
+| Phase 54.4 P17 | 38min | 3 tasks | 3 files |
+| Phase 54.4 P18 | 28min | 3 tasks | 4 files |
+| Phase 54.4 P19 | 31min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-03T22:39:30.231Z
-**Stopped at:** Phase 54.4 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.worktrees/phase-54.4/.planning/phases/54.4-continual-jev-calibration/54.4-CONTEXT.md
+**Last session:** 2026-12-04T21:11:27.918Z
+**Stopped at:** Phase 54.4 complete, ready to plan Phase 55
+**Resume file:** None
 
 ## Operator Next Steps
 

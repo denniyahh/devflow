@@ -2365,7 +2365,7 @@ pub(crate) fn resume_with_fallback(
     agent: Option<AgentKind>,
     fallback_agent: Option<AgentKind>,
     reviews: bool,
-    no_triage: bool,
+    no_auto_answer: bool,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, so it prints even when the resume then refuses.
     if let Some(warning) = devflow_core::config::external_verify_env_warning_now() {
@@ -2408,7 +2408,7 @@ pub(crate) fn resume_with_fallback(
         agent,
         fallback_agent,
         reviews,
-        no_triage,
+        no_auto_answer,
     )?;
     // #338 WR-01, F05: the state resume committed (`commit` replaced `state` with it), as
     // start keeps `written`; not reloaded, so a runner's write cannot pass for resume's.
@@ -2823,7 +2823,7 @@ fn resume_loaded(
     agent: Option<AgentKind>,
     fallback_agent: Option<AgentKind>,
     reviews: bool,
-    no_triage: bool,
+    no_auto_answer: bool,
 ) -> Result<State, CliError> {
     crate::commands::refuse_unprepared_run(&state)?;
     // D-04, restrictive verbs: `--reviews` is judged before any write, the state first,
@@ -2838,12 +2838,12 @@ fn resume_loaded(
             .unwrap_or_else(|| project_root.to_path_buf());
         require_reviews_file_in_checkout(&launch_root, phase)?;
     }
-    // D-09, restrictive verbs: `--no-triage` is judged beside `--reviews`, before any write.
-    if no_triage
-        && let Some(refusal) = crate::commands::no_triage_refusal(
+    // D-09, restrictive verbs: `--no-auto-answer` is judged beside `--reviews`, before any write.
+    if no_auto_answer
+        && let Some(refusal) = crate::commands::no_auto_answer_refusal(
             crate::commands::LaunchVerb::Resume,
             project_root,
-            state.triage_off,
+            state.auto_answer_off,
         )
     {
         return Err(refusal);
@@ -2969,8 +2969,8 @@ fn resume_loaded(
             s.reviews_pass = true;
         }
         // D-09: a plain resume keeps the run's triage setting.
-        if no_triage {
-            s.triage_off = true;
+        if no_auto_answer {
+            s.auto_answer_off = true;
         }
         s.gate_pending = false;
         // D-01's re-arm, in the commit every resume makes, so it applies to a stopped
@@ -11255,38 +11255,43 @@ mod tests {
     }
 
     /// A stopped Code run of `phase` under a fresh repo at `root`, saved with
-    /// `triage_off`, and its state file's bytes.
-    fn saved_run_for_no_triage(root: &Path, phase: PhaseId, triage_off: bool) -> (State, Vec<u8>) {
+    /// auto-answer off as `auto_answer_off`, and its state file's bytes.
+    fn saved_run_for_no_auto_answer(
+        root: &Path,
+        phase: PhaseId,
+        auto_answer_off: bool,
+    ) -> (State, Vec<u8>) {
         init_repo(root);
         let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.to_path_buf());
         state.verification_baseline_captured = true;
         state.stage = Stage::Code;
         state.stopped = true;
-        state.triage_off = triage_off;
+        state.auto_answer_off = auto_answer_off;
         workflow::save_state(&state).unwrap();
         let bytes = std::fs::read(workflow::state_path(root, phase)).unwrap();
         (state, bytes)
     }
 
-    /// D-09: `resume --no-triage` on a run that already has triage off is refused
-    /// before any write.
+    /// D-09: `resume --no-auto-answer` on a run that already has auto-answer off is
+    /// refused before any write.
     #[test]
-    fn resume_no_triage_is_refused_when_already_off() {
-        const NAME: &str = "pipeline_launch::tests::resume_no_triage_is_refused_when_already_off";
+    fn resume_no_auto_answer_is_refused_when_already_off() {
+        const NAME: &str =
+            "pipeline_launch::tests::resume_no_auto_answer_is_refused_when_already_off";
         enter_agent_free_child!(NAME, "codex");
         let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5486);
-        let (state, before) = saved_run_for_no_triage(root, phase, true);
-        std::fs::write(root.join("devflow.toml"), "[triage]\nenabled = true\n").unwrap();
+        let (state, before) = saved_run_for_no_auto_answer(root, phase, true);
+        std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
 
         let error = resume_loaded(root, phase, state, None, None, false, true)
-            .expect_err("a run already off refuses --no-triage")
+            .expect_err("a run already off refuses --no-auto-answer")
             .to_string();
 
-        assert!(error.contains("--no-triage"), "{error}");
+        assert!(error.contains("--no-auto-answer"), "{error}");
         assert!(error.contains("already off"), "{error}");
         assert_eq!(
             std::fs::read(workflow::state_path(root, phase)).unwrap(),
@@ -11295,26 +11300,28 @@ mod tests {
         );
     }
 
-    /// D-09: `resume --no-triage` on a project whose devflow.toml does not enable
-    /// triage is refused before any write, naming the key.
+    /// D-09: `resume --no-auto-answer` on a project whose devflow.toml does not
+    /// enable auto-answer is refused before any write, naming the key.
     #[test]
-    fn resume_no_triage_is_refused_when_triage_is_not_enabled() {
-        const NAME: &str =
-            "pipeline_launch::tests::resume_no_triage_is_refused_when_triage_is_not_enabled";
+    fn resume_no_auto_answer_is_refused_when_auto_answer_is_not_enabled() {
+        const NAME: &str = "pipeline_launch::tests::resume_no_auto_answer_is_refused_when_auto_answer_is_not_enabled";
         enter_agent_free_child!(NAME, "codex");
         let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5487);
-        let (state, before) = saved_run_for_no_triage(root, phase, false);
+        let (state, before) = saved_run_for_no_auto_answer(root, phase, false);
 
         let error = resume_loaded(root, phase, state, None, None, false, true)
-            .expect_err("a project without triage refuses --no-triage")
+            .expect_err("a project without auto-answer refuses --no-auto-answer")
             .to_string();
 
-        assert!(error.contains("--no-triage"), "{error}");
-        assert!(error.contains("devflow.toml's [triage] enabled"), "{error}");
+        assert!(error.contains("--no-auto-answer"), "{error}");
+        assert!(
+            error.contains("devflow.toml's [auto_answer] enabled"),
+            "{error}"
+        );
         assert_eq!(
             std::fs::read(workflow::state_path(root, phase)).unwrap(),
             before,

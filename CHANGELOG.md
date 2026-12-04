@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Breaking (devflow-core): decision triage is renamed auto-answer: module `devflow_core::triage` is
+  `devflow_core::auto_answer`, and `TriageConfig`, `TriageOutcome`, `AnswererKind::Triage`, `config::triage_config(_to)`,
+  `TRIAGE_ANSWERER`, `events::ANSWERING_POLICY_TRIAGE`, `events::TRIAGE_FALLBACK`, `LedgerEntry.triage` and
+  `State.triage_off` take auto-answer names; no aliases (#380, accepted for the 4.0 alpha)
+
 ## 4.0.0-alpha.3 — 2026-11-29
 
 The third pre-release of the v4.0 line, carrying Phase 54 and the #352 idle-timeout fix. DevFlow can now answer a

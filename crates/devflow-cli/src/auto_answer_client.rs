@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use devflow_core::triage::FallbackReason;
+use devflow_core::auto_answer::FallbackReason;
 
 /// TypeSafe's API host, the one remote host the key may be sent to.
 pub(crate) const TYPESAFE_API_HOST: &str = "api.typesafe.ai";

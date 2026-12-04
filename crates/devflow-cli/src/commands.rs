@@ -25,7 +25,13 @@ use crate::staleness::{enforce_build_staleness, run_git_stdout};
 use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
+use devflow_core::auto_answer::{AutoAnswerConfig, ThresholdSource, UNAVAILABLE_CONFIG_ERROR};
+use devflow_core::calibration::{
+    self, Assessment, CalibrationHistory, InForce, Proposal, ProposedThresholds, TRIGGER_LABELS,
+    Window,
+};
 use devflow_core::config::{self, DEVELOP, FEATURE_PREFIX, MAIN};
+use devflow_core::corpus::{MIN_AGREEMENT_PERCENT, MIN_ANSWERED};
 use devflow_core::events;
 use devflow_core::gates::{
     AnswerRead, GateError, GateFile, GateId, GateKind, GateResponse, Gates, OpenGate,
@@ -40,7 +46,6 @@ use devflow_core::question::QuestionChoice;
 use devflow_core::registry;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::triage::TriageConfig;
 use devflow_core::workflow;
 use devflow_core::worktree;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -348,7 +353,7 @@ pub(crate) fn start(
     until: Option<Stage>,
     reviews: bool,
     fallback: FallbackSource,
-    no_triage: bool,
+    no_auto_answer: bool,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, before any other output, a refusal or the dry-run
     // return. The detached supervisor that reads the value has no foreground.
@@ -414,10 +419,12 @@ pub(crate) fn start(
 
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
-    if no_triage && let Some(refusal) = no_triage_refusal(LaunchVerb::Start, project_root, false) {
+    if no_auto_answer
+        && let Some(refusal) = no_auto_answer_refusal(LaunchVerb::Start, project_root, false)
+    {
         return Err(refusal);
     }
-    state.triage_off = no_triage;
+    state.auto_answer_off = no_auto_answer;
 
     if dry_run {
         return start_dry_run(project_root, &state).map(|()| None);
@@ -802,24 +809,24 @@ fn dry_run_not_checked_line(phase: PhaseId, base: &str, reviews: bool) -> String
     )
 }
 
-/// D-09, restrictive verbs: `--no-triage` has one job, turning decision triage off for
-/// this run, so it is refused where it would change nothing: on a project whose
-/// devflow.toml does not enable triage, and on a run that already has triage off.
-pub(crate) fn no_triage_refusal(
+/// D-09, restrictive verbs: `--no-auto-answer` has one job, turning auto-answer off
+/// for this run, so it is refused where it would change nothing: on a project whose
+/// devflow.toml does not enable auto-answer, and on a run that already has it off.
+pub(crate) fn no_auto_answer_refusal(
     verb: LaunchVerb,
     project_root: &Path,
     already_off: bool,
 ) -> Option<CliError> {
     let verb = verb.label();
-    let reason = if !config::triage_config(project_root).enabled {
-        "devflow.toml's [triage] enabled is not true, so triage does not run for this project"
+    let reason = if !config::auto_answer_config(project_root).enabled {
+        "devflow.toml's [auto_answer] enabled is not true, so auto-answer does not run for this project"
     } else if already_off {
-        "triage is already off for this run"
+        "auto-answer is already off for this run"
     } else {
         return None;
     };
     Some(CliError::Message(format!(
-        "{verb}: --no-triage is refused: {reason}; {verb} without --no-triage"
+        "{verb}: --no-auto-answer is refused: {reason}; {verb} without --no-auto-answer"
     )))
 }
 
@@ -3654,7 +3661,7 @@ fn status_run_lines(state: &State) -> Vec<String> {
     lines
 }
 
-/// One run's triage fallbacks: how many, and the last one's reason and detail.
+/// One run's auto-answer fallbacks: how many, and the last one's reason and detail.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct FallbackTally {
     count: usize,
@@ -3662,22 +3669,22 @@ struct FallbackTally {
     last_detail: String,
 }
 
-/// Every run's triage fallbacks, keyed by phase and the run's `started_at`
-/// (a `triage_fallback` event's `run_started_at`, matched by value), from
+/// Every run's auto-answer fallbacks, keyed by phase and the run's `started_at`
+/// (an `auto_answer_fallback` event's `run_started_at`, matched by value), from
 /// one read of events.jsonl. A missing log is no fallbacks.
-fn triage_fallback_tallies(project_root: &Path) -> HashMap<(PhaseId, String), FallbackTally> {
+fn auto_answer_fallback_tallies(project_root: &Path) -> HashMap<(PhaseId, String), FallbackTally> {
     std::fs::read_to_string(events::events_path(project_root))
         .map(|contents| fallback_tallies_from(&contents))
         .unwrap_or_default()
 }
 
-/// [`triage_fallback_tallies`] over the text of events.jsonl.
+/// [`auto_answer_fallback_tallies`] over the text of events.jsonl.
 fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackTally> {
     let mut tallies: HashMap<(PhaseId, String), FallbackTally> = HashMap::new();
     for event in contents
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == events::TRIAGE_FALLBACK)
+        .filter(events::is_auto_answer_fallback)
     {
         let (Some(phase), Some(run)) = (
             PhaseId::from_json(event.get("phase")),
@@ -3694,15 +3701,72 @@ fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackT
     tallies
 }
 
-/// The project's triage configuration for `status`; `None` when
-/// `devflow.toml` has no `[triage]` table (or is missing or unparsable), so
-/// a project that never configured triage gets no triage line.
-fn status_triage_config(project_root: &Path) -> Option<TriageConfig> {
-    let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
-    let table = toml::from_str::<toml::Table>(&contents).ok()?;
-    table
-        .contains_key("triage")
-        .then(|| config::triage_config(project_root))
+/// What `status` knows of the project's auto-answer configuration.
+enum StatusAutoAnswer {
+    /// devflow.toml has an `[auto_answer]` table.
+    Configured(AutoAnswerConfig),
+    /// devflow.toml has only a leftover `[triage]` table.
+    RenamedTable,
+    /// devflow.toml exists but does not parse.
+    Unparsable,
+    /// devflow.toml exists but cannot be read as UTF-8 text.
+    Unreadable,
+    /// devflow.toml's `auto_answer` key is not a table.
+    NotATable,
+}
+
+impl StatusAutoAnswer {
+    /// The configuration, when devflow.toml has an `[auto_answer]` table.
+    fn config(&self) -> Option<&AutoAnswerConfig> {
+        match self {
+            StatusAutoAnswer::Configured(config) => Some(config),
+            StatusAutoAnswer::RenamedTable
+            | StatusAutoAnswer::Unparsable
+            | StatusAutoAnswer::Unreadable
+            | StatusAutoAnswer::NotATable => None,
+        }
+    }
+}
+
+/// The project's auto-answer configuration for `status`; `None` when
+/// devflow.toml is missing or has neither an `auto_answer` nor a leftover
+/// `[triage]` table, so a project that never configured auto-answer gets no
+/// auto-answer line. A file that exists but cannot be read, and an
+/// `auto_answer` that is not a table, get their own forms (DR-8). Every form
+/// but `None` goes through the config reader, whose warning reaches `err`.
+fn status_auto_answer_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Option<StatusAutoAnswer> {
+    let contents = match std::fs::read_to_string(project_root.join("devflow.toml")) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            config::auto_answer_config_to(project_root, err);
+            return Some(StatusAutoAnswer::Unreadable);
+        }
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
+        config::auto_answer_config_to(project_root, err);
+        return Some(StatusAutoAnswer::Unparsable);
+    };
+    if table
+        .get("auto_answer")
+        .is_some_and(|value| !value.is_table())
+    {
+        config::auto_answer_config_to(project_root, err);
+        Some(StatusAutoAnswer::NotATable)
+    } else if table.contains_key("auto_answer") {
+        Some(StatusAutoAnswer::Configured(config::auto_answer_config_to(
+            project_root,
+            err,
+        )))
+    } else if table.contains_key(config::LEGACY_AUTO_ANSWER_TABLE) {
+        config::auto_answer_config_to(project_root, err);
+        Some(StatusAutoAnswer::RenamedTable)
+    } else {
+        None
+    }
 }
 
 /// The host `base_url` names; `None` when it does not parse as a URL.
@@ -3711,38 +3775,271 @@ fn url_host(base_url: &str) -> Option<String> {
     uri.host().map(str::to_owned)
 }
 
-/// `status`'s line about triage for `state`'s run (TRIAGE-04, D-19): `None`
-/// without a `[triage]` table; otherwise its fallbacks this run when there
-/// are any, else whether it is off, escalating everything, or on with its
-/// thresholds. `base_url` is `TYPESAFE_BASE_URL`, named when its host is not
-/// TypeSafe's.
-fn triage_line(
+/// ` via <host>` when `base_url` (`TYPESAFE_BASE_URL`) names a host other
+/// than TypeSafe's; empty otherwise.
+fn via_host(base_url: Option<&str>) -> String {
+    base_url
+        .and_then(url_host)
+        .filter(|host| host != crate::auto_answer_client::TYPESAFE_API_HOST)
+        .map_or(String::new(), |host| format!(" via {host}"))
+}
+
+/// `status`'s project-level auto-answer line (TRIAGE-04, D-03, D-05),
+/// printed once per call: `None` for a project with no auto-answer
+/// configuration; otherwise whether it is on (Jev and its thresholds, never
+/// the model id, D-06), escalating everything, off in devflow.toml, off
+/// because only a leftover `[triage]` table is there, or off because
+/// devflow.toml does not parse, cannot be read, or holds an `auto_answer`
+/// that is not a table (DR-8).
+fn project_auto_answer_line(
+    status: Option<&StatusAutoAnswer>,
+    base_url: Option<&str>,
+) -> Option<String> {
+    let via = via_host(base_url);
+    let line = match status? {
+        StatusAutoAnswer::Unparsable => "  auto-answer: off (devflow.toml does not parse)".into(),
+        StatusAutoAnswer::Unreadable => {
+            "  auto-answer: off (devflow.toml could not be read)".into()
+        }
+        StatusAutoAnswer::NotATable => {
+            "  auto-answer: off (devflow.toml [auto_answer] is not a table)".into()
+        }
+        StatusAutoAnswer::RenamedTable => {
+            format!(
+                "  auto-answer: off (devflow.toml {})",
+                config::RENAMED_TABLE_NOTE
+            )
+        }
+        StatusAutoAnswer::Configured(config) if !config.enabled => {
+            "  auto-answer: off (enabled = false in devflow.toml)".into()
+        }
+        StatusAutoAnswer::Configured(config) if config.shadow_scoring.is_some() => {
+            format!(
+                "  auto-answer: on (Jev), escalating every question and scoring each for \
+                 calibration{via}"
+            )
+        }
+        StatusAutoAnswer::Configured(config) => {
+            match (config.threshold, config.pre_check_threshold) {
+                (Some(threshold), Some(pre_check)) => format!(
+                    "  auto-answer: on (Jev, threshold {threshold}, pre-check {pre_check}){via}"
+                ),
+                _ => format!(
+                    "  auto-answer: on (Jev), escalating every question (no threshold){via}"
+                ),
+            }
+        }
+    };
+    Some(line)
+}
+
+/// The fixed text `status` shows for a model-mismatch fallback, whose
+/// recorded detail names the configured model (R1-M1, D-06).
+const MODEL_MISMATCH_TEXT: &str = "Jev answered with a model other than the configured one";
+
+/// `status`'s run-level auto-answer line for `state`'s run (TRIAGE-04,
+/// D-19): its fallbacks this run when there are any, else that auto-answer
+/// is off for this run; `None` otherwise, or when the project has no
+/// `[auto_answer]` table. A model-mismatch fallback shows
+/// [`MODEL_MISMATCH_TEXT`] instead of its detail.
+fn auto_answer_line(
     state: &State,
-    config: Option<&TriageConfig>,
+    config: Option<&AutoAnswerConfig>,
     tally: Option<&FallbackTally>,
     base_url: Option<&str>,
 ) -> Option<String> {
     let config = config?;
-    let via = base_url
-        .and_then(url_host)
-        .filter(|host| host != crate::triage_client::TYPESAFE_API_HOST)
-        .map_or(String::new(), |host| format!(" via {host}"));
-    let line = match tally.filter(|tally| tally.count > 0) {
-        Some(tally) => format!(
-            "  triage: fell back to the operator {} time(s) this run; last: {} ({}){via}",
-            tally.count, tally.last_reason, tally.last_detail
-        ),
-        None if !config.enabled => "  triage: off (enabled = false in devflow.toml)".to_string(),
-        None if state.triage_off => "  triage: off for this run (--no-triage)".to_string(),
-        None => match (config.threshold, config.pre_check_threshold) {
-            (Some(threshold), Some(pre_check)) => format!(
-                "  triage: on (threshold {threshold}, pre-check {pre_check}, model {}){via}",
-                config.model
+    match tally.filter(|tally| tally.count > 0) {
+        Some(tally) => {
+            let detail = if tally.last_reason
+                == devflow_core::auto_answer::FallbackReason::ModelMismatch.as_str()
+            {
+                MODEL_MISMATCH_TEXT
+            } else {
+                tally.last_detail.as_str()
+            };
+            Some(format!(
+                "  auto-answer: fell back to the operator {} time(s) this run; last: {} ({detail}){}",
+                tally.count,
+                tally.last_reason,
+                via_host(base_url)
+            ))
+        }
+        None if config.enabled && state.auto_answer_off => {
+            Some("  auto-answer: off for this run (--no-auto-answer)".to_string())
+        }
+        None => None,
+    }
+}
+
+/// `status`'s project-level thresholds line (D-17, R2-C5): where each
+/// threshold in force came from, never contradicting the values. A key an
+/// approved escalate-all cleared reads `(escalate all)`; two keys with no
+/// value for one reason read `none in force (<reason>)`.
+fn thresholds_line(config: &AutoAnswerConfig) -> String {
+    if let (
+        ThresholdSource::Unavailable { reason },
+        ThresholdSource::Unavailable {
+            reason: pre_check_reason,
+        },
+    ) = (&config.threshold_source, &config.pre_check_source)
+        && reason == pre_check_reason
+    {
+        return format!("  auto-answer thresholds: none in force ({reason})");
+    }
+    format!(
+        "  auto-answer thresholds: option {}, pre-check {}",
+        threshold_source_text(&config.threshold_source, config.threshold),
+        threshold_source_text(&config.pre_check_source, config.pre_check_threshold)
+    )
+}
+
+/// One key's source as the thresholds line names it, given its value.
+fn threshold_source_text(source: &ThresholdSource, value: Option<f64>) -> String {
+    match source {
+        ThresholdSource::Unavailable { .. } | ThresholdSource::Unmeasured => source.label(),
+        ThresholdSource::Calibrated { .. } if value.is_none() => {
+            format!("from {} (escalate all)", source.label())
+        }
+        _ => format!("from {}", source.label()),
+    }
+}
+
+/// `status`'s project-level calibration line (D-16, R2-M5), the first form
+/// that applies: an error (a config error, an unreadable history or event
+/// log; the log is read strictly, so it is never shown as zero labels), a
+/// pending proposal, the count since the latest proposal for the model in
+/// the window's epoch while under [`TRIGGER_LABELS`], else what
+/// [`calibration::assess`] makes of the window. `window` is `None` when it
+/// was not computed; it carries the epoch, so an earlier epoch's proposal
+/// is never pending here (R1-C2).
+fn calibration_line(
+    config: &AutoAnswerConfig,
+    window: Option<Result<&Window, &std::io::Error>>,
+    history: Result<&CalibrationHistory, &std::io::Error>,
+) -> String {
+    let epoch = window
+        .and_then(Result::ok)
+        .and_then(|window| window.epoch.as_deref());
+    let text = match (config.config_error, history, window) {
+        (true, _, _) => format!("not computed ({UNAVAILABLE_CONFIG_ERROR})"),
+        (_, Err(error), _) => format!("history unreadable ({error})"),
+        (_, Ok(history), _) if let Some(damage) = history.damage() => {
+            format!("history unreadable ({damage})")
+        }
+        (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
+        (_, Ok(history), window) => match calibration::pending(history, &config.model, epoch) {
+            Some(proposal) => format!(
+                "{}; approve with devflow calibration approve {}",
+                pending_proposal_text(proposal),
+                proposal.proposal_id
             ),
-            _ => format!("  triage: on, escalating every question (no threshold){via}"),
+            None => match window {
+                Some(Ok(window)) => window_progress_text(config, window, history),
+                _ => "not computed".to_string(),
+            },
         },
     };
-    Some(line)
+    format!("  calibration: {text}")
+}
+
+/// A pending proposal as the calibration line shows it.
+fn pending_proposal_text(proposal: &Proposal) -> String {
+    let id = &proposal.proposal_id;
+    let window = proposal.window_labels;
+    match (
+        proposal.proposed(),
+        &proposal.proposed_option,
+        &proposal.proposed_pre_check,
+    ) {
+        (ProposedThresholds::Thresholds { pre_check, option }, Some(o), Some(p)) => format!(
+            "proposal {id} pending: option threshold {option}, pre-check {pre_check} (option \
+             {} of {} agree, pre-check {} of {} agree; window of {window} labels)",
+            o.agreeing, o.answered, p.agreeing, p.answered
+        ),
+        _ => format!(
+            "proposal {id} pending: send every question to you while Jev keeps scoring \
+             (window of {window} labels)"
+        ),
+    }
+}
+
+/// With no proposal pending: the count since the latest proposal for the
+/// model in the window's epoch while under [`TRIGGER_LABELS`] (never
+/// negative when the total shrank, R1-M4), else what the rule makes of the
+/// window. The lookup is [`calibration::latest_proposal`], the one
+/// [`calibration::due`] uses, so an earlier epoch's proposal is never
+/// counted from (R3-M2).
+fn window_progress_text(
+    config: &AutoAnswerConfig,
+    window: &Window,
+    history: &CalibrationHistory,
+) -> String {
+    let latest = calibration::latest_proposal(history, &config.model, window.epoch.as_deref());
+    if let Some(latest) = latest {
+        let since = window.labels_total.saturating_sub(latest.labels_total);
+        if since < TRIGGER_LABELS {
+            return format!(
+                "{since} of {TRIGGER_LABELS} new labels since proposal {}",
+                latest.proposal_id
+            );
+        }
+    }
+    match calibration::assess(window, &InForce::of(config)) {
+        Assessment::TooFewLabels { labels } => format!("{labels} of {TRIGGER_LABELS} labels"),
+        Assessment::Held {
+            pre_check,
+            option,
+            pre_check_answered,
+            pre_check_agreeing,
+            option_answered,
+            option_agreeing,
+            pre_check_meets_rule,
+            option_meets_rule,
+        } => {
+            let failing: Vec<&str> = [
+                (!option_meets_rule, "option"),
+                (!pre_check_meets_rule, "pre-check"),
+            ]
+            .into_iter()
+            .filter_map(|(fails, key)| fails.then_some(key))
+            .collect();
+            format!(
+                "no proposal at {} labels (failing: {}): at the lowest allowed pair, option \
+                 {option} has {option_answered} answered and {option_agreeing} agreeing, \
+                 pre-check {pre_check} has {pre_check_answered} answered and \
+                 {pre_check_agreeing} agreeing; the rule needs {MIN_ANSWERED} answered with \
+                 {MIN_AGREEMENT_PERCENT}% agreeing",
+                window.labels_total,
+                failing.join(", ")
+            )
+        }
+        _ => format!(
+            "{} labels; the next label writes a proposal",
+            window.labels_total
+        ),
+    }
+}
+
+/// `status`'s project-level calibration lines for `config`: none when
+/// auto-answer is off. The history is read even when the window is not
+/// computed; neither read creates a file.
+fn calibration_status_lines(project_root: &Path, config: &AutoAnswerConfig) -> Vec<String> {
+    if !config.enabled {
+        return Vec::new();
+    }
+    let history = calibration::read_history(project_root);
+    let window = calibration::skip_reason(config)
+        .is_none()
+        .then(|| calibration::window(project_root, config));
+    vec![
+        thresholds_line(config),
+        calibration_line(
+            config,
+            window.as_ref().map(Result::as_ref),
+            history.as_ref(),
+        ),
+    ]
 }
 
 /// D-09 (review codex-8): every phase `status` lists, found by file name only, never
@@ -3801,6 +4098,10 @@ fn file_names(dir: &Path) -> Result<Vec<String>, CliError> {
 }
 
 pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
+    // Read the standing answers once, before any phase row, only so an invalid
+    // or duplicated rule's warning reaches the operator's terminal with or
+    // without a run (D-10); the ask server is the only reader that applies them.
+    let _ = config::standing_answers(project_root);
     // D-09: every phase found from its files, each with its liveness row. A phase found
     // only through a free runner lock is history and has no row.
     let rows: Vec<(PhaseId, workflow::Existing, RunStatus)> = status_phases(project_root)?
@@ -3811,9 +4112,27 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         })
         .collect();
     let mut current_worktree: Option<PathBuf> = None;
+    // devflow.toml is read once per call, not per phase; the project-level
+    // auto-answer line is printed once, right after `project_root:`.
+    let auto_answer = status_auto_answer_config_to(project_root, &mut std::io::stderr());
+    let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
+    let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
+    // The calibration lines belong to the project: computed and printed once
+    // per call, right after the project-level auto-answer line (R1-C8).
+    let calibration_lines = auto_answer
+        .as_ref()
+        .and_then(StatusAutoAnswer::config)
+        .map(|config| calibration_status_lines(project_root, config))
+        .unwrap_or_default();
     if rows.is_empty() {
         println!("stage: idle");
         println!("project_root: {}", project_root.display());
+        if let Some(line) = &project_line {
+            println!("{line}");
+        }
+        for line in &calibration_lines {
+            println!("{line}");
+        }
     } else {
         let states: Vec<State> = rows
             .iter()
@@ -3825,15 +4144,19 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         // 14-CR-10: one pass over events.jsonl for every phase's last event,
         // instead of a full-file scan per phase.
         let mut last_events = events::last_events_by_phase(project_root);
-        // devflow.toml and the fallback tallies are read once per call, not
-        // per phase; neither is read for a project without `[triage]`.
-        let triage = status_triage_config(project_root);
-        let fallbacks = triage
-            .as_ref()
-            .map(|_| triage_fallback_tallies(project_root))
+        // The fallback tallies are read once per call, not per phase, and
+        // not at all for a project without an `[auto_answer]` table.
+        let auto_answer_config = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
+        let fallbacks = auto_answer_config
+            .map(|_| auto_answer_fallback_tallies(project_root))
             .unwrap_or_default();
-        let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
         println!("project_root: {}", project_root.display());
+        if let Some(line) = &project_line {
+            println!("{line}");
+        }
+        for line in &calibration_lines {
+            println!("{line}");
+        }
         println!("{}", active_phases_line(&states));
         for (phase, _, row) in &rows {
             println!("\nphase {phase}: {}", row.line(*phase));
@@ -3849,7 +4172,8 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
                     println!("{line}");
                 }
                 let tally = fallbacks.get(&(*phase, state.started_at.clone()));
-                if let Some(line) = triage_line(state, triage.as_ref(), tally, base_url.as_deref())
+                if let Some(line) =
+                    auto_answer_line(state, auto_answer_config, tally, base_url.as_deref())
                 {
                     println!("{line}");
                 }
@@ -4222,8 +4546,10 @@ fn answerer() -> Result<String, CliError> {
 /// Who is answering a gate. With no marker it is the operator: `user` when it
 /// is non-empty, else `devflow-cli`. A marker must be `agent:<name>` (`<name>`
 /// 1-32 of `[a-z0-9_-]`, starting alphanumeric) and is returned unchanged;
-/// every other marker is refused, before anything is written. `triage:*` is
-/// refused on its own terms: only DevFlow's triage records a triage answer.
+/// every other marker is refused, before anything is written. `auto:*` (and
+/// the recorded `triage:*`) is refused on its own terms: only DevFlow's
+/// auto-answer records an auto-answer. `rule:*` is refused too: only an
+/// operator-written standing answer in devflow.toml records a rule answer.
 fn answerer_from(
     marker: Option<std::ffi::OsString>,
     user: Option<String>,
@@ -4234,10 +4560,19 @@ fn answerer_from(
             .unwrap_or_else(|| "devflow-cli".into()));
     };
     let value = marker.to_string_lossy();
-    if value.starts_with("triage:") {
+    if value.starts_with("auto:")
+        || value.starts_with(devflow_core::question::LEGACY_ANSWERER_PREFIX)
+    {
         return Err(CliError::Message(format!(
-            "{ANSWERED_BY_ENV}={value:?} is refused: only DevFlow's triage records a triage answer, \
-             and no shell verb may claim one; nothing was written"
+            "{ANSWERED_BY_ENV}={value:?} is refused: only DevFlow's auto-answer records an \
+             auto-answer, and no shell verb may claim one; nothing was written"
+        )));
+    }
+    if value.starts_with(devflow_core::standing_answer::RULE_ANSWERER_PREFIX) {
+        return Err(CliError::Message(format!(
+            "{ANSWERED_BY_ENV}={value:?} is refused: only an operator-written standing answer in \
+             devflow.toml records a rule answer, and no shell verb may claim one; nothing was \
+             written"
         )));
     }
     if value.strip_prefix("agent:").is_some_and(is_agent_name) {
@@ -5937,6 +6272,25 @@ fn record_override(
     events::try_emit(project_root, phase, events::QUESTION_OVERRIDDEN, fields)
 }
 
+/// Append a calibration proposal when the override's label made one due
+/// (D-15). A calibration that does not run under the config, or a write
+/// that fails, is one stderr line; the override stands either way.
+fn record_calibration(project_root: &Path) {
+    let config = config::auto_answer_config(project_root);
+    if let Some(reason) = calibration::skip_reason(&config) {
+        if config.enabled {
+            eprintln!("devflow ledger override: calibration skipped: {reason}");
+        }
+        return;
+    }
+    if let Err(error) = calibration::record_if_due(project_root, &config) {
+        eprintln!(
+            "devflow ledger override: could not record a calibration proposal ({error}); the \
+             next label retries it"
+        );
+    }
+}
+
 /// `devflow ledger override <phase> --question-id <id>`: replace the answer of
 /// one answered question of the phase's ledger (D-15, D-18). It is the
 /// operator's verb, recorded as one `question_overridden` event.
@@ -5977,9 +6331,7 @@ fn ledger_override_report_by(
     }
     let ledger = history::ledger(project_root, phase);
     let entry = ledger
-        .decided
-        .iter()
-        .chain(&ledger.escalated)
+        .entries()
         .find(|entry| entry.question_id == question_id)
         .ok_or_else(|| {
             CliError::Message(format!(
@@ -6014,6 +6366,9 @@ fn ledger_override_report_by(
             events::events_path(project_root).display()
         ))
     })?;
+    // A label the override added can make a proposal due, as a gate
+    // answer's does (D-15); only an appended override reaches here.
+    record_calibration(project_root);
     let current_run = workflow::load_state(project_root, phase)
         .ok()
         .map(|state| state.started_at);
@@ -6028,6 +6383,249 @@ fn ledger_override_report_by(
         choice_text(&answer),
         choice_text(&previous),
     ))
+}
+
+/// `devflow calibration approve <proposal-id>`: put a pending calibration
+/// proposal in force (D-16). It is the operator's verb, recorded as one
+/// approval line in `.devflow/calibration.jsonl`.
+pub(crate) fn calibration_approve_report(
+    project_root: &Path,
+    proposal_id: &str,
+) -> Result<String, CliError> {
+    calibration_approve_report_by(
+        project_root,
+        proposal_id,
+        answerer(),
+        calibration::append_approval,
+    )
+}
+
+/// [`calibration_approve_report`] as `answerer`, the resolver's result,
+/// appending the approval through `append`. The answerer, the id and the
+/// `[auto_answer]` table are checked first; the re-read of the history,
+/// every check of it and the append then run under the calibration lock
+/// proposals take (R2-C2), so no refusal writes and an append that fails
+/// acknowledges nothing. The calibration epoch is read again after the
+/// append: the ask server logs questions without the lock, so a question
+/// scored by another model can start a new calibration while the approval
+/// is written. That approval is recorded but not in force, and is reported
+/// as an error (DR-10, D-16).
+fn calibration_approve_report_by(
+    project_root: &Path,
+    proposal_id: &str,
+    answerer: Result<String, CliError>,
+    append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
+) -> Result<String, CliError> {
+    let approved_by = answerer?;
+    if approved_by.starts_with("agent:") {
+        return Err(CliError::Message(format!(
+            "{ANSWERED_BY_ENV}={approved_by:?} is refused: `calibration approve` is the \
+             operator's verb (D-16): unset {ANSWERED_BY_ENV} to approve as the operator; nothing \
+             was written"
+        )));
+    }
+    if !calibration::is_proposal_id(proposal_id) {
+        return Err(CliError::Message(format!(
+            "{proposal_id:?} is not a proposal id (16 lowercase hex digits); nothing was written"
+        )));
+    }
+    let config = config::auto_answer_config(project_root);
+    if let Some(reason) = calibration::skip_reason(&config) {
+        return Err(CliError::Message(format!(
+            "calibration approve needs an enabled [auto_answer] table in devflow.toml with no \
+             error ({reason}); nothing was written"
+        )));
+    }
+    calibration::with_calibration_lock(project_root, || {
+        let proposal = approvable_proposal(project_root, proposal_id, &config)?;
+        append(project_root, proposal_id, &approved_by).map_err(|error| {
+            CliError::Message(format!(
+                "the approval of proposal {proposal_id} was not recorded ({error}); nothing is \
+                 in force"
+            ))
+        })?;
+        match calibration::current_epoch(project_root, &config.model) {
+            Ok(epoch) if epoch == proposal.epoch => Ok(approval_text(&proposal, &config)),
+            Ok(_) => Err(CliError::Message(format!(
+                "the approval of proposal {proposal_id} was recorded, but a question scored by \
+                 another model reached .devflow/events.jsonl while it was written: a new \
+                 calibration began and this approval is not in force. devflow status shows the \
+                 current calibration"
+            ))),
+            Err(error) => Err(CliError::Message(format!(
+                "the approval of proposal {proposal_id} was recorded, but \
+                 .devflow/events.jsonl could not be read again ({error}) to confirm it is in \
+                 force; devflow status shows whether it is"
+            ))),
+        }
+    })
+    .map_err(|error| {
+        CliError::Message(format!(
+            "could not lock .devflow/.calibration.lock ({error}); nothing was written"
+        ))
+    })?
+}
+
+/// The proposal `proposal_id` names, when an approval of it may be written
+/// now: it is the pending proposal for the configured model in its current
+/// calibration epoch (read under the lock, R2-C2, so no proposal or approval
+/// lands between the check and the append), measured with
+/// the devflow.toml thresholds set now (R2-C3), inside the floors (DR-9),
+/// and within the move cap of the thresholds in force now, resolved again
+/// under the lock (R3-C2, DR-3). Runs under the calibration lock.
+fn approvable_proposal(
+    project_root: &Path,
+    proposal_id: &str,
+    config: &AutoAnswerConfig,
+) -> Result<Proposal, CliError> {
+    let refused = |text: String| Err(CliError::Message(text));
+    let history = calibration::read_history(project_root).map_err(|error| {
+        CliError::Message(format!(
+            "could not read .devflow/calibration.jsonl ({error}); nothing was written"
+        ))
+    })?;
+    if let Some(damage) = history.damage() {
+        return refused(format!(
+            "the calibration history is damaged ({damage}); nothing was written. Repair or \
+             remove the damaged line(s), then approve again"
+        ));
+    }
+    let Some(proposal) = history
+        .proposals
+        .iter()
+        .find(|proposal| proposal.proposal_id == proposal_id)
+    else {
+        return refused(format!(
+            "no proposal {proposal_id} in .devflow/calibration.jsonl; nothing was written. \
+             devflow status shows the pending one"
+        ));
+    };
+    if proposal.model != config.model {
+        return refused(format!(
+            "proposal {proposal_id} was made for another model than devflow.toml configures; \
+             nothing was written"
+        ));
+    }
+    let epoch = calibration::current_epoch(project_root, &config.model).map_err(|error| {
+        CliError::Message(format!(
+            "could not read .devflow/events.jsonl ({error}); nothing was written"
+        ))
+    })?;
+    if proposal.epoch != epoch {
+        return refused(format!(
+            "proposal {proposal_id} was made before the model last changed; nothing was \
+             written. devflow status shows the current calibration"
+        ));
+    }
+    let epoch = epoch.as_deref();
+    let approved = calibration::approved(&history, &config.model, epoch);
+    if approved.is_some_and(|approved| approved.proposal_id == proposal_id) {
+        return refused(format!(
+            "proposal {proposal_id} is already approved; nothing was written"
+        ));
+    }
+    match (
+        calibration::pending(&history, &config.model, epoch),
+        approved,
+    ) {
+        (Some(pending), _) if pending.proposal_id == proposal_id => {}
+        (Some(latest), _) => {
+            return refused(format!(
+                "proposal {proposal_id} is superseded by proposal {}; approve that one; nothing \
+                 was written",
+                latest.proposal_id
+            ));
+        }
+        (None, Some(approved)) => {
+            return refused(format!(
+                "proposal {proposal_id} is older than approved proposal {}, which is in force; \
+                 nothing was written",
+                approved.proposal_id
+            ));
+        }
+        (None, None) => {
+            return refused(format!(
+                "proposal {proposal_id} is not pending; nothing was written. devflow status \
+                 shows the pending one"
+            ));
+        }
+    }
+    let set_now = InForce::of(config);
+    if proposal.explicit_threshold != set_now.explicit_threshold
+        || proposal.explicit_pre_check_threshold != set_now.explicit_pre_check_threshold
+    {
+        return refused(format!(
+            "proposal {proposal_id} was measured with other devflow.toml thresholds than those \
+             set now; nothing was written. The next proposal is measured with the current ones"
+        ));
+    }
+    // An approval that landed after this proposal was measured moves the
+    // reference its cap counts from: resolve the thresholds in force again
+    // under the lock (the read above already printed the warnings). A
+    // config that cannot be resolved again records nothing (DR-3).
+    let now = calibration::in_force_now(project_root, &config.model).map_err(|reason| {
+        CliError::Message(format!(
+            "the thresholds in force could not be resolved again under the calibration lock \
+             ({reason}); nothing was written"
+        ))
+    })?;
+    // Only a hand-edited history holds one; config would ignore it (DR-9).
+    if let Some(key) = calibration::outside_floors(proposal, &now) {
+        return refused(format!(
+            "proposal {proposal_id} sets the {key} threshold outside its floor or [0, 1], which \
+             config would ignore; nothing was written"
+        ));
+    }
+    if let Some(key) = calibration::exceeds_cap(proposal, &now) {
+        return refused(format!(
+            "proposal {proposal_id} would loosen the {key} threshold by more than 0.05 from the \
+             value in force now; nothing was written. A later proposal is measured from it"
+        ));
+    }
+    Ok(proposal.clone())
+}
+
+/// What an approval of `proposal` puts in force, and which devflow.toml
+/// threshold keys still win over it (D-17).
+fn approval_text(proposal: &Proposal, config: &AutoAnswerConfig) -> String {
+    let id = &proposal.proposal_id;
+    let explicit = |source: &ThresholdSource| *source == ThresholdSource::Explicit;
+    let explicit_keys: Vec<&str> = [
+        (explicit(&config.threshold_source), "threshold"),
+        (explicit(&config.pre_check_source), "pre_check_threshold"),
+    ]
+    .into_iter()
+    .filter_map(|(set, key)| set.then_some(key))
+    .collect();
+    if explicit_keys.len() == 2 {
+        return format!(
+            "approved proposal {id}: devflow.toml sets both thresholds, which still win: nothing \
+             changes until you remove them"
+        );
+    }
+    let in_force = match (
+        proposal.proposed(),
+        &proposal.proposed_option,
+        &proposal.proposed_pre_check,
+    ) {
+        (ProposedThresholds::Thresholds { pre_check, option }, Some(o), Some(p)) => format!(
+            "approved proposal {id}: from the next question, option threshold {option} and \
+             pre-check {pre_check} are in force (option {} of {} agree, pre-check {} of {} agree \
+             at this pair)",
+            o.agreeing, o.answered, p.agreeing, p.answered
+        ),
+        (ProposedThresholds::Thresholds { pre_check, option }, _, _) => format!(
+            "approved proposal {id}: from the next question, option threshold {option} and \
+             pre-check {pre_check} are in force"
+        ),
+        _ => format!(
+            "approved proposal {id}: every question now goes to you while Jev keeps scoring it"
+        ),
+    };
+    match explicit_keys.first() {
+        Some(key) => format!("{in_force}. devflow.toml sets {key}, which still wins"),
+        None => in_force,
+    }
 }
 
 /// Refuse an override of a question whose run `devflow discard` removed: its
@@ -7895,8 +8493,8 @@ mod tests {
         }
     }
 
-    /// A phase-54 log with one question triage decided and one it escalated
-    /// that the operator has not answered.
+    /// A phase-54 log, written under the pre-rename names, with one question
+    /// auto-answer decided and one it escalated that the operator has not answered.
     fn write_triaged_and_escalated_questions(root: &Path) {
         let triage = |outcome: &str, reason: Option<&str>| {
             let mut fields = serde_json::json!({
@@ -7953,7 +8551,7 @@ mod tests {
         assert!(decided.contains("Decided (1)"), "{text}");
         assert!(decided.contains("q-decided"), "{text}");
         assert!(decided.contains("option keep"), "{text}");
-        assert!(decided.contains("triage:jev"), "{text}");
+        assert!(decided.contains("auto:jev"), "{text}");
         assert!(!decided.contains("q-escalated"), "{text}");
         assert!(escalated.contains("q-escalated"), "{text}");
         assert!(
@@ -8006,7 +8604,7 @@ mod tests {
         )
     }
 
-    /// Criterion 3 / D-15: an override of a triage-decided question is one
+    /// Criterion 3 / D-15: an override of an auto-answer-decided question is one
     /// `question_overridden` event, and the ledger lists it beside the
     /// original answer.
     #[test]
@@ -10690,14 +11288,23 @@ mod tests {
         registration.finish();
     }
 
-    /// #343: no shell verb may record an answer as triage's, and a refused
-    /// answerer writes no answer.
+    /// #343: no shell verb may record an answer as auto-answer's, under its
+    /// current or its recorded name, and a refused answerer writes no answer.
     #[test]
-    fn the_cli_cannot_claim_triage() {
-        let refused = answerer_from(Some("triage:jev".into()), Some("op".into()))
-            .expect_err("a triage marker is refused")
-            .to_string();
-        assert!(refused.contains("only DevFlow's triage"), "{refused}");
+    fn the_cli_cannot_claim_an_auto_answer() {
+        for marker in ["auto:jev", "triage:jev"] {
+            let refused = answerer_from(Some(marker.into()), Some("op".into()))
+                .expect_err("an auto-answer marker is refused")
+                .to_string();
+            assert!(
+                refused.contains("only DevFlow's auto-answer records an auto-answer"),
+                "{marker}: {refused}"
+            );
+            assert!(
+                refused.contains("nothing was written"),
+                "{marker}: {refused}"
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -10711,17 +11318,36 @@ mod tests {
             &QuestionChoice::Option {
                 option_id: "budget-30".into(),
             },
-            answerer_from(Some("triage:jev".into()), Some("op".into())),
+            answerer_from(Some("auto:jev".into()), Some("op".into())),
         )
-        .expect_err("an answer given as triage is refused")
+        .expect_err("an answer given as auto-answer is refused")
         .to_string();
 
-        assert!(err.contains("only DevFlow's triage"), "{err}");
+        assert!(err.contains("only DevFlow's auto-answer"), "{err}");
         assert_eq!(
             Gates::read_answer(root, phase, stage, &opened.gate_id),
             AnswerRead::None
         );
         registration.finish();
+    }
+
+    /// #379: no shell verb may record an answer as a standing answer's.
+    #[test]
+    fn answerer_from_refuses_a_rule_marker() {
+        let refused = answerer_from(Some("rule:research-first".into()), Some("op".into()))
+            .expect_err("a rule marker is refused")
+            .to_string();
+        assert!(
+            refused.contains(
+                "only an operator-written standing answer in devflow.toml records a rule answer"
+            ),
+            "{refused}"
+        );
+        assert!(refused.contains("nothing was written"), "{refused}");
+        assert_eq!(
+            answerer_from(Some("agent:pi".into()), Some("op".into())).unwrap(),
+            "agent:pi"
+        );
     }
 
     #[test]
@@ -19575,8 +20201,8 @@ mod tests {
         assert_eq!(local_utc_offset_secs(TZ_TEST_INSTANT), Some(-18_000));
     }
 
-    /// A run state for the triage line, started at `started_at`.
-    fn triage_state(started_at: &str) -> State {
+    /// A run state for the auto-answer line, started at `started_at`.
+    fn auto_answer_state(started_at: &str) -> State {
         let mut state = State::new(
             PhaseId::from(54),
             AgentKind::Claude,
@@ -19587,11 +20213,11 @@ mod tests {
         state
     }
 
-    /// A `triage_fallback` line for phase 54 and the run `run_started_at`,
+    /// An `auto_answer_fallback` line for phase 54 and the run `run_started_at`,
     /// all at the same `ts` second.
     fn fallback_event(run_started_at: &str, reason: &str, detail: &str) -> String {
         serde_json::json!({
-            "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": events::TRIAGE_FALLBACK,
+            "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": events::AUTO_ANSWER_FALLBACK,
             "question_id": "q-1", "run_started_at": run_started_at,
             "reason": reason, "detail": detail,
         })
@@ -19599,9 +20225,33 @@ mod tests {
     }
 
     #[test]
-    fn status_says_triage_fell_back() {
-        let state = triage_state("1700000000");
-        let config = TriageConfig::with_thresholds(Some(0.5), Some(0.5));
+    fn status_counts_fallbacks_under_either_name() {
+        let line = |event: &str, reason: &str| {
+            serde_json::json!({
+                "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": event,
+                "question_id": "q-1", "run_started_at": "100",
+                "reason": reason, "detail": "d",
+            })
+            .to_string()
+        };
+        let log = [
+            line("triage_fallback", "timeout"),
+            line("auto_answer_fallback", "unreachable"),
+            // Control: a question line of the same run is not a fallback.
+            line(events::QUESTION_ASKED, "none"),
+        ]
+        .join("\n");
+
+        let tallies = fallback_tallies_from(&log);
+        let tally = &tallies[&(PhaseId::new(54), "100".to_string())];
+        assert_eq!(tally.count, 2);
+        assert_eq!(tally.last_reason, "unreachable");
+    }
+
+    #[test]
+    fn status_says_auto_answer_fell_back() {
+        let state = auto_answer_state("1700000000");
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         let log = [
             fallback_event("1699999999", "timeout", "earlier run"),
             fallback_event("1700000000", "unreachable", "connection refused"),
@@ -19609,9 +20259,9 @@ mod tests {
         .join("\n");
         let tallies = fallback_tallies_from(&log);
         let key = (state.phase, state.started_at.clone());
-        let line =
-            triage_line(&state, Some(&config), tallies.get(&key), None).expect("a triage line");
-        assert!(line.starts_with("  triage:"), "{line}");
+        let line = auto_answer_line(&state, Some(&config), tallies.get(&key), None)
+            .expect("an auto-answer line");
+        assert!(line.starts_with("  auto-answer:"), "{line}");
         assert!(line.contains("fell back"), "{line}");
         assert!(line.contains("unreachable"), "{line}");
         assert!(
@@ -19620,54 +20270,1591 @@ mod tests {
         );
         assert!(!line.contains("earlier run"), "{line}");
 
-        let quiet = triage_line(&state, Some(&config), None, None).expect("a triage line");
-        assert!(!quiet.contains("fell back"), "{quiet}");
+        assert_eq!(auto_answer_line(&state, Some(&config), None, None), None);
         let only_earlier = fallback_tallies_from(&fallback_event("1699999999", "timeout", "x"));
         assert!(!only_earlier.contains_key(&key), "{only_earlier:?}");
     }
 
+    /// The project-level auto-answer line for `config`.
+    fn project_line_for(config: AutoAnswerConfig, base_url: Option<&str>) -> Option<String> {
+        project_auto_answer_line(Some(&StatusAutoAnswer::Configured(config)), base_url)
+    }
+
     #[test]
-    fn status_shows_triage_on_with_its_thresholds() {
-        let state = triage_state("1");
-        let config = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
+    fn status_shows_auto_answer_on_with_its_thresholds() {
+        let config = AutoAnswerConfig::with_thresholds(
+            devflow_core::auto_answer::DEFAULT_THRESHOLD,
+            devflow_core::auto_answer::DEFAULT_PRE_CHECK_THRESHOLD,
+        );
+        let line = project_line_for(config, None).expect("an auto-answer line");
         assert_eq!(
-            triage_line(&state, Some(&config), None, None).as_deref(),
-            Some("  triage: on (threshold 0.9, pre-check 0.7, model jev-1.14.0)")
+            line,
+            "  auto-answer: on (Jev, threshold 0.92, pre-check 0.37)"
+        );
+        assert!(!line.contains("jev-1.14.0"), "{line}");
+    }
+
+    #[test]
+    fn status_shows_auto_answer_off() {
+        let mut state = auto_answer_state("1");
+        let enabled = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.7));
+        assert_eq!(project_auto_answer_line(None, None), None);
+        assert_eq!(auto_answer_line(&state, None, None, None), None);
+        let off = project_line_for(AutoAnswerConfig::default(), None).expect("an auto-answer line");
+        assert_eq!(off, "  auto-answer: off (enabled = false in devflow.toml)");
+        let on = project_line_for(enabled.clone(), None).expect("an auto-answer line");
+        assert!(!on.contains("off"), "{on}");
+        state.auto_answer_off = true;
+        let for_run = auto_answer_line(&state, Some(&enabled), None, None).expect("a run line");
+        assert_eq!(
+            for_run,
+            "  auto-answer: off for this run (--no-auto-answer)"
         );
     }
 
     #[test]
-    fn status_shows_triage_off() {
-        let mut state = triage_state("1");
-        let enabled = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
-        assert_eq!(triage_line(&state, None, None, None), None);
-        let off =
-            triage_line(&state, Some(&TriageConfig::default()), None, None).expect("a triage line");
-        assert!(off.contains("enabled = false in devflow.toml"), "{off}");
-        let on = triage_line(&state, Some(&enabled), None, None).expect("a triage line");
-        assert!(!on.contains("off"), "{on}");
-        state.triage_off = true;
-        let for_run = triage_line(&state, Some(&enabled), None, None).expect("a triage line");
-        assert!(for_run.contains("off for this run"), "{for_run}");
-    }
-
-    #[test]
     fn status_shows_escalate_all() {
-        let state = triage_state("1");
-        let config = TriageConfig::with_thresholds(None, None);
-        let line = triage_line(&state, Some(&config), None, None).expect("a triage line");
-        assert!(line.contains("escalating every question"), "{line}");
+        let config = AutoAnswerConfig::with_thresholds(None, None);
+        let line = project_line_for(config, None).expect("an auto-answer line");
+        assert_eq!(
+            line,
+            "  auto-answer: on (Jev), escalating every question (no threshold)"
+        );
     }
 
     #[test]
     fn status_names_a_non_default_endpoint() {
-        let state = triage_state("1");
-        let config = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
-        let local = triage_line(&state, Some(&config), None, Some("http://127.0.0.1:9"))
-            .expect("a triage line");
+        let config = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.7));
+        let local = project_line_for(config.clone(), Some("http://127.0.0.1:9"))
+            .expect("an auto-answer line");
         assert!(local.contains("via 127.0.0.1"), "{local}");
-        let typesafe = triage_line(&state, Some(&config), None, Some("https://api.typesafe.ai"))
-            .expect("a triage line");
+        let typesafe =
+            project_line_for(config, Some("https://api.typesafe.ai")).expect("an auto-answer line");
         assert!(!typesafe.contains("via"), "{typesafe}");
+    }
+
+    /// The project-level auto-answer line `status` prints for a project
+    /// whose devflow.toml holds `contents` (none when `None`).
+    fn project_line_of(contents: Option<&str>) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        project_auto_answer_line(
+            status_auto_answer_config_to(dir.path(), &mut Vec::new()).as_ref(),
+            None,
+        )
+    }
+
+    /// The status line and the warnings for a project whose devflow.toml
+    /// holds `contents` (none when `None`).
+    fn status_line_and_warnings(contents: Option<&[u8]>) -> (Option<String>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        let mut sink = Vec::new();
+        let status = status_auto_answer_config_to(dir.path(), &mut sink);
+        let line = project_auto_answer_line(status.as_ref(), None);
+        (line, String::from_utf8(sink).expect("warnings are UTF-8"))
+    }
+
+    #[test]
+    fn status_says_auto_answer_is_off_when_devflow_toml_cannot_be_read() {
+        let (line, warnings) = status_line_and_warnings(Some(&[0xff, 0xfe, 0x00]));
+        assert_eq!(
+            line.as_deref(),
+            Some("  auto-answer: off (devflow.toml could not be read)"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("could not be read ("), "{warnings:?}");
+
+        // Control: no devflow.toml, no line and no warning.
+        let (line, warnings) = status_line_and_warnings(None);
+        assert_eq!(line, None);
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn status_says_a_non_table_auto_answer_is_off() {
+        let (line, warnings) = status_line_and_warnings(Some(b"auto_answer = 3\n"));
+        assert_eq!(
+            line.as_deref(),
+            Some("  auto-answer: off (devflow.toml [auto_answer] is not a table)"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("is not a table"), "{warnings:?}");
+    }
+
+    #[test]
+    fn status_names_a_leftover_triage_table() {
+        assert_eq!(
+            project_line_of(Some("[triage]\nenabled = true\n")).as_deref(),
+            Some("  auto-answer: off (devflow.toml [triage] was renamed to [auto_answer])")
+        );
+        // Control: neither table, no line.
+        assert_eq!(project_line_of(Some("capture_retention = 3\n")), None);
+    }
+
+    #[test]
+    fn status_says_an_unparsable_devflow_toml_turns_auto_answer_off() {
+        assert_eq!(
+            project_line_of(Some("[auto_answer\nenabled = true\n")).as_deref(),
+            Some("  auto-answer: off (devflow.toml does not parse)")
+        );
+        // Control: no devflow.toml, no line.
+        assert_eq!(project_line_of(None), None);
+    }
+
+    #[test]
+    fn a_model_mismatch_fallback_line_names_no_model() {
+        let state = auto_answer_state("1700000000");
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
+        let key = (state.phase, state.started_at.clone());
+        let mismatch = fallback_tallies_from(&fallback_event(
+            "1700000000",
+            "model_mismatch",
+            "the response's `model` is not the configured jev-1.14.0",
+        ));
+        let line = auto_answer_line(&state, Some(&config), mismatch.get(&key), None)
+            .expect("a fallback line");
+        assert!(
+            line.contains(
+                "last: model_mismatch (Jev answered with a model other than the configured one)"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("jev-"), "{line}");
+        // Control: any other reason keeps its recorded detail.
+        let timeout =
+            fallback_tallies_from(&fallback_event("1700000000", "timeout", "no reply in 2 s"));
+        let line = auto_answer_line(&state, Some(&config), timeout.get(&key), None)
+            .expect("a fallback line");
+        assert!(line.contains("last: timeout (no reply in 2 s)"), "{line}");
+    }
+
+    /// The proposal id the calibration status fixtures use.
+    const CALIBRATION_ID: &str = "1a2b3c4d5e6f7a8b";
+
+    /// The model the calibration fixtures score with.
+    const CALIBRATION_MODEL: &str = devflow_core::auto_answer::DEFAULT_MODEL;
+
+    /// One label to seed: Jev's accept and top probability for `a`, and the
+    /// operator's answer.
+    struct Seed {
+        accept: f64,
+        top: f64,
+        answer: serde_json::Value,
+    }
+
+    /// A label answered `a` at `accept` / `top`.
+    fn answered_a(accept: f64, top: f64) -> Seed {
+        Seed {
+            accept,
+            top,
+            answer: serde_json::json!({"option_id": "a"}),
+        }
+    }
+
+    /// `count` default labels: accept 0.99 / top 0.99, answered `a`.
+    fn default_seeds(count: usize) -> Vec<Seed> {
+        (0..count).map(|_| answered_a(0.99, 0.99)).collect()
+    }
+
+    /// Append one `question_asked` / `question_answered` pair per seed to
+    /// `root`'s event log: phase-54 `decision` questions scored by
+    /// [`CALIBRATION_MODEL`] with `top_option` `a`, answered by `op`.
+    fn write_seeds(root: &Path, seeds: &[Seed]) {
+        let path = devflow_core::events::events_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let start = text.lines().count();
+        for (n, seed) in seeds.iter().enumerate() {
+            let qid = format!("{:016x}", 0x5eed_0000 + start + n);
+            let ts = 1_000 + 10 * (start + n) as u64;
+            let asked = serde_json::json!({
+                "v": 1, "ts": ts, "phase": 54, "event": "question_asked",
+                "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+                "kind": "decision", "question": "Pick a budget",
+                "options": [{"id": "a", "label": "Thirty seconds"},
+                            {"id": "b", "label": "Sixty seconds"}],
+                "context": null, "recommended": "a", "run_started_at": "100",
+                "auto_answer": {
+                    "outcome": "escalated", "reason": "top_probability_below_threshold",
+                    "pre_check": seed.accept, "top_option": "a",
+                    "top_probability": seed.top, "model": CALIBRATION_MODEL,
+                },
+            });
+            let answered = serde_json::json!({
+                "v": 1, "ts": ts + 1, "phase": 54, "event": "question_answered",
+                "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+                "answer": seed.answer, "policy": "operator_via_gate", "answered_by": "op",
+            });
+            text.push_str(&format!("{asked}\n{answered}\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+    }
+
+    /// A project whose devflow.toml turns auto-answer on with `keys`.
+    fn calibration_project(keys: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("devflow.toml"),
+            format!("[auto_answer]\nenabled = true\naudit_rate = 0\n{keys}\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// One key's `(threshold, answered, agreeing)` in a proposal fixture.
+    type KeyCounts = (f64, usize, usize);
+
+    /// A proposal line for [`CALIBRATION_MODEL`]: `thresholds` when both
+    /// `(threshold, answered, agreeing)` triples are given, else
+    /// `escalate_all`; recorded with no devflow.toml keys.
+    fn proposal_json(
+        id: &str,
+        labels_total: usize,
+        window_labels: usize,
+        pair: Option<(KeyCounts, KeyCounts)>,
+    ) -> serde_json::Value {
+        let counts = |(threshold, answered, agreeing): (f64, usize, usize)| serde_json::json!({"threshold": threshold, "answered": answered, "agreeing": agreeing});
+        let rule = |(threshold, answered, agreeing): (f64, usize, usize)| {
+            serde_json::json!({"choice": "chosen", "threshold": threshold,
+                               "answered": answered, "agreeing": agreeing})
+        };
+        let mut line = serde_json::json!({
+            "v": 1, "record": "proposal", "proposal_id": id, "ts": 1,
+            "model": CALIBRATION_MODEL, "labels_total": labels_total,
+            "window_labels": window_labels, "last_label": "20:q20",
+            "bounded_by": [], "in_force_threshold": 0.92,
+            "in_force_pre_check_threshold": 0.37,
+            "explicit_threshold": null, "explicit_pre_check_threshold": null,
+        });
+        let fields = match pair {
+            Some((option, pre_check)) => serde_json::json!({
+                "outcome": "thresholds",
+                "pre_check_threshold": pre_check.0, "threshold": option.0,
+                "rule_pre_check": rule(pre_check), "rule_option": rule(option),
+                "proposed_pre_check": counts(pre_check), "proposed_option": counts(option),
+            }),
+            None => serde_json::json!({
+                "outcome": "escalate_all", "pre_check_threshold": null, "threshold": null,
+                "rule_pre_check": {"choice": "none_qualifies"},
+                "rule_option": {"choice": "not_computed"},
+                "proposed_pre_check": null, "proposed_option": null,
+            }),
+        };
+        for (key, value) in fields.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        line
+    }
+
+    /// The operator's approval of `id`.
+    fn approval_json(id: &str) -> serde_json::Value {
+        serde_json::json!({"v": 1, "record": "approval", "proposal_id": id,
+                           "ts": 2, "approved_by": "op"})
+    }
+
+    /// A 0.99 / 0.99 thresholds proposal at `labels_total`, 20 of 20 at each.
+    fn proposal_at_099(labels_total: usize) -> serde_json::Value {
+        proposal_json(
+            CALIBRATION_ID,
+            labels_total,
+            20,
+            Some(((0.99, 20, 20), (0.99, 20, 20))),
+        )
+    }
+
+    /// Write `lines` as `root`'s calibration history.
+    fn write_calibration_history(root: &Path, lines: &[serde_json::Value]) {
+        let path = devflow_core::calibration::calibration_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Append `text` and a newline to the file at `path`, as a short or
+    /// hand-made write would leave it.
+    fn append_raw_line(path: &Path, text: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{text}").unwrap();
+    }
+
+    /// `root`'s status lines about auto-answer: the project-level
+    /// auto-answer line, then the thresholds and calibration lines, as
+    /// `status` computes them from `root`'s files.
+    fn calibration_status_of(root: &Path) -> (String, String, String) {
+        let config = config::auto_answer_config(root);
+        let auto = project_line_for(config.clone(), None).expect("an auto-answer line");
+        let [thresholds, calibration]: [String; 2] = calibration_status_lines(root, &config)
+            .try_into()
+            .expect("two calibration status lines");
+        (auto, thresholds, calibration)
+    }
+
+    /// `root`'s calibration line.
+    fn calibration_line_of(root: &Path) -> String {
+        calibration_status_of(root).2
+    }
+
+    /// `root`'s thresholds line.
+    fn thresholds_line_of(root: &Path) -> String {
+        calibration_status_of(root).1
+    }
+
+    #[test]
+    fn status_names_each_thresholds_source() {
+        let mut config = AutoAnswerConfig::with_thresholds(Some(0.95), Some(0.4));
+        config.threshold_source = devflow_core::auto_answer::ThresholdSource::Explicit;
+        config.pre_check_source = devflow_core::auto_answer::ThresholdSource::Calibrated {
+            proposal_id: CALIBRATION_ID.to_string(),
+        };
+        assert_eq!(
+            thresholds_line(&config),
+            "  auto-answer thresholds: option from devflow.toml, pre-check from calibration \
+             1a2b3c4d5e6f7a8b"
+        );
+        let defaults = AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37));
+        assert_eq!(
+            thresholds_line(&defaults),
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+    }
+
+    #[test]
+    fn status_names_no_threshold_source_for_a_config_error() {
+        let broken = calibration_project("model = 3");
+        let (auto, thresholds, _) = calibration_status_of(broken.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (devflow.toml [auto_answer] has an error)"
+        );
+        assert!(
+            auto.contains("escalating every question (no threshold)"),
+            "{auto}"
+        );
+        let valid = calibration_project("");
+        assert_eq!(
+            thresholds_line_of(valid.path()),
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+    }
+
+    #[test]
+    fn status_names_an_unreadable_history_as_the_reason() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(dir.path())).unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the calibration history is unreadable)"
+        );
+        assert!(
+            calibration.starts_with("  calibration: history unreadable ("),
+            "{calibration}"
+        );
+
+        let explicit = calibration_project("threshold = 0.95");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(explicit.path()))
+            .unwrap();
+        assert_eq!(
+            thresholds_line_of(explicit.path()),
+            "  auto-answer thresholds: option from devflow.toml, pre-check not in force (the \
+             calibration history is unreadable)"
+        );
+    }
+
+    #[test]
+    fn status_shows_an_unreadable_history_line() {
+        let proposal = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.95, 20, 20), (0.40, 20, 20))),
+        );
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), std::slice::from_ref(&proposal));
+        let mut torn = approval_json(CALIBRATION_ID).to_string();
+        torn.pop();
+        append_raw_line(
+            &devflow_core::calibration::calibration_path(dir.path()),
+            &torn,
+        );
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the calibration history is unreadable)"
+        );
+        assert_eq!(
+            calibration,
+            "  calibration: history unreadable (1 unreadable line(s) in \
+             .devflow/calibration.jsonl)"
+        );
+
+        let whole = calibration_project("");
+        write_calibration_history(whole.path(), &[proposal, approval_json(CALIBRATION_ID)]);
+        assert_eq!(
+            thresholds_line_of(whole.path()),
+            "  auto-answer thresholds: option from calibration 1a2b3c4d5e6f7a8b, pre-check \
+             from calibration 1a2b3c4d5e6f7a8b"
+        );
+    }
+
+    #[test]
+    fn status_shows_a_torn_event_line_as_an_unreadable_event_log() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(20));
+        append_raw_line(
+            &devflow_core::events::events_path(dir.path()),
+            r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#,
+        );
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the event log is unreadable)"
+        );
+        assert_eq!(
+            calibration,
+            "  calibration: event log unreadable (1 unreadable line(s) in .devflow/events.jsonl)"
+        );
+
+        let whole = calibration_project("");
+        write_seeds(whole.path(), &default_seeds(20));
+        assert_eq!(
+            calibration_line_of(whole.path()),
+            "  calibration: 20 labels; the next label writes a proposal"
+        );
+    }
+
+    #[test]
+    fn status_names_only_the_failing_key_at_the_lowest_meeting_pre_check() {
+        let dir = calibration_project("");
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.95, 0.85)).collect();
+        seeds.push(Seed {
+            accept: 0.95,
+            top: 0.85,
+            answer: serde_json::json!({"option_id": "b"}),
+        });
+        seeds.extend((0..3).map(|_| Seed {
+            accept: 0.40,
+            top: 0.92,
+            answer: serde_json::json!({"text": "in my own words"}),
+        }));
+        write_seeds(dir.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: no proposal at 23 labels (failing: option): at the lowest allowed \
+             pair, option 0.9 has 0 answered and 0 agreeing, pre-check 0.95 has 20 answered \
+             and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+    }
+
+    #[test]
+    fn status_shows_escalate_all_that_keeps_scoring() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        let (auto, thresholds, _) = calibration_status_of(dir.path());
+        assert_eq!(
+            auto,
+            "  auto-answer: on (Jev), escalating every question and scoring each for calibration"
+        );
+        assert_eq!(
+            thresholds,
+            format!(
+                "  auto-answer thresholds: option from calibration {CALIBRATION_ID} (escalate \
+                 all), pre-check from calibration {CALIBRATION_ID} (escalate all)"
+            )
+        );
+    }
+
+    #[test]
+    fn status_counts_labels_toward_the_first_proposal() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(8));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: 8 of 20 labels"
+        );
+        let empty = calibration_project("");
+        assert_eq!(
+            calibration_line_of(empty.path()),
+            "  calibration: 0 of 20 labels"
+        );
+    }
+
+    #[test]
+    fn status_shows_a_pending_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[proposal_json(
+                CALIBRATION_ID,
+                40,
+                40,
+                Some(((0.91, 30, 29), (0.32, 40, 39))),
+            )],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!(
+                "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.91, \
+                 pre-check 0.32 (option 29 of 30 agree, pre-check 39 of 40 agree; window of 40 \
+                 labels); approve with devflow calibration approve {CALIBRATION_ID}"
+            )
+        );
+        let escalate_all = calibration_project("");
+        write_calibration_history(
+            escalate_all.path(),
+            &[proposal_json(CALIBRATION_ID, 20, 20, None)],
+        );
+        assert_eq!(
+            calibration_line_of(escalate_all.path()),
+            format!(
+                "  calibration: proposal {CALIBRATION_ID} pending: send every question to you \
+                 while Jev keeps scoring (window of 20 labels); approve with devflow calibration \
+                 approve {CALIBRATION_ID}"
+            )
+        );
+    }
+
+    /// Plan 12's control window: 21 labels, held at the lowest allowed pair
+    /// with the option short of 20 answered.
+    fn held_window_seeds() -> Vec<Seed> {
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.99, 0.95)).collect();
+        seeds.push(answered_a(0.99, 0.50));
+        seeds.push(Seed {
+            accept: 0.20,
+            top: 0.50,
+            answer: serde_json::json!({"option_id": "b"}),
+        });
+        seeds
+    }
+
+    /// The held line of [`held_window_seeds`] under the default thresholds.
+    const HELD_LINE: &str = "  calibration: no proposal at 21 labels (failing: option): at the \
+         lowest allowed pair, option 0.9 has 19 answered and 19 agreeing, pre-check 0.32 has 20 \
+         answered and 20 agreeing; the rule needs 20 answered with 95% agreeing";
+
+    #[test]
+    fn status_shows_a_held_window() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &held_window_seeds());
+        assert_eq!(calibration_line_of(dir.path()), HELD_LINE);
+    }
+
+    #[test]
+    fn status_names_the_failing_keys_of_a_held_window() {
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.99, 0.95)).collect();
+        let nineteen = calibration_project("");
+        write_seeds(nineteen.path(), &seeds);
+        seeds.push(answered_a(0.99, 0.50));
+        let twenty = calibration_project("");
+        write_seeds(twenty.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(twenty.path()),
+            "  calibration: no proposal at 20 labels (failing: option): at the lowest allowed \
+             pair, option 0.9 has 19 answered and 19 agreeing, pre-check 0.99 has 20 answered \
+             and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+        assert_eq!(
+            calibration_line_of(nineteen.path()),
+            "  calibration: 19 of 20 labels"
+        );
+
+        let both = calibration_project("pre_check_threshold = 0.4");
+        let mut seeds: Vec<Seed> = (0..20).map(|_| answered_a(0.95, 0.90)).collect();
+        seeds.extend((0..3).map(|_| Seed {
+            accept: 0.40,
+            top: 0.92,
+            answer: serde_json::json!({"text": "in my own words"}),
+        }));
+        write_seeds(both.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(both.path()),
+            "  calibration: no proposal at 23 labels (failing: option, pre-check): at the lowest \
+             allowed pair, option 0.9 has 23 answered and 20 agreeing, pre-check 0.4 has 23 \
+             answered and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+    }
+
+    #[test]
+    fn status_says_the_next_label_writes_a_proposal() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(20));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: 20 labels; the next label writes a proposal"
+        );
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 0 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    /// The pending form of [`proposal_at_099`].
+    fn pending_at_099_line() -> String {
+        format!(
+            "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.99, pre-check \
+             0.99 (option 20 of 20 agree, pre-check 20 of 20 agree; window of 20 labels); \
+             approve with devflow calibration approve {CALIBRATION_ID}"
+        )
+    }
+
+    #[test]
+    fn status_shows_a_pending_proposal_before_the_count_since_it() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(25));
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        assert_eq!(calibration_line_of(dir.path()), pending_at_099_line());
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 5 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_shows_a_held_window_once_twenty_labels_follow_the_last_proposal() {
+        let at = |labels_total: usize| {
+            let dir = calibration_project("");
+            write_seeds(dir.path(), &held_window_seeds());
+            write_calibration_history(
+                dir.path(),
+                &[
+                    proposal_json(
+                        CALIBRATION_ID,
+                        labels_total,
+                        20,
+                        Some(((0.92, 20, 20), (0.37, 20, 20))),
+                    ),
+                    approval_json(CALIBRATION_ID),
+                ],
+            );
+            calibration_line_of(dir.path())
+        };
+        assert_eq!(at(1), HELD_LINE);
+        assert_eq!(
+            at(2),
+            format!("  calibration: 19 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_shows_an_unreadable_event_log_before_a_pending_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        let line = calibration_line_of(dir.path());
+        assert!(
+            line.starts_with("  calibration: event log unreadable ("),
+            "{line}"
+        );
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[proposal_at_099(20)]);
+        write_seeds(control.path(), &default_seeds(25));
+        assert_eq!(calibration_line_of(control.path()), pending_at_099_line());
+    }
+
+    #[test]
+    fn status_counts_never_underflow_after_the_total_shrinks() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(30));
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(40), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 0 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_says_calibration_is_not_computed_on_a_config_error() {
+        let dir = calibration_project("model = 3");
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        write_seeds(dir.path(), &default_seeds(25));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: not computed (devflow.toml [auto_answer] has an error)"
+        );
+    }
+
+    /// Every project the status tests above render, each with its status
+    /// lines' text.
+    fn every_calibration_status() -> Vec<String> {
+        let mut rendered = Vec::new();
+        let mut render = |keys: &str, seeds: Vec<Seed>, history: Vec<serde_json::Value>| {
+            let dir = calibration_project(keys);
+            write_seeds(dir.path(), &seeds);
+            if !history.is_empty() {
+                write_calibration_history(dir.path(), &history);
+            }
+            let (auto, thresholds, calibration) = calibration_status_of(dir.path());
+            rendered.extend([auto, thresholds, calibration]);
+        };
+        render("", default_seeds(8), Vec::new());
+        render("", default_seeds(20), Vec::new());
+        render("", held_window_seeds(), Vec::new());
+        render("", default_seeds(25), vec![proposal_at_099(20)]);
+        render(
+            "",
+            default_seeds(25),
+            vec![proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        render(
+            "",
+            Vec::new(),
+            vec![
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        render("model = 3", default_seeds(25), vec![proposal_at_099(20)]);
+        rendered
+    }
+
+    #[test]
+    fn status_lines_never_name_the_model_version() {
+        let rendered = every_calibration_status();
+        assert_eq!(rendered.len(), 21, "{rendered:#?}");
+        for line in &rendered {
+            assert!(!line.contains(CALIBRATION_MODEL), "{line}");
+        }
+        // Control: the check sees a line that names the model.
+        let planted = format!("  calibration: scored by {CALIBRATION_MODEL}");
+        assert!(planted.contains(CALIBRATION_MODEL));
+    }
+
+    #[test]
+    fn status_does_not_create_the_calibration_file() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let (_, _, calibration) = calibration_status_of(dir.path());
+        assert_eq!(calibration, "  calibration: 0 of 20 labels");
+        assert!(
+            !devflow_core::calibration::calibration_path(dir.path()).exists(),
+            "status created the calibration history"
+        );
+    }
+
+    /// The question Jev answered on its own in the override fixtures.
+    const AUTO_ANSWERED_QUESTION: &str = "q-auto-answered";
+
+    /// A project with `labels` default labels, then one question scored the
+    /// same and answered `a` by `auto:jev`, which is no label.
+    fn override_project(labels: usize) -> tempfile::TempDir {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(labels));
+        let asked = serde_json::json!({
+            "v": 1, "ts": 5_000, "phase": 54, "event": "question_asked",
+            "stage": "plan", "question_id": AUTO_ANSWERED_QUESTION,
+            "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "Thirty seconds"},
+                        {"id": "b", "label": "Sixty seconds"}],
+            "context": null, "recommended": "a", "run_started_at": "100",
+            "auto_answer": {
+                "outcome": "decided", "pre_check": 0.99, "top_option": "a",
+                "top_probability": 0.99, "model": CALIBRATION_MODEL,
+            },
+        });
+        let answered = serde_json::json!({
+            "v": 1, "ts": 5_001, "phase": 54, "event": "question_answered",
+            "stage": "plan", "question_id": AUTO_ANSWERED_QUESTION,
+            "answer": {"option_id": "a"}, "policy": "auto_answer", "answered_by": "auto:jev",
+        });
+        let path = devflow_core::events::events_path(dir.path());
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("{asked}\n{answered}\n"));
+        std::fs::write(&path, text).unwrap();
+        dir
+    }
+
+    /// Every proposal line of `root`'s calibration history.
+    fn proposal_lines(root: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::calibration::calibration_path(root))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["record"] == "proposal")
+            .collect()
+    }
+
+    #[test]
+    fn an_operator_override_can_write_a_proposal() {
+        let dir = override_project(19);
+        override_as_op(dir.path(), AUTO_ANSWERED_QUESTION, &option("b"))
+            .unwrap_or_else(|error| panic!("the override was refused: {error}"));
+        let proposals = proposal_lines(dir.path());
+        assert_eq!(proposals.len(), 1, "{proposals:#?}");
+        let proposal = &proposals[0];
+        assert_eq!(proposal["labels_total"], 20, "{proposal}");
+        assert_eq!(proposal["threshold"], 0.99, "{proposal}");
+        assert_eq!(proposal["pre_check_threshold"], 0.99, "{proposal}");
+        assert_eq!(proposal["bounded_by"], serde_json::json!([]), "{proposal}");
+        assert_eq!(proposal["rule_option"]["answered"], 20, "{proposal}");
+        assert_eq!(proposal["rule_option"]["agreeing"], 19, "{proposal}");
+    }
+
+    #[test]
+    fn a_failed_override_writes_no_proposal() {
+        let dir = override_project(20);
+        let error = ledger_override_report_by(
+            dir.path(),
+            PhaseId::new(54),
+            AUTO_ANSWERED_QUESTION,
+            &option("b"),
+            Ok("op".into()),
+            |_, _, _| Err(std::io::Error::other("the log refused the append")),
+        )
+        .expect_err("an override that was not appended was acknowledged");
+        assert!(
+            error.to_string().contains("the override was not recorded"),
+            "{error}"
+        );
+        assert!(
+            !devflow_core::calibration::calibration_path(dir.path()).exists(),
+            "a refused override wrote {:#?}",
+            proposal_lines(dir.path())
+        );
+
+        let control = override_project(20);
+        override_as_op(control.path(), AUTO_ANSWERED_QUESTION, &option("b"))
+            .unwrap_or_else(|error| panic!("control: the override was refused: {error}"));
+        let proposals = proposal_lines(control.path());
+        assert_eq!(proposals.len(), 1, "{proposals:#?}");
+        assert_eq!(proposals[0]["labels_total"], 21, "{proposals:#?}");
+    }
+
+    /// The second proposal id the approval fixtures use.
+    const LATER_ID: &str = "2b3c4d5e6f7a8b9c";
+
+    /// A 0.99 / 0.99 thresholds proposal `id` at `labels_total`.
+    fn proposal_099(id: &str, labels_total: usize) -> serde_json::Value {
+        proposal_json(id, labels_total, 20, Some(((0.99, 20, 20), (0.99, 20, 20))))
+    }
+
+    /// Every `(proposal_id, approved_by)` an approval appended.
+    type ApprovalCalls = Vec<(String, String)>;
+
+    /// Approve `id` in `root` as `answerer`, through an append that records
+    /// its arguments and writes nothing.
+    fn approve_recording(
+        root: &Path,
+        id: &str,
+        answerer: &str,
+    ) -> (Result<String, CliError>, ApprovalCalls) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = calibration_approve_report_by(root, id, Ok(answerer.into()), |_, id, by| {
+            calls.borrow_mut().push((id.to_string(), by.to_string()));
+            Ok(())
+        });
+        (result, calls.into_inner())
+    }
+
+    /// Approve `id` in `root` as the operator; it must be refused with
+    /// `nothing was written` and `needle`, the append never called. The
+    /// refusal's text.
+    fn approval_refused(root: &Path, id: &str, needle: &str) -> String {
+        let (result, calls) = approve_recording(root, id, "op");
+        let error = result.expect_err("the approval was accepted").to_string();
+        assert!(calls.is_empty(), "a refused approval appended: {calls:?}");
+        assert!(error.contains(needle), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        error
+    }
+
+    /// `proposal_json`'s line recorded with the explicit keys given.
+    fn measured_with(
+        mut line: serde_json::Value,
+        threshold: Option<f64>,
+        pre_check: Option<f64>,
+    ) -> serde_json::Value {
+        line["explicit_threshold"] = serde_json::json!(threshold);
+        line["explicit_pre_check_threshold"] = serde_json::json!(pre_check);
+        line
+    }
+
+    /// Every approval line of `root`'s calibration history.
+    fn approval_lines(root: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::calibration::calibration_path(root))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["record"] == "approval")
+            .collect()
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_malformed_id() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        for id in ["ABCDEF0123456789", "abc", "../../x"] {
+            approval_refused(dir.path(), id, "is not a proposal id");
+        }
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unknown_id() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), "0123456789abcdef", "no proposal");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_superseded_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[proposal_099(CALIBRATION_ID, 20), proposal_099(LATER_ID, 40)],
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            &format!("superseded by proposal {LATER_ID}"),
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_approved_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_099(CALIBRATION_ID, 20),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        approval_refused(dir.path(), CALIBRATION_ID, "is already approved");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_another_models_proposal() {
+        let dir = calibration_project("");
+        let mut line = proposal_099(CALIBRATION_ID, 20);
+        line["model"] = serde_json::json!("jev-0.0.1");
+        write_calibration_history(dir.path(), &[line]);
+        let error = approval_refused(dir.path(), CALIBRATION_ID, "for another model");
+        assert!(!error.contains("jev-0.0.1"), "{error}");
+        assert!(!error.contains(CALIBRATION_MODEL), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unreadable_history() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(dir.path())).unwrap();
+        approval_refused(dir.path(), CALIBRATION_ID, "could not read");
+    }
+
+    #[test]
+    fn a_failed_approval_append_acknowledges_nothing() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let error = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |_, _, _| Err(std::io::Error::other("the history refused the append")),
+        )
+        .expect_err("an approval that was not appended was acknowledged");
+        assert!(error.to_string().contains("was not recorded"), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_says_explicit_thresholds_still_win() {
+        let dir = calibration_project("threshold = 0.95");
+        let line = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.95, 20, 19), (0.35, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[measured_with(line, Some(0.95), None)]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        let report = result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            report.contains("option threshold 0.95 and pre-check 0.35"),
+            "{report}"
+        );
+        assert!(
+            report.contains("option 19 of 20 agree, pre-check 20 of 20 agree at this pair"),
+            "{report}"
+        );
+        assert!(
+            report.contains("devflow.toml sets threshold, which still wins"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn calibration_approve_reports_no_change_when_both_thresholds_are_explicit() {
+        let dir = calibration_project("threshold = 0.95\npre_check_threshold = 0.4");
+        let line = proposal_json(CALIBRATION_ID, 20, 20, None);
+        write_calibration_history(dir.path(), &[measured_with(line, Some(0.95), Some(0.4))]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        let report = result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            report.contains(
+                "devflow.toml sets both thresholds, which still win: nothing changes until you \
+                 remove them"
+            ),
+            "{report}"
+        );
+        assert!(
+            !report.contains("every question now goes to you"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_older_than_the_approved_one() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_099(CALIBRATION_ID, 20),
+                proposal_099(LATER_ID, 40),
+                approval_json(LATER_ID),
+            ],
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            &format!("is older than approved proposal {LATER_ID}"),
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_on_a_config_error() {
+        let dir = calibration_project("model = 3");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), CALIBRATION_ID, "has an error");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_without_an_enabled_auto_answer_table() {
+        let dir = tempfile::tempdir().unwrap();
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), CALIBRATION_ID, "auto-answer is off");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_measured_with_other_thresholds() {
+        let dir = calibration_project("pre_check_threshold = 0.4");
+        let unpinned = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.95, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[unpinned]);
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "measured with other devflow.toml thresholds",
+        );
+
+        let control = calibration_project("pre_check_threshold = 0.4");
+        let pinned = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.4, 20, 20))),
+        );
+        write_calibration_history(control.path(), &[measured_with(pinned, None, Some(0.4))]);
+        let (result, calls) = approve_recording(control.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    /// How long an approval's append waits for a second writer to finish.
+    const OVERLAP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    #[test]
+    fn two_overlapping_approvals_write_one() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut early = None;
+        let mut second = None;
+        let first = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                let root_b = root.to_path_buf();
+                second = Some(std::thread::spawn(move || {
+                    let result = calibration_approve_report_by(
+                        &root_b,
+                        CALIBRATION_ID,
+                        Ok("op".into()),
+                        calibration::append_approval,
+                    )
+                    .map_err(|error| error.to_string());
+                    sender.send(result).unwrap();
+                }));
+                early = receiver.recv_timeout(OVERLAP_WAIT).ok();
+                calibration::append_approval(root, id, by)
+            },
+        );
+        first.unwrap_or_else(|error| panic!("the first approval was refused: {error}"));
+        second.expect("B was spawned").join().unwrap();
+        let approvals = approval_lines(dir.path());
+        assert_eq!(approvals.len(), 1, "{approvals:#?}");
+        let arrived_during_wait = early.is_some();
+        let error = early
+            .unwrap_or_else(|| receiver.recv().expect("B sent its result"))
+            .expect_err("the second approval was accepted");
+        assert!(error.contains("is already approved"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        assert!(!arrived_during_wait, "B ran inside A's check");
+    }
+
+    #[test]
+    fn an_approval_overlapping_a_new_proposal_is_written_before_it() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        write_seeds(dir.path(), &default_seeds(40));
+        let config = config::auto_answer_config(dir.path());
+        let p2 = calibration::prepare_proposal(dir.path(), &config)
+            .unwrap()
+            .expect("P2 is due");
+        let p2_id = p2.proposal_id.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut early = None;
+        let mut writer = None;
+        let approval = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                let root_b = root.to_path_buf();
+                writer = Some(std::thread::spawn(move || {
+                    let result = calibration::commit_proposal(&root_b, &p2)
+                        .map_err(|error| error.to_string());
+                    sender.send(result).unwrap();
+                }));
+                early = receiver.recv_timeout(OVERLAP_WAIT).ok();
+                calibration::append_approval(root, id, by)
+            },
+        );
+        approval.unwrap_or_else(|error| panic!("the approval was refused: {error}"));
+        writer.expect("B was spawned").join().unwrap();
+        let arrived_during_wait = early.is_some();
+        let written = early.unwrap_or_else(|| receiver.recv().expect("B sent its result"));
+        assert_eq!(written, Ok(true));
+        let lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(devflow_core::calibration::calibration_path(dir.path()))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let approval_at = lines
+            .iter()
+            .position(|line| line["record"] == "approval" && line["proposal_id"] == CALIBRATION_ID)
+            .expect("the approval of P1 was written");
+        let p2_at = lines
+            .iter()
+            .position(|line| line["record"] == "proposal" && line["proposal_id"] == p2_id.as_str())
+            .expect("P2 was written");
+        assert!(approval_at < p2_at, "{lines:#?}");
+        assert!(!arrived_during_wait, "P2 was written inside A");
+    }
+
+    #[test]
+    fn calibration_approve_accepts_the_operator() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls, vec![(CALIBRATION_ID.to_string(), "op".to_string())]);
+    }
+
+    #[test]
+    fn calibration_approve_refuses_while_the_history_has_an_unreadable_line() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        append_raw_line(
+            &devflow_core::calibration::calibration_path(dir.path()),
+            r#"{"v":1,"record":"approval","proposal_id":"1a2b"#,
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "1 unreadable line(s) in .devflow/calibration.jsonl",
+        );
+
+        let whole = calibration_project("");
+        write_calibration_history(whole.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, calls) = approve_recording(whole.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    #[test]
+    fn calibration_approve_reports_an_epoch_change_during_the_approval() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let result = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                write_other_model_question(root);
+                devflow_core::calibration::append_approval(root, id, by)
+            },
+        );
+        let error = result
+            .expect_err("an approval overtaken by a model change was reported in force")
+            .to_string();
+        assert!(error.contains("was recorded, but"), "{error}");
+        assert!(error.contains("is not in force"), "{error}");
+        assert!(!error.contains("nothing was written"), "{error}");
+        assert_eq!(approval_lines(dir.path()).len(), 1);
+
+        let steady = calibration_project("");
+        write_calibration_history(steady.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let text = calibration_approve_report_by(
+            steady.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            devflow_core::calibration::append_approval,
+        )
+        .unwrap_or_else(|error| panic!("refused: {error}"));
+        assert!(text.starts_with("approved proposal"), "{text}");
+        assert_eq!(approval_lines(steady.path()).len(), 1);
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_past_the_cap_of_the_thresholds_in_force() {
+        let p1 = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.99, 20, 20), (0.50, 20, 20))),
+        );
+        let p2 = proposal_json(LATER_ID, 40, 20, Some(((0.99, 20, 20), (0.33, 20, 20))));
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[p1.clone(), p2.clone(), approval_json(CALIBRATION_ID)],
+        );
+        approval_refused(
+            dir.path(),
+            LATER_ID,
+            "would loosen the pre-check threshold by more than 0.05",
+        );
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[p1, p2]);
+        let (result, calls) = approve_recording(control.path(), LATER_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    /// A hand-written option 0.88 sits inside the 0.05 cap from 0.92 (0.87),
+    /// so only the 0.90 floor stops it; config would ignore it (DR-9).
+    #[test]
+    fn calibration_approve_refuses_a_proposal_outside_its_floor() {
+        let dir = calibration_project("");
+        let under_floor = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.88, 20, 20), (0.99, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[under_floor]);
+        approval_refused(dir.path(), CALIBRATION_ID, "outside its floor");
+
+        let control = calibration_project("");
+        let at_floor = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.99, 20, 20))),
+        );
+        write_calibration_history(control.path(), &[at_floor]);
+        let (result, calls) = approve_recording(control.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    /// Approve `id` in `root` as the operator while this test holds the
+    /// calibration lock: the approver reads its config before the lock and
+    /// then waits on it, `between` runs, and the lock is released. The
+    /// approval's result and how many appends it made.
+    fn approve_while_locked(
+        root: &Path,
+        id: &str,
+        between: impl FnOnce(&Path),
+    ) -> (Result<String, String>, usize) {
+        let appends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let approver = calibration::with_calibration_lock(root, || {
+            let root_b = root.to_path_buf();
+            let id_b = id.to_string();
+            let appends_b = std::sync::Arc::clone(&appends);
+            let approver = std::thread::spawn(move || {
+                let result =
+                    calibration_approve_report_by(&root_b, &id_b, Ok("op".into()), |r, i, by| {
+                        appends_b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        calibration::append_approval(r, i, by)
+                    })
+                    .map_err(|error| error.to_string());
+                sender.send(result).unwrap();
+            });
+            assert!(
+                receiver.recv_timeout(OVERLAP_WAIT).is_err(),
+                "the approver ran inside the test's lock"
+            );
+            between(root);
+            approver
+        })
+        .unwrap();
+        let result = receiver.recv().expect("the approver sent its result");
+        approver.join().unwrap();
+        (result, appends.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// P1 (pre-check 0.50) is approved while the approver of P2 (pre-check
+    /// 0.33) waits on the lock. Its pre-lock read has nothing approved, so
+    /// 0.37 is in force and 0.33 passes that cap (0.32); under the lock 0.50
+    /// is in force and the cap is 0.45. Unlike the sequential test above,
+    /// this one fails without the re-read under the lock (DR-4, R3-C2).
+    #[test]
+    fn calibration_approve_rechecks_the_cap_against_an_approval_made_while_it_waited() {
+        let history = [
+            proposal_json(
+                CALIBRATION_ID,
+                20,
+                20,
+                Some(((0.99, 20, 20), (0.50, 20, 20))),
+            ),
+            proposal_json(LATER_ID, 40, 20, Some(((0.99, 20, 20), (0.33, 20, 20)))),
+        ];
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &history);
+        let (result, appends) = approve_while_locked(dir.path(), LATER_ID, |root| {
+            calibration::append_approval(root, CALIBRATION_ID, "op").unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("would loosen the pre-check threshold by more than 0.05"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &history);
+        let (result, appends) = approve_while_locked(control.path(), LATER_ID, |_| {});
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(appends, 1);
+    }
+
+    /// devflow.toml gains an `[auto_answer]` error while approve waits on
+    /// the lock: the thresholds in force cannot be resolved again, so the
+    /// approval is refused (DR-3).
+    #[test]
+    fn calibration_approve_refuses_when_devflow_toml_gains_an_error_while_it_waits() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nthreshold = 3\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("could not be resolved again under the calibration lock"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(control.path(), CALIBRATION_ID, |_| {});
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(appends, 1);
+    }
+
+    /// devflow.toml switches to another model while approve waits on the
+    /// lock: the approval is refused (DR-3).
+    #[test]
+    fn calibration_approve_refuses_when_the_model_changes_while_it_waits() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nmodel = \"jev-1.15.0\"\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(error.contains("another model"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+    }
+
+    // --- Calibration across a model change (#386, R1-C2) ---
+
+    /// A model the code defaults were not measured for.
+    const OTHER_MODEL: &str = "jev-1.15.0";
+
+    /// Append one `question_asked` scored by [`OTHER_MODEL`], never
+    /// answered, after `root`'s existing events.
+    fn write_other_model_question(root: &Path) {
+        let path = devflow_core::events::events_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let start = text.lines().count();
+        let qid = format!("{:016x}", 0x0e1d_0000 + start);
+        let asked = serde_json::json!({
+            "v": 1, "ts": 1_000 + 10 * start as u64, "phase": 54,
+            "event": "question_asked", "stage": "plan", "question_id": qid,
+            "gate_id": format!("g-{qid}"), "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "Thirty seconds"},
+                        {"id": "b", "label": "Sixty seconds"}],
+            "context": null, "recommended": "a", "run_started_at": "100",
+            "auto_answer": {
+                "outcome": "escalated", "reason": "unmeasured_model",
+                "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
+                "model": OTHER_MODEL,
+            },
+        });
+        text.push_str(&format!("{asked}\n"));
+        std::fs::write(&path, text).unwrap();
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_from_before_the_model_changed() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        write_other_model_question(dir.path());
+        let error = approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "was made before the model last changed",
+        );
+        assert!(!error.contains("jev-"), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unreadable_event_log() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "could not read .devflow/events.jsonl",
+        );
+    }
+
+    #[test]
+    fn status_says_an_unmeasured_model_has_no_thresholds() {
+        let dir = calibration_project(&format!("model = \"{OTHER_MODEL}\""));
+        let config = config::auto_answer_config(dir.path());
+        assert_eq!(
+            config.shadow_scoring,
+            Some(devflow_core::auto_answer::EscalateReason::UnmeasuredModel)
+        );
+        let (auto, thresholds, _) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: option not measured for this model, pre-check not \
+             measured for this model"
+        );
+        assert_eq!(
+            auto,
+            "  auto-answer: on (Jev), escalating every question and scoring each for calibration"
+        );
+        assert!(!thresholds.contains("jev-"), "{thresholds}");
+        assert!(!auto.contains("jev-"), "{auto}");
+    }
+
+    #[test]
+    fn status_names_an_unreadable_event_log_as_the_reason() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the event log is unreadable)"
+        );
+        assert!(
+            calibration.starts_with("  calibration: event log unreadable ("),
+            "{calibration}"
+        );
+
+        let readable = calibration_project("");
+        let log = devflow_core::events::events_path(readable.path());
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(readable.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+        assert_eq!(calibration, "  calibration: 0 of 20 labels");
+    }
+
+    /// A → B → A: 25 labels, one question scored by another model, then 5
+    /// labels, with proposal P (epoch null, at 20 labels) approved. The
+    /// current epoch holds 5 labels and no proposal; P is of an earlier one.
+    #[test]
+    fn status_counts_since_a_proposal_of_the_current_epoch_only() {
+        let history = [
+            proposal_json(
+                CALIBRATION_ID,
+                20,
+                20,
+                Some(((0.92, 20, 20), (0.37, 20, 20))),
+            ),
+            approval_json(CALIBRATION_ID),
+        ];
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &history);
+        write_seeds(dir.path(), &default_seeds(25));
+        write_other_model_question(dir.path());
+        write_seeds(dir.path(), &default_seeds(5));
+        let line = calibration_line_of(dir.path());
+        assert_eq!(line, "  calibration: 5 of 20 labels");
+        assert!(!line.contains("since proposal"), "{line}");
+
+        // One epoch, 30 labels: P is current and the count runs from it.
+        let one_epoch = calibration_project("");
+        write_calibration_history(one_epoch.path(), &history);
+        write_seeds(one_epoch.path(), &default_seeds(30));
+        assert_eq!(
+            calibration_line_of(one_epoch.path()),
+            format!("  calibration: 10 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
     }
 }

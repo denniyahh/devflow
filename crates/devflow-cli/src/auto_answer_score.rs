@@ -1,4 +1,4 @@
-//! `devflow __triage-score`: measure Jev on the operator's own past answers
+//! `devflow __auto-answer-score`: measure Jev on the operator's own past answers
 //! (D-01, D-04, D-05, D-06, D-07, D-24).
 //!
 //! Every named project is mined, each question is scored leave-one-out with
@@ -16,18 +16,20 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use devflow_core::auto_answer::{self, Precedent};
 use devflow_core::corpus::ScoredEntry;
 use devflow_core::corpus::{self, CorpusEntry, MeasurementReport, MiningReport, ProjectCounts};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::question::{QuestionKind, QuestionSpec};
-use devflow_core::triage::{self, Precedent};
 use serde_json::Value;
 
 use crate::CliError;
-use crate::triage_client::{self, JevEndpoint};
+use crate::auto_answer_client::{self, JevEndpoint};
 
-/// The subdirectory of the data dir the tool writes.
-const TRIAGE_DIR: &str = "triage";
+/// The subdirectory of the data dir the tool writes. It keeps its pre-4.0
+/// name: data scored before the rename to auto-answer lives there, so a later
+/// scoring run finds it (no migration).
+const SCORE_DATA_DIR: &str = "triage";
 
 /// Every mined entry, one JSON object per line.
 const CORPUS_FILE: &str = "corpus.jsonl";
@@ -38,7 +40,7 @@ const SCORES_FILE: &str = "scores.jsonl";
 /// The counts-only report.
 const REPORT_FILE: &str = "report.md";
 
-/// The triage directory's mode: the user's alone.
+/// The score data directory's mode: the user's alone.
 const PRIVATE_DIR_MODE: u32 = 0o700;
 
 /// Each written file's mode: the user's alone.
@@ -90,7 +92,7 @@ impl FromStr for ExcludeArg {
     }
 }
 
-/// What `__triage-score` was asked to measure.
+/// What `__auto-answer-score` was asked to measure.
 #[derive(Debug)]
 pub(crate) struct ScoreArgs {
     pub(crate) projects: Vec<ProjectArg>,
@@ -117,8 +119,8 @@ pub(crate) fn run_score(args: &ScoreArgs) -> Result<(), CliError> {
             (project.name.as_str(), report)
         })
         .collect();
-    let timeout = Duration::from_secs(triage::DEFAULT_TIMEOUT_SECS);
-    let endpoint = triage_client::endpoint_from_env(timeout)
+    let timeout = Duration::from_secs(auto_answer::DEFAULT_TIMEOUT_SECS);
+    let endpoint = auto_answer_client::endpoint_from_env(timeout)
         .map_err(|failure| CliError::Message(format!("refusing to score: {failure}")))?;
     let data = data_dir_from(
         std::env::var_os("DEVFLOW_DATA_DIR"),
@@ -128,7 +130,7 @@ pub(crate) fn run_score(args: &ScoreArgs) -> Result<(), CliError> {
     .ok_or_else(|| {
         CliError::Message("no data dir: set DEVFLOW_DATA_DIR, XDG_DATA_HOME or HOME".to_string())
     })?;
-    let dir = data.join(TRIAGE_DIR);
+    let dir = data.join(SCORE_DATA_DIR);
     private_dir(&dir)?;
     write_corpus(&dir.join(CORPUS_FILE), &mined)?;
     let scores = score_all(&endpoint, &args.model, &mined, &dir.join(SCORES_FILE))?;
@@ -305,14 +307,14 @@ fn score_entry(
     let chosen = corpus::select_precedent_entries(project_entries, &spec, Some(&entry.id));
     let precedent_ids: Vec<String> = chosen.iter().map(|chosen| chosen.id.clone()).collect();
     let precedents: Vec<Precedent> = chosen.iter().map(|chosen| chosen.precedent()).collect();
-    let request = triage::jev_request(&spec, &precedents, model);
-    let body = match triage_client::post_systemone(endpoint, &request) {
+    let request = auto_answer::jev_request(&spec, &precedents, model);
+    let body = match auto_answer_client::post_systemone(endpoint, &request) {
         Ok(body) => body,
         Err(failure) => {
             return ScoredEntry::failed(entry, precedent_ids, failure.fallback_reason().as_str());
         }
     };
-    match triage::parse_jev_response(&body, &spec, model) {
+    match auto_answer::parse_jev_response(&body, &spec, model) {
         Ok(scores) => ScoredEntry::scored(entry, precedent_ids, &scores, input_tokens(&body)),
         Err((reason, _)) => ScoredEntry::failed(entry, precedent_ids, reason.as_str()),
     }
@@ -356,7 +358,7 @@ mod tests {
         let args = |projects: Vec<ProjectArg>, excludes: Vec<ExcludeArg>| ScoreArgs {
             projects,
             excludes,
-            model: triage::DEFAULT_MODEL.to_string(),
+            model: auto_answer::DEFAULT_MODEL.to_string(),
         };
         let message = |result: Result<(), CliError>| match result {
             Err(CliError::Message(message)) => message,

@@ -47,7 +47,7 @@ DevFlow reads this line to decide whether the stage succeeded. Output nothing af
 
 /// The question policy every stage prompt carries (ASK-03, 53-CONTEXT.md D-12):
 /// every question an agent meets goes through the `devflow_ask` tool and is
-/// answered by the operator or by triage on the operator's policy (TRIAGE-01),
+/// answered by the operator or by auto-answer (Jev) on the operator's policy (TRIAGE-01),
 /// and the agent never answers one itself. A macro for the same `concat!`
 /// reason as [`checkpoint_declaration`]; [`ASK_POLICY`] is its one expansion,
 /// and each stage builder places it just before the completion contract.
@@ -69,7 +69,8 @@ of server `devflow`; call the name your tool list shows for that server's `devfl
 Pass the question, every option as `{id, label, description}`, the context the operator \
 needs, `kind` (`decision`, `blocking-human` or `discuss`), and `recommended` if one option \
 is recommended. Wait for the answer and apply exactly that answer. The operator answers, \
-or DevFlow triage answers on the operator's triage policy; the result's `answered_by` says \
+or DevFlow answers for the operator, by a standing answer the operator wrote in devflow.toml \
+or by auto-answer (Jev) on the operator's auto-answer policy; the result's `answered_by` says \
 which, and your final message records it with the answer. Do not choose an option \
 yourself, do not choose by position, and do not stop with a report instead of asking. When \
 a GSD subagent you ran stops at such a point, you ask and pass the answer on. Record the \
@@ -1821,8 +1822,8 @@ mod tests {
     fn missing_answerer_fragments(policy: &str) -> Vec<&'static str> {
         [
             "## Questions go through `devflow_ask`\n",
-            "DevFlow triage",
-            "the operator's triage policy",
+            "auto-answer (Jev)",
+            "a standing answer",
             "`answered_by`",
         ]
         .into_iter()
@@ -1830,7 +1831,7 @@ mod tests {
         .collect()
     }
 
-    /// TRIAGE-01: with triage on, DevFlow answers some questions, so the policy
+    /// TRIAGE-01: with auto-answer on, DevFlow answers some questions, so the policy
     /// says who may answer and that the result's `answered_by` names which.
     #[test]
     fn the_ask_policy_says_who_may_answer() {
@@ -1846,6 +1847,18 @@ mod tests {
             missing_answerer_fragments(&without_answerer).contains(&"`answered_by`"),
             "{without_answerer}"
         );
+    }
+
+    /// D-03 (54.4): the policy names the feature auto-answer (Jev), never
+    /// triage.
+    #[test]
+    fn the_ask_policy_names_no_triage() {
+        let names_triage = |policy: &str| policy.to_lowercase().contains("triage");
+        assert!(!names_triage(ASK_POLICY), "{ASK_POLICY}");
+
+        // Control: the same check finds the old name when it is put back.
+        let renamed_back = ASK_POLICY.replace("auto-answer (Jev)", "triage");
+        assert!(names_triage(&renamed_back), "{renamed_back}");
     }
 
     /// D-14/D-15 (47-CONTEXT.md): the Claude/OpenCode loop-back Code prompt is
