@@ -1596,9 +1596,11 @@ mod tests {
         );
     }
 
-    /// A state written before `triage_off` existed loads with triage on.
+    /// A state without the `auto_answer_off` key loads with auto-answer on, and
+    /// so does one carrying the pre-rename key `triage_off`, which is ignored,
+    /// not migrated. A set flag is saved under `auto_answer_off` only.
     #[test]
-    fn a_state_without_triage_off_loads_as_on() {
+    fn a_state_without_auto_answer_off_loads_as_on() {
         let predating = r#"{
             "stage": "code",
             "phase": 1,
@@ -1608,10 +1610,22 @@ mod tests {
             "project_root": "/repo"
         }"#;
         let loaded: State = serde_json::from_str(predating).unwrap();
-        assert!(!loaded.triage_off);
+        assert!(!loaded.triage_off, "no key loads as on");
+        let old_key = predating.replace(
+            "\"project_root\": \"/repo\"",
+            "\"project_root\": \"/repo\", \"triage_off\": true",
+        );
+        assert!(old_key.contains("\"triage_off\": true"), "{old_key}");
+        let from_old_key: State = serde_json::from_str(&old_key).unwrap();
+        assert!(
+            !from_old_key.triage_off,
+            "the pre-rename key is ignored: {old_key}"
+        );
         let mut off = loaded;
         off.triage_off = true;
         let json = serde_json::to_string(&off).unwrap();
+        assert!(json.contains("\"auto_answer_off\":true"), "{json}");
+        assert!(!json.contains("triage_off"), "{json}");
         let reloaded: State = serde_json::from_str(&json).unwrap();
         assert!(reloaded.triage_off, "a set flag survives a save: {json}");
     }
