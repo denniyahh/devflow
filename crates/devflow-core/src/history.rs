@@ -295,6 +295,9 @@ pub struct Ledger {
     /// Questions an operator-written standing answer (`[[standing_answer]]`
     /// in devflow.toml) decided, D-07 of Phase 54.4.
     pub standing: Vec<LedgerEntry>,
+    /// Questions auto-answer would have decided that the audit draw sent to
+    /// the operator anyway (outcome `audit`, D-18 of Phase 54.4).
+    pub audited: Vec<LedgerEntry>,
     pub escalated: Vec<LedgerEntry>,
 }
 
@@ -363,6 +366,11 @@ pub struct LedgerEntry {
     /// The last override's answer, else `answer`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_answer: Option<serde_json::Value>,
+    /// For an audited question the operator answered: whether the effective
+    /// answer is Jev's pick. Absent otherwise, including an audit an agent
+    /// answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jev_agreed: Option<bool>,
 }
 
 /// An operator's replacement of a triage answer, in log order.
@@ -453,6 +461,7 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
         phase,
         decided,
         standing,
+        audited: Vec::new(),
         escalated,
     }
 }
@@ -480,6 +489,7 @@ fn asked_entry(question_id: String, asked_at: u64, event: &serde_json::Value) ->
         closed: None,
         overrides: Vec::new(),
         effective_answer: None,
+        jev_agreed: None,
     }
 }
 
@@ -1310,6 +1320,134 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// A question auto-answer audited: Jev picked `b` at 0.97, pre-check 0.9.
+    fn audited_asked(ts: u64, question_id: &str) -> serde_json::Value {
+        let mut event = asked(ts, question_id, "Which budget?");
+        event["options"] = serde_json::json!([
+            {"id": "a", "label": "Thirty seconds"},
+            {"id": "b", "label": "Sixty seconds"},
+        ]);
+        event["recommended"] = serde_json::json!("a");
+        event["auto_answer"] = serde_json::json!({
+            "outcome": "audit", "pre_check": 0.9, "top_option": "b",
+            "top_probability": 0.97, "threshold": 0.92,
+            "pre_check_threshold": 0.37, "model": "jev-test",
+            "audit_draw": 0.04, "audit_rate": 0.1,
+        });
+        event
+    }
+
+    /// An answer to `question_id` with option `option` by `answered_by`.
+    fn answered_by(ts: u64, question_id: &str, option: &str, by: &str) -> serde_json::Value {
+        let mut event = answered(ts, question_id, serde_json::json!({"option_id": option}));
+        event["answered_by"] = serde_json::json!(by);
+        event
+    }
+
+    /// The single entry of the ledger's `audited` section, as JSON.
+    fn only_audited(ledger: &Ledger) -> serde_json::Value {
+        let json = serde_json::to_value(ledger).unwrap();
+        let audited = json["audited"].as_array().cloned().unwrap_or_default();
+        assert_eq!(audited.len(), 1, "{json:#}");
+        audited[0].clone()
+    }
+
+    #[test]
+    fn an_open_audit_hides_jevs_pick_in_the_ledger() {
+        let ledger = ledger_of(&[audited_asked(10, "q-audit")]);
+        assert_eq!(ids(&ledger.audited), ["q-audit"]);
+        assert!(ledger.escalated.is_empty(), "{:?}", ids(&ledger.escalated));
+        let entry = only_audited(&ledger);
+        for key in ["top_option", "top_probability", "pre_check"] {
+            assert!(
+                entry["auto_answer"].get(key).is_none(),
+                "an open audit shows {key}: {entry:#}"
+            );
+        }
+        let text = render_ledger(&ledger);
+        assert!(text.contains("Audited (1)"), "{text}");
+        assert!(
+            text.contains("audit: open, Jev's pick is hidden until you answer"),
+            "{text}"
+        );
+        assert!(!text.contains("0.97"), "{text}");
+    }
+
+    #[test]
+    fn an_answered_audit_shows_the_pick_and_whether_jev_agreed() {
+        let disagreed = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "a", "op"),
+        ]);
+        let text = render_ledger(&disagreed);
+        assert!(text.contains("0.97"), "{text}");
+        assert!(text.contains("audit: Jev disagreed"), "{text}");
+        assert_eq!(only_audited(&disagreed)["jev_agreed"], false);
+
+        let agreed = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "op"),
+        ]);
+        assert!(render_ledger(&agreed).contains("audit: Jev agreed"));
+        assert_eq!(only_audited(&agreed)["jev_agreed"], true);
+
+        let overridden_to_b = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "a", "op"),
+            overridden(12, "q-audit", "b", "a"),
+        ]);
+        assert!(render_ledger(&overridden_to_b).contains("audit: Jev agreed"));
+        assert_eq!(only_audited(&overridden_to_b)["jev_agreed"], true);
+    }
+
+    #[test]
+    fn an_open_audit_hides_jevs_pick_in_history() {
+        let open = render_events(&[audited_asked(10, "q-audit")]);
+        assert!(!open.contains("0.97"), "{open}");
+        assert!(!open.contains(" for b"), "{open}");
+
+        let answered = render_events(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "a", "op"),
+        ]);
+        assert!(answered.contains("0.97"), "{answered}");
+        assert!(answered.contains(" for b"), "{answered}");
+    }
+
+    #[test]
+    fn an_agent_answer_to_an_audit_is_not_scored() {
+        let by_agent = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "agent:helper"),
+        ]);
+        assert_eq!(ids(&by_agent.audited), ["q-audit"]);
+        let entry = only_audited(&by_agent);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+        let text = render_ledger(&by_agent);
+        assert!(
+            text.contains("audit: answered by agent:helper, not scored"),
+            "{text}"
+        );
+        assert!(!text.contains("audit: Jev agreed"), "{text}");
+        assert!(!text.contains("audit: Jev disagreed"), "{text}");
+
+        let then_overridden = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "agent:helper"),
+            overridden(12, "q-audit", "b", "b"),
+        ]);
+        let entry = only_audited(&then_overridden);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+
+        // Control: the same audit answered by the operator is scored.
+        let by_operator = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "op"),
+        ]);
+        assert_eq!(only_audited(&by_operator)["jev_agreed"], true);
+        assert!(render_ledger(&by_operator).contains("audit: Jev agreed"));
     }
 
     #[test]
