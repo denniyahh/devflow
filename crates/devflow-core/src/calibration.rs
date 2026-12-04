@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::auto_answer::{self, AutoAnswerConfig, JevScores};
+use crate::auto_answer::{self, AutoAnswerConfig, JevScores, ThresholdSource};
 use crate::corpus::{self, EventLabel, ScoredEntry, ThresholdChoice};
 use crate::phase_id::PhaseId;
 use crate::{events, liveness, workflow};
@@ -202,7 +202,7 @@ fn label(
 }
 
 /// The thresholds in force when a proposal is made: what Plan 12's
-/// guardrails count from. Plan 09 extends it with the `devflow.toml` keys.
+/// guardrails count from, with the `devflow.toml` keys that pin them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct InForce {
@@ -217,14 +217,23 @@ pub struct InForce {
 }
 
 impl InForce {
-    /// The configuration's two thresholds. The explicit keys stay `None`
-    /// until Plan 09 reads the threshold sources.
+    /// The configuration's two thresholds, and as explicit each one whose
+    /// source is [`ThresholdSource::Explicit`], so a proposal is measured
+    /// with the `devflow.toml` keys pinned (R2-C3).
     pub fn of(config: &AutoAnswerConfig) -> InForce {
+        let explicit = |source: &ThresholdSource, value: Option<f64>| {
+            (*source == ThresholdSource::Explicit)
+                .then_some(value)
+                .flatten()
+        };
         InForce {
             threshold: config.threshold,
             pre_check_threshold: config.pre_check_threshold,
-            explicit_threshold: None,
-            explicit_pre_check_threshold: None,
+            explicit_threshold: explicit(&config.threshold_source, config.threshold),
+            explicit_pre_check_threshold: explicit(
+                &config.pre_check_source,
+                config.pre_check_threshold,
+            ),
         }
     }
 }
@@ -912,7 +921,8 @@ pub fn prepare_proposal(
 
 /// Append `proposal` with `append` unless, under the calibration lock, the
 /// re-read history shows it is no longer [`due`] or already holds a
-/// proposal for its model with the same `last_label` (R1-C5). `Ok(true)`
+/// proposal for its model with the same `last_label` (R1-C5), or it now
+/// sits past the move cap of the thresholds in force (R3-C2). `Ok(true)`
 /// when it was appended.
 pub(crate) fn commit_proposal_with(
     project_root: &Path,
@@ -925,6 +935,15 @@ pub(crate) fn commit_proposal_with(
             existing.model == proposal.model && existing.last_label == proposal.last_label
         });
         if repeated || !due_for(&proposal.model, proposal.labels_total, &history) {
+            return Ok(false);
+        }
+        // A proposal is prepared before this lock, and an approval that lands
+        // in between moves the reference its cap counted from. Resolve the
+        // thresholds in force again here (the caller already printed the
+        // warnings) and refuse one that now loosens past the cap; the next
+        // label prepares a proposal against the new values (R3-C2).
+        let now = crate::config::auto_answer_config_to(project_root, &mut std::io::sink());
+        if exceeds_cap(proposal, &InForce::of(&now)).is_some() {
             return Ok(false);
         }
         append(project_root, proposal)?;
