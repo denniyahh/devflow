@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-15-PLAN.md
-last_updated: "2026-12-04T19:04:39.459Z"
+stopped_at: Completed 54.4-16-PLAN.md
+last_updated: "2026-12-04T19:29:03.275Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: 155c939336e8443ce1acd45a2e14ead3ad1fb0ef
+state_head: 12f5d50cdd393eb18fc59cb2752ad419232090a0
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 167
-  completed_plans: 163
+  completed_plans: 164
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 16 of 19
+Plan: 17 of 19
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1184,6 +1184,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-11: a model change starts a calibration epoch after the last question another model scored; window, proposals and approvals are epoch-scoped and approve refuses an earlier epoch's proposal under the lock
 - [Phase 54.4]: 54.4-14: a question's standing rules and auto-answer config come from one parse of devflow.toml (config::question_config)
 - [Phase 54.4]: 54.4-15: standing_answer_skipped docs follow match_rules: for recommendation_differs, rules lists only the rules whose recommended option differs
+- [Phase 54.4]: An unreadable event line is an error for the calibration epoch and window; config clears the free keys with UNAVAILABLE_EVENT_LOG (DR-5)
+- [Phase 54.4]: A held window reports the lowest allowed pair whose pre-check meets the rule; Held stays the outcome (DR-6)
 
 ## Roadmap Evolution
 
@@ -1456,11 +1458,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P11 | 37min | 3 tasks | 7 files |
 | Phase 54.4 P14 | 45min | 3 tasks | 5 files |
 | Phase 54.4 P15 | 13min | 3 tasks | 4 files |
+| Phase 54.4 P16 | 22min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-04T19:04:35.244Z
-**Stopped at:** Completed 54.4-15-PLAN.md
+**Last session:** 2026-12-04T19:28:59.164Z
+**Stopped at:** Completed 54.4-16-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
