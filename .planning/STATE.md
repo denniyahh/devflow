@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-04-PLAN.md
-last_updated: "2026-12-04T11:24:25.949Z"
+stopped_at: Completed 54.4-05-PLAN.md
+last_updated: "2026-12-04T11:49:12.084Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: c599a690391dc6142d714daa1c7f37364dc3e5a8
+state_head: 2cf3c394416c420c70037fea4359fd4aac11bec1
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 152
+  completed_plans: 153
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 5 of 13
+Plan: 6 of 13
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1166,6 +1166,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-02: --no-triage renamed to --no-auto-answer with no alias; run state key auto_answer_off (Rust field triage_off until Plan 03), old triage_off key ignored
 - [Phase 54.4]: devflow-core triage API renamed to auto-answer in one breaking commit, no aliases (D-03); semver-checks 7 major failures all mapped to the #380 rename table
 - [Phase 54.4]: 54.4-04: the no-triage scan strips allowed substrings before checking, so an allowlisted phrase cannot hide a second use on the same line
+- [Phase 54.4]: 54.4-05: standing answers run before auto-answer and independent of it; a recommended rule whose option is not the agent's recommendation sends the question to the operator, never to Jev (#379)
 
 ## Roadmap Evolution
 
@@ -1427,11 +1428,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P02 | 75min | 3 tasks | 17 files |
 | Phase 54.4 P03 | 25min | 2 tasks | 19 files |
 | Phase 54.4 P04 | 18min | 3 tasks | 11 files |
+| Phase 54.4 P05 | 22min | 3 tasks | 16 files |
 
 ## Session
 
-**Last session:** 2026-12-04T11:24:22.516Z
-**Stopped at:** Completed 54.4-04-PLAN.md
+**Last session:** 2026-12-04T11:49:08.097Z
+**Stopped at:** Completed 54.4-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

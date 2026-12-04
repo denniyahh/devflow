@@ -660,7 +660,7 @@ Plans:
 **Goal:** Decision triage is renamed auto-answer (#380), operator standing rules answer matching agent questions without a gate (#379), and auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
 **Requirements**: in this order: #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #379 (standing answers, operator 2026-11-30); #386 (continual calibration with an audit sample, operator 2026-12-01). To settle in discuss (operator 2026-12-01): whether an answer given by a standing rule counts as an operator decision when Jev recalibrates. Before this phase starts (operator 2026-12-02): #305 and #292 land on a fix branch
 **Depends on:** Phase 54.3
-**Plans:** 4/13 plans executed
+**Plans:** 5/13 plans executed
 
 Plans:
 **Wave 1**
@@ -676,7 +676,7 @@ Plans:
 - [x] 54.4-04-PLAN.md — #380: hidden `__auto-answer-score` command, source-scan test for the old name, CLI modules, private names and test files renamed
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 54.4-05-PLAN.md — #379: `[[standing_answer]]` rules answer matching questions before auto-answer, a differing recommendation goes to the operator, fail-safe matching, `rule:<name>` answerer, invalid rules warned on `devflow status`
+- [x] 54.4-05-PLAN.md — #379: `[[standing_answer]]` rules answer matching questions before auto-answer, a differing recommendation goes to the operator, fail-safe matching, `rule:<name>` answerer, invalid rules warned on `devflow status`
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 54.4-06-PLAN.md — #379: standing answers in ledger/history, never labels, forged `rule:` refused, docs, this repo's research-first rule
@@ -908,7 +908,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
 | 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
-| 54.4. Continual Jev calibration | 4/13 | In Progress | - |
+| 54.4. Continual Jev calibration | 5/13 | In Progress | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 
