@@ -55,6 +55,7 @@ pub mod agent;
 pub mod agent_result;
 pub mod agents;
 pub mod auto_answer;
+pub mod calibration;
 pub mod canary;
 pub mod config;
 pub mod corpus;
