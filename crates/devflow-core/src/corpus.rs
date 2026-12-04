@@ -1623,10 +1623,15 @@ mod tests {
     fn only_operator_answers_are_labels() {
         let (_dir, root) = project();
         let mut events = Vec::new();
-        for (index, by) in ["op", "agent:claude", "triage:jev", "auto:jev", "unknown"]
-            .iter()
-            .enumerate()
-        {
+        let answerers = [
+            "op",
+            "agent:claude",
+            "triage:jev",
+            "auto:jev",
+            "rule:research-first",
+            "unknown",
+        ];
+        for (index, by) in answerers.iter().enumerate() {
             let qid = format!("q{index}");
             let ts = 10 * index as u64;
             events.push(asked(&qid, json!(54), "decision", "Pick a budget", ts));
@@ -1643,7 +1648,8 @@ mod tests {
         let report = mine_project(&root, "p", &[]);
         assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
         assert_eq!(report.entries[0].id, "events:q0");
-        assert_eq!(report.excluded.non_operator, 4);
+        // Every answerer but the one operator, `op`, is non-operator.
+        assert_eq!(report.excluded.non_operator, answerers.len() - 1);
         assert_eq!(report.excluded.unanswered, 0);
     }
 
@@ -1739,6 +1745,29 @@ mod tests {
                 overridden("q1", json!(54), json!({"option_id": "b"}), "op", 3),
                 asked("q2", json!(54), "decision", "Pick a budget", 4),
                 answered("q2", json!(54), json!({"option_id": "a"}), "triage:jev", 5),
+                overridden("q2", json!(54), json!({"option_id": "b"}), "agent:pi", 6),
+            ]),
+        );
+
+        let report = mine_project(&root, "p", &[]);
+        assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
+        assert_eq!(report.entries[0].id, "events:q1");
+        assert_eq!(report.entries[0].answer, option("b"));
+        assert_eq!(report.excluded.non_operator, 1);
+    }
+
+    #[test]
+    fn a_rule_answer_overridden_by_the_operator_is_a_label() {
+        let (_dir, root) = project();
+        let rule = "rule:research-first";
+        write_events(
+            &root,
+            &lines(&[
+                asked("q1", json!(54), "decision", "Research before planning?", 1),
+                answered("q1", json!(54), json!({"option_id": "a"}), rule, 2),
+                overridden("q1", json!(54), json!({"option_id": "b"}), "op", 3),
+                asked("q2", json!(54), "decision", "Research before planning?", 4),
+                answered("q2", json!(54), json!({"option_id": "a"}), rule, 5),
                 overridden("q2", json!(54), json!({"option_id": "b"}), "agent:pi", 6),
             ]),
         );

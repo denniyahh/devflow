@@ -10832,6 +10832,25 @@ mod tests {
         registration.finish();
     }
 
+    /// #379: no shell verb may record an answer as a standing answer's.
+    #[test]
+    fn answerer_from_refuses_a_rule_marker() {
+        let refused = answerer_from(Some("rule:research-first".into()), Some("op".into()))
+            .expect_err("a rule marker is refused")
+            .to_string();
+        assert!(
+            refused.contains(
+                "only an operator-written standing answer in devflow.toml records a rule answer"
+            ),
+            "{refused}"
+        );
+        assert!(refused.contains("nothing was written"), "{refused}");
+        assert_eq!(
+            answerer_from(Some("agent:pi".into()), Some("op".into())).unwrap(),
+            "agent:pi"
+        );
+    }
+
     #[test]
     fn an_empty_answerer_marker_is_refused() {
         let err = answerer_from(Some("".into()), Some("op".into()))
