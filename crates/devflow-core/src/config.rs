@@ -1715,6 +1715,40 @@ mod tests {
         assert_eq!(control_warnings, "");
     }
 
+    #[test]
+    fn audit_rate_defaults_to_a_tenth() {
+        for (table, expected) in [
+            ("", 0.1),
+            ("audit_rate = 0\n", 0.0),
+            ("audit_rate = 1\n", 1.0),
+            ("audit_rate = 0.25\n", 0.25),
+        ] {
+            let (config, warnings) =
+                triage_for(Some(&format!("[auto_answer]\nenabled = true\n{table}")));
+            assert_eq!(config.audit_rate, expected, "{table:?}");
+            assert_eq!(warnings, "", "{table:?} must not warn");
+        }
+    }
+
+    #[test]
+    fn an_invalid_audit_rate_audits_every_question() {
+        for value in ["1.5", "-0.1", "\"x\"", "nan"] {
+            let (config, warnings) = triage_for(Some(&format!(
+                "[auto_answer]\nenabled = true\naudit_rate = {value}\n"
+            )));
+            assert_eq!(config.audit_rate, 1.0, "{value} must audit every question");
+            assert_eq!(warnings.lines().count(), 1, "{value}: {warnings:?}");
+            assert!(
+                warnings.starts_with("warning: devflow.toml [auto_answer] audit_rate = "),
+                "{value}: {warnings:?}"
+            );
+            assert!(
+                warnings.ends_with(" is not a probability in [0, 1]; auditing every question\n"),
+                "{value}: {warnings:?}"
+            );
+        }
+    }
+
     /// The rules `contents` (no devflow.toml for `None`) holds, and the warnings.
     fn rules_for(contents: Option<&str>) -> (Vec<StandingAnswer>, String) {
         let dir = tempfile::tempdir().unwrap();
