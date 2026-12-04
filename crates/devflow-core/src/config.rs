@@ -761,7 +761,7 @@ fn apply_calibration(
             return;
         }
     };
-    let Some(proposal) = calibration::approved(&history, &config.model) else {
+    let Some(proposal) = calibration::approved(&history, &config.model, None) else {
         return;
     };
     // An approval applies only beside the devflow.toml keys it was measured
@@ -2525,5 +2525,101 @@ recommended = "research"
             config.shadow_scoring,
             Some(EscalateReason::CalibratedEscalateAll)
         );
+    }
+
+    // --- Calibration epochs (#386, R1-C2) ---
+
+    /// A `question_asked` event scored by `model`.
+    fn scored_question(qid: &str, ts: u64, model: &str) -> Value {
+        json!({
+            "v": 1, "ts": ts, "phase": 54, "event": "question_asked",
+            "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+            "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "a"}, {"id": "b", "label": "b"}],
+            "auto_answer": {"outcome": "escalated", "reason": "top_probability_below_threshold",
+                            "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
+                            "model": model},
+        })
+    }
+
+    /// [`resolved_with`] whose event log holds `events`, or is a directory
+    /// when `events` is `None`.
+    fn resolved_with_events(
+        toml: &str,
+        history: &[Value],
+        events: Option<&[Value]>,
+    ) -> (AutoAnswerConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let text: String = history.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(crate::calibration::calibration_path(dir.path()), text).unwrap();
+        let log = crate::events::events_path(dir.path());
+        match events {
+            Some(events) => {
+                let text: String = events.iter().map(|event| format!("{event}\n")).collect();
+                std::fs::write(log, text).unwrap();
+            }
+            None => std::fs::create_dir_all(log).unwrap(),
+        }
+        let mut sink = Vec::new();
+        let config = auto_answer_config_to(dir.path(), &mut sink);
+        (config, String::from_utf8(sink).unwrap())
+    }
+
+    #[test]
+    fn an_unreadable_event_log_names_no_threshold_source() {
+        let approved = [default_model_line(0.35, 0.90), approval_line()];
+        let (config, warnings) = resolved_with_events(&enabled_with(""), &approved, None);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(
+            warnings.contains("could not read .devflow/events.jsonl"),
+            "{warnings}"
+        );
+        let unavailable = ThresholdSource::Unavailable {
+            reason: "the event log is unreadable",
+        };
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert_eq!(config.shadow_scoring, None);
+
+        let (config, _) =
+            resolved_with_events(&enabled_with("threshold = 0.95\n"), &approved, None);
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, unavailable);
+
+        // A readable log with no other model's question applies the approval.
+        let (config, _) = resolved_with_events(
+            &enabled_with(""),
+            &approved,
+            Some(&[scored_question("q1", 1, crate::auto_answer::DEFAULT_MODEL)]),
+        );
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+    }
+
+    #[test]
+    fn switching_models_back_revives_no_approval() {
+        let approved = [default_model_line(0.35, 0.90), approval_line()];
+        let default_model = scored_question("q1", 1, crate::auto_answer::DEFAULT_MODEL);
+        let other_model = scored_question("q2", 11, UNMEASURED_MODEL);
+
+        let (config, _) = resolved_with_events(
+            &enabled_with(""),
+            &approved,
+            Some(&[default_model.clone(), other_model]),
+        );
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+        assert_eq!(config.threshold, crate::auto_answer::DEFAULT_THRESHOLD);
+
+        // Without the other model's question the approval is in force.
+        let (config, _) =
+            resolved_with_events(&enabled_with(""), &approved, Some(&[default_model]));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
     }
 }

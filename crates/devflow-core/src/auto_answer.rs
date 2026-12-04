@@ -112,6 +112,11 @@ pub const UNAVAILABLE_CONFIG_ERROR: &str = "devflow.toml [auto_answer] has an er
 /// read, so which calibration was approved is unknown. Status prints it.
 pub const UNAVAILABLE_HISTORY: &str = "the calibration history is unreadable";
 
+/// Why a threshold key has no value: the event log could not be read, so
+/// the model's calibration epoch, and with it which approval may apply, is
+/// unknown. Status prints it.
+pub const UNAVAILABLE_EVENT_LOG: &str = "the event log is unreadable";
+
 /// Where a threshold in force came from (D-17): an explicit `devflow.toml`
 /// key wins, else the latest approved calibration for the model, else the
 /// code default when the model is [`DEFAULT_MODEL`], else no value.

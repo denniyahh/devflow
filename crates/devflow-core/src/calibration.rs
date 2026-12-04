@@ -92,6 +92,9 @@ pub struct Window {
     /// `"{ts}:{question_id}"` of the newest label, if any: what a proposal
     /// records so a second writer of the same window is refused.
     pub last_label: Option<String>,
+    /// The calibration epoch the labels belong to: [`current_epoch`] of the
+    /// model when the window was read.
+    pub epoch: Option<String>,
 }
 
 /// Jev's scores in a `question_asked` event's auto-answer object, when they
@@ -169,6 +172,7 @@ pub fn window(project_root: &Path, config: &AutoAnswerConfig) -> std::io::Result
         labels_total,
         labels,
         last_label,
+        epoch: None,
     })
 }
 
@@ -393,6 +397,10 @@ pub struct Proposal {
     /// when the key was not set.
     #[serde(default)]
     pub explicit_pre_check_threshold: Option<f64>,
+    /// The calibration epoch of the window it was made from (see
+    /// [`current_epoch`]); null for the model's first epoch.
+    #[serde(default)]
+    pub epoch: Option<String>,
 }
 
 impl Proposal {
@@ -727,6 +735,7 @@ fn build_proposal(
         in_force_pre_check_threshold: in_force.pre_check_threshold,
         explicit_threshold: in_force.explicit_threshold,
         explicit_pre_check_threshold: in_force.explicit_pre_check_threshold,
+        epoch: window.epoch.clone(),
     }
 }
 
@@ -871,11 +880,24 @@ fn due_for(model: &str, labels_total: usize, history: &CalibrationHistory) -> bo
     if labels_total < TRIGGER_LABELS {
         return false;
     }
-    latest_proposal(history, model)
+    latest_proposal(history, model, None)
         .is_none_or(|last| labels_total.saturating_sub(last.labels_total) >= TRIGGER_LABELS)
 }
 
-fn latest_proposal<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&'a Proposal> {
+/// Stand-in: the calibration epoch of `model` (RED scaffolding).
+pub fn current_epoch(project_root: &Path, model: &str) -> std::io::Result<Option<String>> {
+    let _ = (project_root, model);
+    Ok(None)
+}
+
+/// The latest proposal for `model` in `epoch` (RED scaffolding: the epoch
+/// is not yet compared).
+pub fn latest_proposal<'a>(
+    history: &'a CalibrationHistory,
+    model: &str,
+    epoch: Option<&str>,
+) -> Option<&'a Proposal> {
+    let _ = epoch;
     history
         .proposals
         .iter()
@@ -885,8 +907,12 @@ fn latest_proposal<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&
 
 /// The model's latest proposal, unless an approval names it: a later
 /// proposal supersedes an earlier one, so only one is ever pending.
-pub fn pending<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&'a Proposal> {
-    latest_proposal(history, model).filter(|proposal| {
+pub fn pending<'a>(
+    history: &'a CalibrationHistory,
+    model: &str,
+    epoch: Option<&str>,
+) -> Option<&'a Proposal> {
+    latest_proposal(history, model, epoch).filter(|proposal| {
         !history
             .approvals
             .iter()
@@ -895,7 +921,12 @@ pub fn pending<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&'a P
 }
 
 /// The proposal named by the latest approval whose proposal is for `model`.
-pub fn approved<'a>(history: &'a CalibrationHistory, model: &str) -> Option<&'a Proposal> {
+pub fn approved<'a>(
+    history: &'a CalibrationHistory,
+    model: &str,
+    epoch: Option<&str>,
+) -> Option<&'a Proposal> {
+    let _ = epoch;
     history.approvals.iter().rev().find_map(|approval| {
         history.proposals.iter().find(|proposal| {
             proposal.proposal_id == approval.proposal_id && proposal.model == model
@@ -1485,6 +1516,7 @@ mod tests {
             in_force_pre_check_threshold: Some(0.37),
             explicit_threshold: None,
             explicit_pre_check_threshold: None,
+            epoch: None,
         }
     }
 
@@ -1510,6 +1542,7 @@ mod tests {
             labels_total,
             labels: Vec::new(),
             last_label: None,
+            epoch: None,
         }
     }
 
@@ -1604,25 +1637,25 @@ mod tests {
         ];
         let unapproved = history_of(proposals.clone(), Vec::new());
         assert_eq!(
-            pending(&unapproved, MODEL).map(|p| p.proposal_id.as_str()),
+            pending(&unapproved, MODEL, None).map(|p| p.proposal_id.as_str()),
             Some(SECOND_ID)
         );
-        assert_eq!(approved(&unapproved, MODEL), None);
+        assert_eq!(approved(&unapproved, MODEL, None), None);
 
         let later_approved = history_of(proposals.clone(), vec![approval_of(SECOND_ID)]);
         assert_eq!(
-            approved(&later_approved, MODEL).map(|p| p.proposal_id.as_str()),
+            approved(&later_approved, MODEL, None).map(|p| p.proposal_id.as_str()),
             Some(SECOND_ID)
         );
-        assert_eq!(pending(&later_approved, MODEL), None);
+        assert_eq!(pending(&later_approved, MODEL, None), None);
 
         let earlier_approved = history_of(proposals, vec![approval_of(FIRST_ID)]);
         assert_eq!(
-            approved(&earlier_approved, MODEL).map(|p| p.proposal_id.as_str()),
+            approved(&earlier_approved, MODEL, None).map(|p| p.proposal_id.as_str()),
             Some(FIRST_ID)
         );
         assert_eq!(
-            pending(&earlier_approved, MODEL).map(|p| p.proposal_id.as_str()),
+            pending(&earlier_approved, MODEL, None).map(|p| p.proposal_id.as_str()),
             Some(SECOND_ID)
         );
     }
@@ -2363,5 +2396,161 @@ mod tests {
         write_config(&measured, "");
         let config = crate::config::auto_answer_config(&measured);
         assert_eq!(prepare_proposal(&measured, &config).unwrap(), None);
+    }
+
+    // --- Calibration epochs (#386, R1-C2) ---
+
+    /// `count` questions from `first`, scored by `model` at 0.99/0.99 for
+    /// `a` and answered `a` by the operator.
+    fn agreeing_labels_by(model: &str, first: usize, count: usize) -> Vec<Value> {
+        (first..first + count)
+            .flat_map(|n| {
+                let qid = format!("q{n}");
+                let ts = 10 * n as u64 + 1;
+                [
+                    asked_with(&qid, ts, "auto_answer", scores(0.99, 0.99, model)),
+                    answered(&qid, ts + 1, option_a(), "op"),
+                ]
+            })
+            .collect()
+    }
+
+    /// Auto-answer on with the default thresholds for `model`.
+    fn config_for(model: &str) -> AutoAnswerConfig {
+        AutoAnswerConfig {
+            model: model.to_string(),
+            ..config()
+        }
+    }
+
+    #[test]
+    fn one_model_has_one_epoch() {
+        let (_dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 5));
+
+        assert_eq!(current_epoch(&root, MODEL).unwrap(), None);
+    }
+
+    /// 25 labels scored by A, then 3 scored by B.
+    #[test]
+    fn a_model_change_starts_a_new_epoch() {
+        let (_dir, root) = project();
+        let mut events = agreeing_labels_by(MODEL, 0, 25);
+        events.extend(agreeing_labels_by(UNMEASURED_MODEL, 25, 3));
+        write_events(&root, &events);
+
+        assert_eq!(
+            current_epoch(&root, UNMEASURED_MODEL).unwrap().as_deref(),
+            Some("241:q24")
+        );
+        let window_b = window(&root, &config_for(UNMEASURED_MODEL)).unwrap();
+        assert_eq!(window_b.labels.len(), 3);
+        assert_eq!(window_b.labels_total, 3);
+        assert_eq!(window_b.epoch.as_deref(), Some("241:q24"));
+        assert!(!due(&window_b, &CalibrationHistory::default()));
+
+        // For A, the boundary is B's last question and its window is empty.
+        assert_eq!(
+            current_epoch(&root, MODEL).unwrap().as_deref(),
+            Some("271:q27")
+        );
+        let window_a = window(&root, &config()).unwrap();
+        assert_eq!(window_a.labels_total, 0, "{:?}", label_ids(&window_a));
+    }
+
+    #[test]
+    fn a_question_asked_before_the_change_is_not_a_label_after_it() {
+        let first = [
+            asked_with("q1", 1, "auto_answer", scores(0.99, 0.99, MODEL)),
+            answered("q1", 2, option_a(), "agent:pi"),
+        ];
+        let other_model = asked_with(
+            "q2",
+            11,
+            "auto_answer",
+            scores(0.99, 0.99, UNMEASURED_MODEL),
+        );
+        let override_q1 = overridden("q1", 21, option_b(), "op");
+
+        let mut events = first.to_vec();
+        events.extend([other_model, override_q1.clone()]);
+        let window = window_of(&events, &config());
+        assert!(
+            !label_ids(&window).contains(&"events:q1"),
+            "{:?}",
+            label_ids(&window)
+        );
+
+        // Without the other model's question, the override is A's label.
+        let mut events = first.to_vec();
+        events.push(override_q1);
+        let window = window_of(&events, &config());
+        assert_eq!(label_ids(&window), vec!["events:q1"]);
+    }
+
+    /// Write `proposals` to `root`'s calibration history.
+    fn write_proposals(root: &Path, proposals: &[Proposal]) {
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let text: String = proposals
+            .iter()
+            .map(|proposal| format!("{}\n", proposal_line(proposal).unwrap()))
+            .collect();
+        std::fs::write(calibration_path(root), text).unwrap();
+    }
+
+    #[test]
+    fn the_first_proposal_of_an_epoch_is_due_at_its_twentieth_label() {
+        let (_dir, root) = project();
+        write_proposals(&root, &[proposal_at(MODEL, 200, FIRST_ID)]);
+        let other_model = asked_with("q0", 1, "auto_answer", scores(0.99, 0.99, UNMEASURED_MODEL));
+        let mut events = vec![other_model];
+        events.extend(agreeing_labels_by(MODEL, 1, 19));
+        write_events(&root, &events);
+
+        assert_eq!(record_if_due(&root, &config()).unwrap(), None);
+        assert_eq!(history_lines(&root).len(), 1);
+
+        events.extend(agreeing_labels_by(MODEL, 20, 1));
+        write_events(&root, &events);
+        let proposal = record_if_due(&root, &config()).unwrap();
+        let proposal = proposal.expect("the 20th label of the epoch writes a proposal");
+        assert_eq!(proposal.epoch.as_deref(), Some("1:q0"));
+        assert_eq!(proposal.labels_total, 20);
+        let lines = history_lines(&root);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["epoch"], "1:q0", "{}", lines[1]);
+    }
+
+    #[test]
+    fn a_proposal_from_an_earlier_epoch_is_not_pending() {
+        let (_dir, root) = project();
+        let mut events = agreeing_labels_by(MODEL, 0, 1);
+        events.extend(agreeing_labels_by(UNMEASURED_MODEL, 1, 1));
+        events.extend(agreeing_labels_by(MODEL, 2, 1));
+        write_events(&root, &events);
+        let current = current_epoch(&root, MODEL).unwrap();
+        let earlier = proposal_at(MODEL, 20, FIRST_ID);
+
+        let unapproved = history_of(vec![earlier.clone()], Vec::new());
+        assert_eq!(pending(&unapproved, MODEL, current.as_deref()), None);
+        let approved_earlier = history_of(vec![earlier], vec![approval_of(FIRST_ID)]);
+        assert_eq!(approved(&approved_earlier, MODEL, current.as_deref()), None);
+
+        // In its own epoch the same proposal is pending, then approved.
+        assert!(pending(&unapproved, MODEL, None).is_some());
+        assert!(approved(&approved_earlier, MODEL, None).is_some());
+    }
+
+    #[test]
+    fn an_unreadable_event_log_has_no_epoch() {
+        let (_dir, root) = project();
+        std::fs::create_dir_all(root.join(".devflow").join("events.jsonl")).unwrap();
+        assert!(current_epoch(&root, auto_answer::DEFAULT_MODEL).is_err());
+
+        let (_empty_dir, empty) = project();
+        assert_eq!(
+            current_epoch(&empty, auto_answer::DEFAULT_MODEL).unwrap(),
+            None
+        );
     }
 }
