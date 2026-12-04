@@ -20787,4 +20787,375 @@ mod tests {
         assert_eq!(proposals.len(), 1, "{proposals:#?}");
         assert_eq!(proposals[0]["labels_total"], 21, "{proposals:#?}");
     }
+
+    /// The second proposal id the approval fixtures use.
+    const LATER_ID: &str = "2b3c4d5e6f7a8b9c";
+
+    /// A 0.99 / 0.99 thresholds proposal `id` at `labels_total`.
+    fn proposal_099(id: &str, labels_total: usize) -> serde_json::Value {
+        proposal_json(id, labels_total, 20, Some(((0.99, 20, 20), (0.99, 20, 20))))
+    }
+
+    /// Every `(proposal_id, approved_by)` an approval appended.
+    type ApprovalCalls = Vec<(String, String)>;
+
+    /// Approve `id` in `root` as `answerer`, through an append that records
+    /// its arguments and writes nothing.
+    fn approve_recording(
+        root: &Path,
+        id: &str,
+        answerer: &str,
+    ) -> (Result<String, CliError>, ApprovalCalls) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = calibration_approve_report_by(root, id, Ok(answerer.into()), |_, id, by| {
+            calls.borrow_mut().push((id.to_string(), by.to_string()));
+            Ok(())
+        });
+        (result, calls.into_inner())
+    }
+
+    /// Approve `id` in `root` as the operator; it must be refused with
+    /// `nothing was written` and `needle`, the append never called. The
+    /// refusal's text.
+    fn approval_refused(root: &Path, id: &str, needle: &str) -> String {
+        let (result, calls) = approve_recording(root, id, "op");
+        let error = result.expect_err("the approval was accepted").to_string();
+        assert!(calls.is_empty(), "a refused approval appended: {calls:?}");
+        assert!(error.contains(needle), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        error
+    }
+
+    /// `proposal_json`'s line recorded with the explicit keys given.
+    fn measured_with(
+        mut line: serde_json::Value,
+        threshold: Option<f64>,
+        pre_check: Option<f64>,
+    ) -> serde_json::Value {
+        line["explicit_threshold"] = serde_json::json!(threshold);
+        line["explicit_pre_check_threshold"] = serde_json::json!(pre_check);
+        line
+    }
+
+    /// Every approval line of `root`'s calibration history.
+    fn approval_lines(root: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::calibration::calibration_path(root))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["record"] == "approval")
+            .collect()
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_malformed_id() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        for id in ["ABCDEF0123456789", "abc", "../../x"] {
+            approval_refused(dir.path(), id, "is not a proposal id");
+        }
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unknown_id() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), "0123456789abcdef", "no proposal");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_superseded_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[proposal_099(CALIBRATION_ID, 20), proposal_099(LATER_ID, 40)],
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            &format!("superseded by proposal {LATER_ID}"),
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_approved_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_099(CALIBRATION_ID, 20),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        approval_refused(dir.path(), CALIBRATION_ID, "is already approved");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_another_models_proposal() {
+        let dir = calibration_project("");
+        let mut line = proposal_099(CALIBRATION_ID, 20);
+        line["model"] = serde_json::json!("jev-0.0.1");
+        write_calibration_history(dir.path(), &[line]);
+        let error = approval_refused(dir.path(), CALIBRATION_ID, "for another model");
+        assert!(!error.contains("jev-0.0.1"), "{error}");
+        assert!(!error.contains(CALIBRATION_MODEL), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unreadable_history() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(dir.path())).unwrap();
+        approval_refused(dir.path(), CALIBRATION_ID, "could not read");
+    }
+
+    #[test]
+    fn a_failed_approval_append_acknowledges_nothing() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let error = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |_, _, _| Err(std::io::Error::other("the history refused the append")),
+        )
+        .expect_err("an approval that was not appended was acknowledged");
+        assert!(error.to_string().contains("was not recorded"), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_says_explicit_thresholds_still_win() {
+        let dir = calibration_project("threshold = 0.95");
+        let line = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.95, 20, 19), (0.35, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[measured_with(line, Some(0.95), None)]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        let report = result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            report.contains("option threshold 0.95 and pre-check 0.35"),
+            "{report}"
+        );
+        assert!(
+            report.contains("option 19 of 20 agree, pre-check 20 of 20 agree at this pair"),
+            "{report}"
+        );
+        assert!(
+            report.contains("devflow.toml sets threshold, which still wins"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn calibration_approve_reports_no_change_when_both_thresholds_are_explicit() {
+        let dir = calibration_project("threshold = 0.95\npre_check_threshold = 0.4");
+        let line = proposal_json(CALIBRATION_ID, 20, 20, None);
+        write_calibration_history(dir.path(), &[measured_with(line, Some(0.95), Some(0.4))]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        let report = result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            report.contains(
+                "devflow.toml sets both thresholds, which still win: nothing changes until you \
+                 remove them"
+            ),
+            "{report}"
+        );
+        assert!(
+            !report.contains("every question now goes to you"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_older_than_the_approved_one() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_099(CALIBRATION_ID, 20),
+                proposal_099(LATER_ID, 40),
+                approval_json(LATER_ID),
+            ],
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            &format!("is older than approved proposal {LATER_ID}"),
+        );
+    }
+
+    #[test]
+    fn calibration_approve_refuses_on_a_config_error() {
+        let dir = calibration_project("model = 3");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), CALIBRATION_ID, "has an error");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_without_an_enabled_auto_answer_table() {
+        let dir = tempfile::tempdir().unwrap();
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        approval_refused(dir.path(), CALIBRATION_ID, "auto-answer is off");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_measured_with_other_thresholds() {
+        let dir = calibration_project("pre_check_threshold = 0.4");
+        let unpinned = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.95, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[unpinned]);
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "measured with other devflow.toml thresholds",
+        );
+
+        let control = calibration_project("pre_check_threshold = 0.4");
+        let pinned = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.4, 20, 20))),
+        );
+        write_calibration_history(control.path(), &[measured_with(pinned, None, Some(0.4))]);
+        let (result, calls) = approve_recording(control.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    /// How long an approval's append waits for a second writer to finish.
+    const OVERLAP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    #[test]
+    fn two_overlapping_approvals_write_one() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut arrived_during_wait = None;
+        let mut second = None;
+        let first = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                let root_b = root.to_path_buf();
+                second = Some(std::thread::spawn(move || {
+                    let result = calibration_approve_report_by(
+                        &root_b,
+                        CALIBRATION_ID,
+                        Ok("op".into()),
+                        calibration::append_approval,
+                    )
+                    .map_err(|error| error.to_string());
+                    sender.send(result).unwrap();
+                }));
+                arrived_during_wait = Some(receiver.recv_timeout(OVERLAP_WAIT).is_ok());
+                calibration::append_approval(root, id, by)
+            },
+        );
+        first.unwrap_or_else(|error| panic!("the first approval was refused: {error}"));
+        assert_eq!(arrived_during_wait, Some(false), "B ran inside A's check");
+        second.expect("B was spawned").join().unwrap();
+        let error = receiver
+            .recv()
+            .expect("B sent its result")
+            .expect_err("the second approval was accepted");
+        assert!(error.contains("is already approved"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        let approvals = approval_lines(dir.path());
+        assert_eq!(approvals.len(), 1, "{approvals:#?}");
+    }
+
+    #[test]
+    fn an_approval_overlapping_a_new_proposal_is_written_before_it() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        write_seeds(dir.path(), &default_seeds(40));
+        let config = config::auto_answer_config(dir.path());
+        let p2 = calibration::prepare_proposal(dir.path(), &config)
+            .unwrap()
+            .expect("P2 is due");
+        let p2_id = p2.proposal_id.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut arrived_during_wait = None;
+        let mut writer = None;
+        let approval = calibration_approve_report_by(
+            dir.path(),
+            CALIBRATION_ID,
+            Ok("op".into()),
+            |root, id, by| {
+                let root_b = root.to_path_buf();
+                writer = Some(std::thread::spawn(move || {
+                    let result = calibration::commit_proposal(&root_b, &p2)
+                        .map_err(|error| error.to_string());
+                    sender.send(result).unwrap();
+                }));
+                arrived_during_wait = Some(receiver.recv_timeout(OVERLAP_WAIT).is_ok());
+                calibration::append_approval(root, id, by)
+            },
+        );
+        approval.unwrap_or_else(|error| panic!("the approval was refused: {error}"));
+        assert_eq!(arrived_during_wait, Some(false), "P2 was written inside A");
+        writer.expect("B was spawned").join().unwrap();
+        assert_eq!(receiver.recv().expect("B sent its result"), Ok(true));
+        let lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(devflow_core::calibration::calibration_path(dir.path()))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let approval_at = lines
+            .iter()
+            .position(|line| line["record"] == "approval" && line["proposal_id"] == CALIBRATION_ID)
+            .expect("the approval of P1 was written");
+        let p2_at = lines
+            .iter()
+            .position(|line| line["record"] == "proposal" && line["proposal_id"] == p2_id.as_str())
+            .expect("P2 was written");
+        assert!(approval_at < p2_at, "{lines:#?}");
+    }
+
+    #[test]
+    fn calibration_approve_accepts_the_operator() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls, vec![(CALIBRATION_ID.to_string(), "op".to_string())]);
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_past_the_cap_of_the_thresholds_in_force() {
+        let p1 = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.99, 20, 20), (0.50, 20, 20))),
+        );
+        let p2 = proposal_json(LATER_ID, 40, 20, Some(((0.99, 20, 20), (0.33, 20, 20))));
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[p1.clone(), p2.clone(), approval_json(CALIBRATION_ID)],
+        );
+        approval_refused(
+            dir.path(),
+            LATER_ID,
+            "would loosen the pre-check threshold by more than 0.05",
+        );
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[p1, p2]);
+        let (result, calls) = approve_recording(control.path(), LATER_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
 }
