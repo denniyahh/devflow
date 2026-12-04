@@ -1105,9 +1105,15 @@ pub(crate) fn commit_proposal_with(
         // in between moves the reference its cap counted from. Resolve the
         // thresholds in force again here (the caller already printed the
         // warnings) and refuse one that now loosens past the cap; the next
-        // label prepares a proposal against the new values (R3-C2).
-        let now = crate::config::auto_answer_config_to(project_root, &mut std::io::sink());
-        if exceeds_cap(proposal, &InForce::of(&now)).is_some() {
+        // label prepares a proposal against the new values (R3-C2). A config
+        // that cannot be resolved again writes nothing (DR-3).
+        let now = in_force_now(project_root, &proposal.model).map_err(|reason| {
+            std::io::Error::other(format!(
+                "the thresholds in force could not be resolved again under the calibration \
+                 lock ({reason})"
+            ))
+        })?;
+        if exceeds_cap(proposal, &now).is_some() {
             return Ok(false);
         }
         append(project_root, proposal)?;
@@ -1174,6 +1180,29 @@ pub fn append_approval(
         .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
 }
 
+/// The thresholds in force for `model` resolved again from `project_root`'s
+/// files, as the checks under the calibration lock need them (R3-C2). The
+/// caller printed the warnings on its first read, so they go to a sink.
+/// `Err` names why the result cannot be trusted: a [`skip_reason`] (which
+/// covers a `devflow.toml` that cannot be read or parsed), a `devflow.toml`
+/// that now configures another model, or a threshold source that is
+/// [`ThresholdSource::Unavailable`] (DR-3).
+pub fn in_force_now(project_root: &Path, model: &str) -> Result<InForce, &'static str> {
+    let now = crate::config::auto_answer_config_to(project_root, &mut std::io::sink());
+    if let Some(reason) = skip_reason(&now) {
+        return Err(reason);
+    }
+    if now.model != model {
+        return Err("devflow.toml now configures another model");
+    }
+    for source in [&now.threshold_source, &now.pre_check_source] {
+        if let ThresholdSource::Unavailable { reason } = source {
+            return Err(reason);
+        }
+    }
+    Ok(InForce::of(&now))
+}
+
 /// Why calibration does not run under `config`, or `None` when it runs:
 /// auto-answer is off, or a `devflow.toml` value forced escalate-all
 /// (R1-C7). The one place that decides whether calibration runs.
@@ -1220,9 +1249,12 @@ mod tests {
 
     const MODEL: &str = "jev-1.14.0";
 
+    /// A project whose devflow.toml is the table [`config`] describes, so the
+    /// re-read under the calibration lock resolves the same thresholds.
     fn project() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
         let root = dir.path().to_path_buf();
+        std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
         (dir, root)
     }
 
