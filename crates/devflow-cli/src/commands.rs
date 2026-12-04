@@ -21388,6 +21388,33 @@ mod tests {
         assert_eq!(calls.len(), 1, "{calls:?}");
     }
 
+    /// A hand-written option 0.88 sits inside the 0.05 cap from 0.92 (0.87),
+    /// so only the 0.90 floor stops it; config would ignore it (DR-9).
+    #[test]
+    fn calibration_approve_refuses_a_proposal_outside_its_floor() {
+        let dir = calibration_project("");
+        let under_floor = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.88, 20, 20), (0.99, 20, 20))),
+        );
+        write_calibration_history(dir.path(), &[under_floor]);
+        approval_refused(dir.path(), CALIBRATION_ID, "outside its floor");
+
+        let control = calibration_project("");
+        let at_floor = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.90, 20, 20), (0.99, 20, 20))),
+        );
+        write_calibration_history(control.path(), &[at_floor]);
+        let (result, calls) = approve_recording(control.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
     /// Approve `id` in `root` as the operator while this test holds the
     /// calibration lock: the approver reads its config before the lock and
     /// then waits on it, `between` runs, and the lock is released. The
