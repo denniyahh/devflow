@@ -1614,6 +1614,32 @@ mod tests {
     }
 
     #[test]
+    fn a_question_asked_twice_is_mined_once() {
+        let (_dir, root) = project();
+        let mut rule_answer_ask = asked("q1", json!(54), "decision", "Pick a budget", 1);
+        rule_answer_ask["standing_answer"] = json!({"name": "research-first", "option_id": "a"});
+        rule_answer_ask.as_object_mut().unwrap().remove("gate_id");
+        write_events(
+            &root,
+            &lines(&[
+                rule_answer_ask,
+                asked("q1", json!(54), "decision", "Pick a budget", 2),
+                answered("q1", json!(54), json!({"option_id": "a"}), "op", 3),
+                asked("q2", json!(54), "decision", "Pick a policy", 4),
+                answered("q2", json!(54), json!({"option_id": "b"}), "op", 5),
+            ]),
+        );
+
+        let report = mine_project(&root, "p", &[]);
+        let ids: Vec<&str> = report
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["events:q1", "events:q2"]);
+    }
+
+    #[test]
     fn normalize_question_folds_case_punctuation_and_spacing() {
         assert_eq!(
             normalize_question("  Keep IT,   simple?! "),
