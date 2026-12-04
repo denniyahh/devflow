@@ -1019,8 +1019,9 @@ pub fn standing_answers(project_root: &Path) -> Vec<StandingAnswer> {
 }
 
 /// [`standing_answers`], writing its warning lines to `err`. A missing or
-/// unparsable devflow.toml gives no rules; the auto-answer reader warns about
-/// it. Each entry is checked on its own, so one bad entry cannot hide
+/// unparsable devflow.toml gives no rules silently (the auto-answer reader
+/// names a parse error); one that exists but cannot be read gives no rules
+/// and a warning. Each entry is checked on its own, so one bad entry cannot hide
 /// another; an invalid entry, and every entry sharing a duplicated name, is
 /// skipped with a warning and never answers (D-10).
 pub fn standing_answers_to(
@@ -1032,8 +1033,16 @@ pub fn standing_answers_to(
 
 /// [`standing_answers_to`] over an already read `devflow.toml`.
 fn standing_answers_in(file: &DevflowToml, err: &mut dyn std::io::Write) -> Vec<StandingAnswer> {
-    let DevflowToml::Parsed(table) = file else {
-        return Vec::new();
+    let table = match file {
+        DevflowToml::Parsed(table) => table,
+        DevflowToml::Unreadable(error) => {
+            config_warning(
+                err,
+                &format!("could not be read ({error}); no standing answers apply"),
+            );
+            return Vec::new();
+        }
+        DevflowToml::Missing | DevflowToml::Unparsable(_) => return Vec::new(),
     };
     let entries = match table.get("standing_answer") {
         None => return Vec::new(),

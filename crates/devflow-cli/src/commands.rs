@@ -3709,6 +3709,10 @@ enum StatusAutoAnswer {
     RenamedTable,
     /// devflow.toml exists but does not parse.
     Unparsable,
+    /// devflow.toml exists but cannot be read as UTF-8 text.
+    Unreadable,
+    /// devflow.toml's `auto_answer` key is not a table.
+    NotATable,
 }
 
 impl StatusAutoAnswer {
@@ -3716,26 +3720,43 @@ impl StatusAutoAnswer {
     fn config(&self) -> Option<&AutoAnswerConfig> {
         match self {
             StatusAutoAnswer::Configured(config) => Some(config),
-            StatusAutoAnswer::RenamedTable | StatusAutoAnswer::Unparsable => None,
+            StatusAutoAnswer::RenamedTable
+            | StatusAutoAnswer::Unparsable
+            | StatusAutoAnswer::Unreadable
+            | StatusAutoAnswer::NotATable => None,
         }
     }
 }
 
 /// The project's auto-answer configuration for `status`; `None` when
-/// devflow.toml is missing or unreadable or has neither an `[auto_answer]`
-/// nor a leftover `[triage]` table, so a project that never configured
-/// auto-answer gets no auto-answer line. Every form but `None` goes through
-/// the config reader, whose warning reaches stderr.
+/// devflow.toml is missing or has neither an `auto_answer` nor a leftover
+/// `[triage]` table, so a project that never configured auto-answer gets no
+/// auto-answer line. A file that exists but cannot be read, and an
+/// `auto_answer` that is not a table, get their own forms (DR-8). Every form
+/// but `None` goes through the config reader, whose warning reaches `err`.
 fn status_auto_answer_config_to(
     project_root: &Path,
     err: &mut dyn std::io::Write,
 ) -> Option<StatusAutoAnswer> {
-    let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
+    let contents = match std::fs::read_to_string(project_root.join("devflow.toml")) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            config::auto_answer_config_to(project_root, err);
+            return Some(StatusAutoAnswer::Unreadable);
+        }
+    };
     let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
         config::auto_answer_config_to(project_root, err);
         return Some(StatusAutoAnswer::Unparsable);
     };
-    if table.contains_key("auto_answer") {
+    if table
+        .get("auto_answer")
+        .is_some_and(|value| !value.is_table())
+    {
+        config::auto_answer_config_to(project_root, err);
+        Some(StatusAutoAnswer::NotATable)
+    } else if table.contains_key("auto_answer") {
         Some(StatusAutoAnswer::Configured(config::auto_answer_config_to(
             project_root,
             err,
@@ -3768,7 +3789,8 @@ fn via_host(base_url: Option<&str>) -> String {
 /// configuration; otherwise whether it is on (Jev and its thresholds, never
 /// the model id, D-06), escalating everything, off in devflow.toml, off
 /// because only a leftover `[triage]` table is there, or off because
-/// devflow.toml does not parse.
+/// devflow.toml does not parse, cannot be read, or holds an `auto_answer`
+/// that is not a table (DR-8).
 fn project_auto_answer_line(
     status: Option<&StatusAutoAnswer>,
     base_url: Option<&str>,
@@ -3776,6 +3798,12 @@ fn project_auto_answer_line(
     let via = via_host(base_url);
     let line = match status? {
         StatusAutoAnswer::Unparsable => "  auto-answer: off (devflow.toml does not parse)".into(),
+        StatusAutoAnswer::Unreadable => {
+            "  auto-answer: off (devflow.toml could not be read)".into()
+        }
+        StatusAutoAnswer::NotATable => {
+            "  auto-answer: off (devflow.toml [auto_answer] is not a table)".into()
+        }
         StatusAutoAnswer::RenamedTable => {
             format!(
                 "  auto-answer: off (devflow.toml {})",
