@@ -3677,7 +3677,7 @@ fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackT
     for event in contents
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == events::TRIAGE_FALLBACK)
+        .filter(events::is_auto_answer_fallback)
     {
         let (Some(phase), Some(run)) = (
             PhaseId::from_json(event.get("phase")),
@@ -4222,8 +4222,9 @@ fn answerer() -> Result<String, CliError> {
 /// Who is answering a gate. With no marker it is the operator: `user` when it
 /// is non-empty, else `devflow-cli`. A marker must be `agent:<name>` (`<name>`
 /// 1-32 of `[a-z0-9_-]`, starting alphanumeric) and is returned unchanged;
-/// every other marker is refused, before anything is written. `triage:*` is
-/// refused on its own terms: only DevFlow's triage records a triage answer.
+/// every other marker is refused, before anything is written. `auto:*` (and
+/// the recorded `triage:*`) is refused on its own terms: only DevFlow's
+/// auto-answer records an auto-answer.
 fn answerer_from(
     marker: Option<std::ffi::OsString>,
     user: Option<String>,
@@ -4234,10 +4235,12 @@ fn answerer_from(
             .unwrap_or_else(|| "devflow-cli".into()));
     };
     let value = marker.to_string_lossy();
-    if value.starts_with("triage:") {
+    if value.starts_with("auto:")
+        || value.starts_with(devflow_core::question::LEGACY_ANSWERER_PREFIX)
+    {
         return Err(CliError::Message(format!(
-            "{ANSWERED_BY_ENV}={value:?} is refused: only DevFlow's triage records a triage answer, \
-             and no shell verb may claim one; nothing was written"
+            "{ANSWERED_BY_ENV}={value:?} is refused: only DevFlow's auto-answer records an \
+             auto-answer, and no shell verb may claim one; nothing was written"
         )));
     }
     if value.strip_prefix("agent:").is_some_and(is_agent_name) {
@@ -7953,7 +7956,7 @@ mod tests {
         assert!(decided.contains("Decided (1)"), "{text}");
         assert!(decided.contains("q-decided"), "{text}");
         assert!(decided.contains("option keep"), "{text}");
-        assert!(decided.contains("triage:jev"), "{text}");
+        assert!(decided.contains("auto:jev"), "{text}");
         assert!(!decided.contains("q-escalated"), "{text}");
         assert!(escalated.contains("q-escalated"), "{text}");
         assert!(

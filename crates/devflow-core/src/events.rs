@@ -296,6 +296,39 @@ pub const AUTO_ANSWER_KEY: &str = "auto_answer";
 /// carries response-body text or the API key: an HTTP failure is
 /// `HTTP <code> <fixed reason>`.
 pub const TRIAGE_FALLBACK: &str = "auto_answer_fallback";
+/// The [`AUTO_ANSWER_KEY`] object a binary before the auto-answer rename
+/// recorded on `question_asked`. Read only, to fold event logs that binary
+/// wrote; never written.
+pub const LEGACY_AUTO_ANSWER_KEY: &str = "triage";
+/// The [`TRIAGE_FALLBACK`] event name a binary before the auto-answer rename
+/// wrote. Read only, to fold event logs that binary wrote; never written.
+pub const LEGACY_AUTO_ANSWER_FALLBACK: &str = "triage_fallback";
+/// The `policy` a binary before the auto-answer rename recorded for an
+/// auto-answer ([`ANSWERING_POLICY_TRIAGE`] today). Read only, to fold event
+/// logs that binary wrote; never written.
+pub const LEGACY_ANSWERING_POLICY: &str = "triage";
+
+/// The object auto-answer scored for a `question_asked` event: the
+/// [`AUTO_ANSWER_KEY`] object, else the [`LEGACY_AUTO_ANSWER_KEY`] one. A
+/// value that is not an object counts as absent.
+#[must_use]
+pub fn auto_answer_object(event: &serde_json::Value) -> Option<&serde_json::Value> {
+    [AUTO_ANSWER_KEY, LEGACY_AUTO_ANSWER_KEY]
+        .iter()
+        .find_map(|key| event.get(*key).filter(|object| object.is_object()))
+}
+
+/// Whether `event` is an auto-answer fallback, under its current
+/// ([`TRIAGE_FALLBACK`]) or its recorded ([`LEGACY_AUTO_ANSWER_FALLBACK`])
+/// name.
+#[must_use]
+pub fn is_auto_answer_fallback(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("event").and_then(|kind| kind.as_str()),
+        Some(TRIAGE_FALLBACK | LEGACY_AUTO_ANSWER_FALLBACK)
+    )
+}
+
 /// The operator replaced an answer auto-answer gave. Fields: `question_id`,
 /// `override_id` (a fresh [`crate::question::new_question_id`]), `answer`,
 /// `was` (the auto-answer it replaces), `overridden_by`, `run_started_at`.
@@ -307,11 +340,13 @@ pub const OVERRIDES_DELIVERED: &str = "overrides_delivered";
 pub const RUN_DISCARDED: &str = "run_discarded";
 
 /// Render an event as a short human-readable summary ("gate_fired (ship)").
+/// A fallback recorded under its old name is shown by its current one.
 pub fn describe(event: &serde_json::Value) -> String {
-    let kind = event
-        .get("event")
-        .and_then(|e| e.as_str())
-        .unwrap_or("unknown");
+    let kind = match event.get("event").and_then(|e| e.as_str()) {
+        Some(LEGACY_AUTO_ANSWER_FALLBACK) => TRIAGE_FALLBACK,
+        Some(kind) => kind,
+        None => "unknown",
+    };
     let detail = ["to", "stage", "status", "hook", "reason"]
         .iter()
         .find_map(|key| event.get(*key).and_then(|v| v.as_str()));
@@ -712,8 +747,8 @@ mod tests {
         );
         // Control: any other event keeps its recorded name.
         assert_eq!(
-            describe(&serde_json::json!({"event": "gate_fired", "stage": "ship"})),
-            "gate_fired (ship)"
+            describe(&serde_json::json!({"event": "gate_fired", "stage": "validate"})),
+            "gate_fired (validate)"
         );
     }
 

@@ -2,7 +2,7 @@
 
 use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, QuestionChoice, answerer_kind};
-use crate::{agent_result, events, gates};
+use crate::{agent_result, events, gates, question};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -162,8 +162,8 @@ fn question_rows<'a>(
         Some(events::QUESTION_ASKED) => {
             let mut rows = format!("  question {id}: {}\n", text_field(event, "question"));
             rows.push_str(&format!("  options: {}\n", options_line(event)));
-            if let Some(triage) = event.get("triage").filter(|triage| triage.is_object()) {
-                rows.push_str(&format!("  {}\n", triage_line(triage)));
+            if let Some(scored) = events::auto_answer_object(event) {
+                rows.push_str(&format!("  {}\n", triage_line(scored, false)));
             }
             if event.get("recommended").is_none() {
                 rows.push_str(&format!("  recommended: {MISSING_FIELD}\n"));
@@ -181,8 +181,8 @@ fn question_rows<'a>(
         Some(events::QUESTION_ANSWERED) => format!(
             "  answer {id}: {} by {} via {}\n",
             answer_text(event),
-            text_field(event, "answered_by"),
-            text_field(event, "policy")
+            current_answerer(&text_field(event, "answered_by")),
+            current_policy(&text_field(event, "policy"))
         ),
         Some(events::QUESTION_CLOSED) => {
             format!("  closed {id}: {}\n", text_field(event, "reason"))
@@ -195,9 +195,9 @@ fn question_rows<'a>(
                 .map_or(MISSING_FIELD.into(), answer_value_text),
             text_field(event, "overridden_by")
         ),
-        Some(events::TRIAGE_FALLBACK) => {
+        Some(_) if events::is_auto_answer_fallback(event) => {
             format!(
-                "  triage fell back for {id}: {}\n",
+                "  auto-answer fell back for {id}: {}\n",
                 text_field(event, "reason")
             )
         }
@@ -304,8 +304,9 @@ pub struct LedgerEntry {
     pub gate_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_started_at: Option<String>,
-    /// The `triage` object of the question: scores and thresholds in force.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The object auto-answer scored for the question: scores and
+    /// thresholds in force. Serialized as `auto_answer`.
+    #[serde(rename = "auto_answer", skip_serializing_if = "Option::is_none")]
     pub triage: Option<serde_json::Value>,
     /// Why the question went to the operator; absent for a decided one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,7 +430,7 @@ fn asked_entry(question_id: String, asked_at: u64, event: &serde_json::Value) ->
         context: string_field(event, "context"),
         gate_id: string_field(event, "gate_id"),
         run_started_at: string_field(event, "run_started_at"),
-        triage: event.get("triage").filter(|t| t.is_object()).cloned(),
+        triage: events::auto_answer_object(event).cloned(),
         reason: None,
         fallback: None,
         answer: None,
@@ -465,7 +466,7 @@ fn apply_event(
             overridden_by: string_field(event, "overridden_by"),
             at: timestamp,
         }),
-        Some(events::TRIAGE_FALLBACK) => {
+        Some(_) if events::is_auto_answer_fallback(event) => {
             entry.fallback = Some(LedgerFallback {
                 reason: string_field(event, "reason").unwrap_or(MISSING_FIELD.into()),
                 detail: string_field(event, "detail"),
@@ -633,7 +634,7 @@ fn ledger_entry_block(entry: &LedgerEntry) -> String {
         block.push_str(&format!("    reason: {}\n", safe_text(Some(reason))));
     }
     if let Some(triage) = &entry.triage {
-        block.push_str(&format!("    {}\n", triage_line(triage)));
+        block.push_str(&format!("    {}\n", triage_line(triage, true)));
     }
     if let Some(fallback) = &entry.fallback {
         block.push_str(&format!(
@@ -671,8 +672,14 @@ fn ledger_answer_line(entry: &LedgerEntry) -> String {
         (Some(answer), _) => format!(
             "answer: {} by {} via {}",
             answer_value_text(answer),
-            safe_text(entry.answered_by.as_deref()),
-            safe_text(entry.policy.as_deref())
+            safe_text(
+                entry
+                    .answered_by
+                    .as_deref()
+                    .map(current_answerer)
+                    .as_deref()
+            ),
+            safe_text(entry.policy.as_deref().map(current_policy).as_deref())
         ),
         (None, Some(reason)) => format!("answer: none, closed ({})", safe_text(Some(reason))),
         (None, None) => "answer: no answer yet — answer it with devflow gate answer".into(),
@@ -684,8 +691,30 @@ fn answer_value_text(answer: &serde_json::Value) -> String {
     answer_text(&serde_json::json!({ "answer": answer }))
 }
 
-/// `triage: <outcome>, pre-check .., top probability .., model ..`.
-fn triage_line(triage: &serde_json::Value) -> String {
+/// `answered_by` as shown: an auto-answer recorded under the old prefix
+/// reads by its current `auto:` name. The ledger's data keeps what was
+/// recorded.
+fn current_answerer(answered_by: &str) -> String {
+    match answered_by.strip_prefix(question::LEGACY_ANSWERER_PREFIX) {
+        Some(model) => format!("auto:{model}"),
+        None => answered_by.to_string(),
+    }
+}
+
+/// `policy` as shown: an auto-answer policy recorded under the old name
+/// reads by its current one.
+fn current_policy(policy: &str) -> String {
+    if policy == events::LEGACY_ANSWERING_POLICY {
+        events::ANSWERING_POLICY_TRIAGE.to_string()
+    } else {
+        policy.to_string()
+    }
+}
+
+/// `auto-answer: <outcome>, pre-check .., top probability ..[, model ..]`.
+/// `with_model` is the ledger's (D-03 keeps the pinned model there);
+/// history shows no model.
+fn triage_line(triage: &serde_json::Value, with_model: bool) -> String {
     let outcome = text_field(triage, "outcome");
     let head = if outcome == "decided" {
         format!("decided {}", text_field(triage, "top_option"))
@@ -717,10 +746,12 @@ fn triage_line(triage: &serde_json::Value) -> String {
             text_field(triage, "threshold")
         ),
     };
-    format!(
-        "triage: {head}, {pre_check}, {top}, model {}",
-        text_field(triage, "model")
-    )
+    let model = if with_model {
+        format!(", model {}", text_field(triage, "model"))
+    } else {
+        String::new()
+    };
+    format!("auto-answer: {head}, {pre_check}, {top}{model}")
 }
 
 struct CaptureGeneration {
@@ -1286,7 +1317,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("  triage fell back for q-1: timeout"),
+            rendered.contains("  auto-answer fell back for q-1: timeout"),
             "{rendered}"
         );
         assert!(
@@ -1305,7 +1336,7 @@ mod tests {
 
         let triage_row = rendered
             .lines()
-            .find(|line| line.starts_with("  triage: decided keep"))
+            .find(|line| line.starts_with("  auto-answer: decided keep"))
             .unwrap_or_else(|| panic!("no triage row in {rendered}"));
         assert!(triage_row.contains("pre-check 0.93"), "{triage_row}");
         assert!(triage_row.contains("top probability 0.91"), "{triage_row}");
