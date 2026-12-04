@@ -318,6 +318,11 @@ pub struct AskAnswer {
     pub answered_at: String,
 }
 
+/// The `answered_by` prefix of an auto-answer a binary before the auto-answer
+/// rename recorded (`triage:jev`). Read only, to fold event logs that binary
+/// wrote; never written.
+pub const LEGACY_ANSWERER_PREFIX: &str = "triage:";
+
 /// The kind of answerer an `answered_by` / `responded_by` string names (#343,
 /// D-13). Only [`AnswererKind::Operator`] answers count as triage reference
 /// labels.
@@ -328,8 +333,9 @@ pub enum AnswererKind {
     Operator,
     /// An agent answering for the operator, `agent:<name>`.
     Agent,
-    /// DevFlow's own auto-answer, `auto:<model>` (or `triage:<model>` in a
-    /// log written before the rename).
+    /// DevFlow's own auto-answer, `auto:<model>` (or
+    /// [`LEGACY_ANSWERER_PREFIX`]`<model>` in a log written before the
+    /// rename).
     Triage,
     /// Nobody recorded: `unknown`, which `devflow_ask` writes when a response
     /// names no answerer, or a blank string.
@@ -342,7 +348,7 @@ pub enum AnswererKind {
 pub fn answerer_kind(answered_by: &str) -> AnswererKind {
     if answered_by.starts_with("agent:") {
         AnswererKind::Agent
-    } else if answered_by.starts_with("auto:") || answered_by.starts_with("triage:") {
+    } else if answered_by.starts_with("auto:") || answered_by.starts_with(LEGACY_ANSWERER_PREFIX) {
         AnswererKind::Triage
     } else if answered_by.trim().is_empty() || answered_by == "unknown" {
         AnswererKind::Unknown
