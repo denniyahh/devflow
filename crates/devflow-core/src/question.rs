@@ -385,6 +385,7 @@ mod tests {
         for (answered_by, kind) in [
             ("denniyahh", AnswererKind::Operator),
             ("devflow-cli", AnswererKind::Operator),
+            ("op", AnswererKind::Operator),
             ("agent:claude", AnswererKind::Agent),
             ("triage:jev", AnswererKind::Triage),
             ("auto:jev", AnswererKind::Triage),

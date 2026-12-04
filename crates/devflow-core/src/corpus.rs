@@ -1623,7 +1623,7 @@ mod tests {
     fn only_operator_answers_are_labels() {
         let (_dir, root) = project();
         let mut events = Vec::new();
-        for (index, by) in ["op", "agent:claude", "triage:jev", "unknown"]
+        for (index, by) in ["op", "agent:claude", "triage:jev", "auto:jev", "unknown"]
             .iter()
             .enumerate()
         {
@@ -1643,7 +1643,7 @@ mod tests {
         let report = mine_project(&root, "p", &[]);
         assert_eq!(report.entries.len(), 1, "{:?}", report.entries);
         assert_eq!(report.entries[0].id, "events:q0");
-        assert_eq!(report.excluded.non_operator, 3);
+        assert_eq!(report.excluded.non_operator, 4);
         assert_eq!(report.excluded.unanswered, 0);
     }
 
