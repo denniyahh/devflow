@@ -966,19 +966,28 @@ fn append_proposal_line(project_root: &Path, proposal: &Proposal) -> std::io::Re
 /// auto-answer is off, or a `devflow.toml` value forced escalate-all
 /// (R1-C7). The one place that decides whether calibration runs.
 pub fn skip_reason(config: &AutoAnswerConfig) -> Option<&'static str> {
-    let _ = config;
-    None
+    if !config.enabled {
+        Some("auto-answer is off")
+    } else if config.config_error {
+        Some("devflow.toml [auto_answer] has an error (see its warning)")
+    } else {
+        None
+    }
 }
 
 /// Append the window's proposal when one is [`due`]. Returns the proposal
 /// only when this call appended it. Due-ness is checked before any write
 /// and the lock is taken only when there is a proposal to write, so a
 /// project below [`TRIGGER_LABELS`] labels gets no `.devflow/` entry. An
-/// unreadable event log or history is returned as an error.
+/// unreadable event log or history is returned as an error. Under a
+/// [`skip_reason`] it returns `Ok(None)` before reading any file.
 pub fn record_if_due(
     project_root: &Path,
     config: &AutoAnswerConfig,
 ) -> std::io::Result<Option<Proposal>> {
+    if skip_reason(config).is_some() {
+        return Ok(None);
+    }
     let window = window(project_root, config)?;
     if !due(&window, &read_history(project_root)?) {
         return Ok(None);
