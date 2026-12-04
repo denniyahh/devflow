@@ -558,3 +558,91 @@ fn status_warns_about_an_invalid_standing_answer() {
     assert!(status.success(), "{stderr}");
     assert!(!stderr.contains("[[standing_answer]]"), "{stderr}");
 }
+
+/// A fixture whose research-first rule has answered the research question,
+/// and the question's id.
+fn rule_answered_fixture() -> (AskFixture, String) {
+    let fixture = rules_fixture(RESEARCH_FIRST);
+    let mut client = client_with(&fixture, AskOverrides::default());
+    ask_research(&mut client, CALL_ID, Some("research"));
+    assert_rule_answered(&reply(&client, CALL_ID));
+    let asked = fixture.events_named("question_asked");
+    let question_id = asked[0]["question_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no question_id: {asked:#?}"))
+        .to_string();
+    (fixture, question_id)
+}
+
+/// `devflow <args>` in `fixture` as the operator: stdout, and the exit
+/// status with stderr when it failed.
+fn devflow_as_operator(fixture: &AskFixture, args: &[&str]) -> String {
+    let output = fixture
+        .devflow()
+        .args(args)
+        .env_remove("DEVFLOW_ANSWERED_BY")
+        .output()
+        .expect("run devflow");
+    assert!(
+        output.status.success(),
+        "devflow {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn a_rule_answer_is_listed_as_a_standing_answer_in_the_ledger() {
+    let (fixture, _question_id) = rule_answered_fixture();
+    let phase = fixture.phase().to_string();
+    let root = fixture.root().display().to_string();
+
+    let text = devflow_as_operator(&fixture, &["ledger", &phase, &root]);
+    assert!(text.contains("Standing answers (1)"), "{text}");
+    assert!(
+        text.contains("answer: option research by rule:research-first via standing_answer"),
+        "{text}"
+    );
+    assert!(text.contains("Decided (0)"), "{text}");
+    assert!(text.contains("Escalated (0)"), "{text}");
+
+    let json = devflow_as_operator(&fixture, &["ledger", &phase, &root, "--json"]);
+    let json: Value = serde_json::from_str(&json).expect("the ledger JSON parses");
+    assert_eq!(
+        json["standing"][0]["answered_by"], "rule:research-first",
+        "{json}"
+    );
+    assert_eq!(json["decided"], json!([]), "{json}");
+    assert_eq!(json["escalated"], json!([]), "{json}");
+}
+
+#[test]
+fn the_operator_overrides_a_rule_answer_from_the_ledger() {
+    let (fixture, question_id) = rule_answered_fixture();
+    let phase = fixture.phase().to_string();
+    let root = fixture.root().display().to_string();
+
+    let before = devflow_core::corpus::mine_project(fixture.root(), "p", &[]);
+    assert!(before.entries.is_empty(), "{:?}", before.entries);
+    assert_eq!(before.excluded.non_operator, 1, "{:?}", before.excluded);
+
+    let args = ["ledger", "override", &phase, "--question-id", &question_id];
+    devflow_as_operator(
+        &fixture,
+        &[&args[..], &["--option", "skip", "--project", &root]].concat(),
+    );
+    let overridden = fixture.events_named("question_overridden");
+    assert_eq!(overridden.len(), 1, "{overridden:#?}");
+    assert_eq!(overridden[0]["answer"]["option_id"], "skip", "{overridden:#?}");
+    assert_eq!(overridden[0]["was"]["option_id"], "research", "{overridden:#?}");
+
+    let after = devflow_core::corpus::mine_project(fixture.root(), "p", &[]);
+    assert_eq!(after.entries.len(), 1, "{:?}", after.entries);
+    assert_eq!(after.entries[0].id, format!("events:{question_id}"));
+    assert_eq!(
+        after.entries[0].answer,
+        devflow_core::auto_answer::PrecedentAnswer::Option {
+            option_id: "skip".into()
+        }
+    );
+}
