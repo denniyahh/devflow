@@ -20549,6 +20549,18 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
+    /// Append `text` and a newline to the file at `path`, as a short or
+    /// hand-made write would leave it.
+    fn append_raw_line(path: &Path, text: &str) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{text}").unwrap();
+    }
+
     /// `root`'s status lines about auto-answer: the project-level
     /// auto-answer line, then the thresholds and calibration lines, as
     /// `status` computes them from `root`'s files.
@@ -20630,6 +20642,42 @@ mod tests {
             thresholds_line_of(explicit.path()),
             "  auto-answer thresholds: option from devflow.toml, pre-check not in force (the \
              calibration history is unreadable)"
+        );
+    }
+
+    #[test]
+    fn status_shows_an_unreadable_history_line() {
+        let proposal = proposal_json(
+            CALIBRATION_ID,
+            20,
+            20,
+            Some(((0.95, 20, 20), (0.40, 20, 20))),
+        );
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), std::slice::from_ref(&proposal));
+        let mut torn = approval_json(CALIBRATION_ID).to_string();
+        torn.pop();
+        append_raw_line(
+            &devflow_core::calibration::calibration_path(dir.path()),
+            &torn,
+        );
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the calibration history is unreadable)"
+        );
+        assert_eq!(
+            calibration,
+            "  calibration: history unreadable (1 unreadable line(s) in \
+             .devflow/calibration.jsonl)"
+        );
+
+        let whole = calibration_project("");
+        write_calibration_history(whole.path(), &[proposal, approval_json(CALIBRATION_ID)]);
+        assert_eq!(
+            thresholds_line_of(whole.path()),
+            "  auto-answer thresholds: option from calibration 1a2b3c4d5e6f7a8b, pre-check \
+             from calibration 1a2b3c4d5e6f7a8b"
         );
     }
 
@@ -21367,6 +21415,27 @@ mod tests {
         let (result, calls) = approve_recording(dir.path(), CALIBRATION_ID, "op");
         result.unwrap_or_else(|error| panic!("refused: {error}"));
         assert_eq!(calls, vec![(CALIBRATION_ID.to_string(), "op".to_string())]);
+    }
+
+    #[test]
+    fn calibration_approve_refuses_while_the_history_has_an_unreadable_line() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        append_raw_line(
+            &devflow_core::calibration::calibration_path(dir.path()),
+            r#"{"v":1,"record":"approval","proposal_id":"1a2b"#,
+        );
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "1 unreadable line(s) in .devflow/calibration.jsonl",
+        );
+
+        let whole = calibration_project("");
+        write_calibration_history(whole.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, calls) = approve_recording(whole.path(), CALIBRATION_ID, "op");
+        result.unwrap_or_else(|error| panic!("refused: {error}"));
+        assert_eq!(calls.len(), 1, "{calls:?}");
     }
 
     #[test]
