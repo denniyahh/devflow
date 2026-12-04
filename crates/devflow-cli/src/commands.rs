@@ -6358,8 +6358,11 @@ pub(crate) fn calibration_approve_report(
 }
 
 /// [`calibration_approve_report`] as `answerer`, the resolver's result,
-/// appending the approval through `append`. Every refusal comes before the
-/// append, and an append that fails acknowledges nothing.
+/// appending the approval through `append`. The answerer, the id and the
+/// `[auto_answer]` table are checked first; the re-read of the history,
+/// every check of it and the append then run under the calibration lock
+/// proposals take (R2-C2), so no refusal writes and an append that fails
+/// acknowledges nothing.
 fn calibration_approve_report_by(
     project_root: &Path,
     proposal_id: &str,
@@ -6374,41 +6377,157 @@ fn calibration_approve_report_by(
              was written"
         )));
     }
+    if !calibration::is_proposal_id(proposal_id) {
+        return Err(CliError::Message(format!(
+            "{proposal_id:?} is not a proposal id (16 lowercase hex digits); nothing was written"
+        )));
+    }
+    let config = config::auto_answer_config(project_root);
+    if let Some(reason) = calibration::skip_reason(&config) {
+        return Err(CliError::Message(format!(
+            "calibration approve needs an enabled [auto_answer] table in devflow.toml with no \
+             error ({reason}); nothing was written"
+        )));
+    }
+    calibration::with_calibration_lock(project_root, || {
+        let proposal = approvable_proposal(project_root, proposal_id, &config)?;
+        append(project_root, proposal_id, &approved_by).map_err(|error| {
+            CliError::Message(format!(
+                "the approval of proposal {proposal_id} was not recorded ({error}); nothing is \
+                 in force"
+            ))
+        })?;
+        Ok(approval_text(&proposal, &config))
+    })
+    .map_err(|error| {
+        CliError::Message(format!(
+            "could not lock .devflow/.calibration.lock ({error}); nothing was written"
+        ))
+    })?
+}
+
+/// The proposal `proposal_id` names, when an approval of it may be written
+/// now: it is the pending proposal for the configured model, measured with
+/// the devflow.toml thresholds set now (R2-C3), and within the move cap of
+/// the thresholds in force now (R3-C2). Runs under the calibration lock.
+fn approvable_proposal(
+    project_root: &Path,
+    proposal_id: &str,
+    config: &AutoAnswerConfig,
+) -> Result<Proposal, CliError> {
+    let refused = |text: String| Err(CliError::Message(text));
     let history = calibration::read_history(project_root).map_err(|error| {
         CliError::Message(format!(
             "could not read .devflow/calibration.jsonl ({error}); nothing was written"
         ))
     })?;
-    let proposal = history
+    let Some(proposal) = history
         .proposals
         .iter()
         .find(|proposal| proposal.proposal_id == proposal_id)
-        .ok_or_else(|| {
-            CliError::Message(format!(
-                "no proposal {proposal_id} in .devflow/calibration.jsonl; nothing was written. \
-                 devflow status shows the pending one"
-            ))
-        })?;
-    append(project_root, proposal_id, &approved_by).map_err(|error| {
-        CliError::Message(format!(
-            "the approval of proposal {proposal_id} was not recorded ({error}); nothing is in \
-             force"
-        ))
-    })?;
-    Ok(approval_text(proposal))
+    else {
+        return refused(format!(
+            "no proposal {proposal_id} in .devflow/calibration.jsonl; nothing was written. \
+             devflow status shows the pending one"
+        ));
+    };
+    if proposal.model != config.model {
+        return refused(format!(
+            "proposal {proposal_id} was made for another model than devflow.toml configures; \
+             nothing was written"
+        ));
+    }
+    let approved = calibration::approved(&history, &config.model);
+    if approved.is_some_and(|approved| approved.proposal_id == proposal_id) {
+        return refused(format!(
+            "proposal {proposal_id} is already approved; nothing was written"
+        ));
+    }
+    match (calibration::pending(&history, &config.model), approved) {
+        (Some(pending), _) if pending.proposal_id == proposal_id => {}
+        (Some(latest), _) => {
+            return refused(format!(
+                "proposal {proposal_id} is superseded by proposal {}; approve that one; nothing \
+                 was written",
+                latest.proposal_id
+            ));
+        }
+        (None, Some(approved)) => {
+            return refused(format!(
+                "proposal {proposal_id} is older than approved proposal {}, which is in force; \
+                 nothing was written",
+                approved.proposal_id
+            ));
+        }
+        (None, None) => {
+            return refused(format!(
+                "proposal {proposal_id} is not pending; nothing was written. devflow status \
+                 shows the pending one"
+            ));
+        }
+    }
+    let set_now = InForce::of(config);
+    if proposal.explicit_threshold != set_now.explicit_threshold
+        || proposal.explicit_pre_check_threshold != set_now.explicit_pre_check_threshold
+    {
+        return refused(format!(
+            "proposal {proposal_id} was measured with other devflow.toml thresholds than those \
+             set now; nothing was written. The next proposal is measured with the current ones"
+        ));
+    }
+    // An approval that landed after this proposal was measured moves the
+    // reference its cap counts from: resolve the thresholds in force again
+    // under the lock (the read above already printed the warnings).
+    let now = config::auto_answer_config_to(project_root, &mut std::io::sink());
+    if let Some(key) = calibration::exceeds_cap(proposal, &InForce::of(&now)) {
+        return refused(format!(
+            "proposal {proposal_id} would loosen the {key} threshold by more than 0.05 from the \
+             value in force now; nothing was written. A later proposal is measured from it"
+        ));
+    }
+    Ok(proposal.clone())
 }
 
-/// What an approval of `proposal` puts in force.
-fn approval_text(proposal: &Proposal) -> String {
+/// What an approval of `proposal` puts in force, and which devflow.toml
+/// threshold keys still win over it (D-17).
+fn approval_text(proposal: &Proposal, config: &AutoAnswerConfig) -> String {
     let id = &proposal.proposal_id;
-    match proposal.proposed() {
-        ProposedThresholds::Thresholds { pre_check, option } => format!(
+    let explicit = |source: &ThresholdSource| *source == ThresholdSource::Explicit;
+    let explicit_keys: Vec<&str> = [
+        (explicit(&config.threshold_source), "threshold"),
+        (explicit(&config.pre_check_source), "pre_check_threshold"),
+    ]
+    .into_iter()
+    .filter_map(|(set, key)| set.then_some(key))
+    .collect();
+    if explicit_keys.len() == 2 {
+        return format!(
+            "approved proposal {id}: devflow.toml sets both thresholds, which still win: nothing \
+             changes until you remove them"
+        );
+    }
+    let in_force = match (
+        proposal.proposed(),
+        &proposal.proposed_option,
+        &proposal.proposed_pre_check,
+    ) {
+        (ProposedThresholds::Thresholds { pre_check, option }, Some(o), Some(p)) => format!(
+            "approved proposal {id}: from the next question, option threshold {option} and \
+             pre-check {pre_check} are in force (option {} of {} agree, pre-check {} of {} agree \
+             at this pair)",
+            o.agreeing, o.answered, p.agreeing, p.answered
+        ),
+        (ProposedThresholds::Thresholds { pre_check, option }, _, _) => format!(
             "approved proposal {id}: from the next question, option threshold {option} and \
              pre-check {pre_check} are in force"
         ),
         _ => format!(
             "approved proposal {id}: every question now goes to you while Jev keeps scoring it"
         ),
+    };
+    match explicit_keys.first() {
+        Some(key) => format!("{in_force}. devflow.toml sets {key}, which still wins"),
+        None => in_force,
     }
 }
 
@@ -21039,7 +21158,7 @@ mod tests {
         let dir = calibration_project("");
         write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut arrived_during_wait = None;
+        let mut early = None;
         let mut second = None;
         let first = calibration_approve_report_by(
             dir.path(),
@@ -21057,21 +21176,21 @@ mod tests {
                     .map_err(|error| error.to_string());
                     sender.send(result).unwrap();
                 }));
-                arrived_during_wait = Some(receiver.recv_timeout(OVERLAP_WAIT).is_ok());
+                early = receiver.recv_timeout(OVERLAP_WAIT).ok();
                 calibration::append_approval(root, id, by)
             },
         );
         first.unwrap_or_else(|error| panic!("the first approval was refused: {error}"));
-        assert_eq!(arrived_during_wait, Some(false), "B ran inside A's check");
         second.expect("B was spawned").join().unwrap();
-        let error = receiver
-            .recv()
-            .expect("B sent its result")
+        let approvals = approval_lines(dir.path());
+        assert_eq!(approvals.len(), 1, "{approvals:#?}");
+        let arrived_during_wait = early.is_some();
+        let error = early
+            .unwrap_or_else(|| receiver.recv().expect("B sent its result"))
             .expect_err("the second approval was accepted");
         assert!(error.contains("is already approved"), "{error}");
         assert!(error.contains("nothing was written"), "{error}");
-        let approvals = approval_lines(dir.path());
-        assert_eq!(approvals.len(), 1, "{approvals:#?}");
+        assert!(!arrived_during_wait, "B ran inside A's check");
     }
 
     #[test]
@@ -21085,7 +21204,7 @@ mod tests {
             .expect("P2 is due");
         let p2_id = p2.proposal_id.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut arrived_during_wait = None;
+        let mut early = None;
         let mut writer = None;
         let approval = calibration_approve_report_by(
             dir.path(),
@@ -21098,14 +21217,15 @@ mod tests {
                         .map_err(|error| error.to_string());
                     sender.send(result).unwrap();
                 }));
-                arrived_during_wait = Some(receiver.recv_timeout(OVERLAP_WAIT).is_ok());
+                early = receiver.recv_timeout(OVERLAP_WAIT).ok();
                 calibration::append_approval(root, id, by)
             },
         );
         approval.unwrap_or_else(|error| panic!("the approval was refused: {error}"));
-        assert_eq!(arrived_during_wait, Some(false), "P2 was written inside A");
         writer.expect("B was spawned").join().unwrap();
-        assert_eq!(receiver.recv().expect("B sent its result"), Ok(true));
+        let arrived_during_wait = early.is_some();
+        let written = early.unwrap_or_else(|| receiver.recv().expect("B sent its result"));
+        assert_eq!(written, Ok(true));
         let lines: Vec<serde_json::Value> =
             std::fs::read_to_string(devflow_core::calibration::calibration_path(dir.path()))
                 .unwrap()
@@ -21121,6 +21241,7 @@ mod tests {
             .position(|line| line["record"] == "proposal" && line["proposal_id"] == p2_id.as_str())
             .expect("P2 was written");
         assert!(approval_at < p2_at, "{lines:#?}");
+        assert!(!arrived_during_wait, "P2 was written inside A");
     }
 
     #[test]
