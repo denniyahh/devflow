@@ -298,6 +298,12 @@ pub const ANSWERING_POLICY_STANDING_ANSWER: &str = "standing_answer";
 /// `{name, option_id}`, the rule's name and the option it chose. Such a
 /// `question_asked` has no `gate_id`.
 pub const STANDING_ANSWER_KEY: &str = "standing_answer";
+/// Standing answers matched a question but did not answer it: `stage`,
+/// `question_id`, `reason` ([`crate::standing_answer::SkipReason::as_str`]:
+/// `conflict`, `option_not_offered` or `recommendation_differs`) and `rules`
+/// (the matching rules' names in file order). Written only after the
+/// question's `question_asked`, at gate open or after the auto-answer it led to.
+pub const STANDING_ANSWER_SKIPPED: &str = "standing_answer_skipped";
 /// Auto-answer could not score a question, so it went to the operator. Fields:
 /// `question_id`, `run_started_at`, `reason`
 /// ([`crate::auto_answer::FallbackReason::as_str`]), `detail`. `detail` never
