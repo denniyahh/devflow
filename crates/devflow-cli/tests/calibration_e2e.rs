@@ -756,3 +756,56 @@ fn an_approval_beside_an_explicit_pre_check_below_its_floor_is_in_force() {
     assert!(!fixture.wait_for_gate_id().is_empty());
     assert_eq!(fake.request_count(), 2);
 }
+
+/// A model the code defaults were not measured for.
+const UNMEASURED_MODEL: &str = "jev-1.15.0";
+
+/// A fake Jev reply as `model` picking `a` at accept 0.99 / top 0.99.
+fn scoring_a_as(model: &str) -> FakeReply {
+    FakeReply::json(jev_answer(model, 0.99, "a", &[("a", 0.99), ("b", 0.01)]))
+}
+
+/// With `model` set to a model the defaults were not measured for and no
+/// threshold key, Jev scores the question far above the defaults and it
+/// still goes to the operator, its scores recorded (R1-C2).
+#[test]
+fn an_unmeasured_model_escalates_every_question_and_keeps_scoring() {
+    let fixture = fixture_with(&format!("model = \"{UNMEASURED_MODEL}\""), "");
+    let fake = FakeJev::serve(vec![scoring_a_as(UNMEASURED_MODEL)]);
+    let mut client = client_for(&fixture, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+        &["a", "b"],
+    );
+
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(fake.request_count(), 1, "the question was not scored");
+    assert_eq!(auto_answer["reason"], "unmeasured_model", "{auto_answer}");
+    assert!(auto_answer["top_probability"].is_number(), "{auto_answer}");
+    assert_eq!(auto_answer["model"], UNMEASURED_MODEL, "{auto_answer}");
+}
+
+/// The control: the same question on the model the defaults were measured
+/// for is answered by auto-answer with no gate.
+#[test]
+fn the_measured_model_keeps_its_defaults() {
+    let fixture = fixture_with("", "");
+    let fake = FakeJev::serve(vec![scoring_a_as(DEFAULT_MODEL)]);
+    let mut client = client_for(&fixture, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+        &["a", "b"],
+    );
+
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
+    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+    assert_eq!(fake.request_count(), 1);
+}

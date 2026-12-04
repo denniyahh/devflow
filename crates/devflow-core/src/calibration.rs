@@ -2326,4 +2326,42 @@ mod tests {
         assert_eq!(ids, vec![FIRST_ID, SECOND_ID]);
         assert_eq!(history.unreadable_lines, 2);
     }
+
+    /// `[auto_answer]` on with `keys`, written to `root`'s devflow.toml.
+    fn write_config(root: &Path, keys: &str) {
+        std::fs::write(
+            root.join("devflow.toml"),
+            format!("[auto_answer]\nenabled = true\n{keys}"),
+        )
+        .unwrap();
+    }
+
+    /// 20 labels at accept 0.30 / top 0.90 scored by an unmeasured model:
+    /// config leaves both keys unmeasured and the first proposal is bounded
+    /// only by the floors (R2-C4).
+    #[test]
+    fn an_unmeasured_models_first_proposal_is_bounded_only_by_the_floors() {
+        let groups = [(20, 0.30, 0.90, option_a())];
+        let (_dir, root) = project();
+        write_events(&root, &labels_of(&groups, UNMEASURED_MODEL));
+        write_config(&root, &format!("model = \"{UNMEASURED_MODEL}\"\n"));
+        let config = crate::config::auto_answer_config(&root);
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, ThresholdSource::Unmeasured);
+        assert_eq!(config.pre_check_source, ThresholdSource::Unmeasured);
+
+        let proposal = prepare_proposal(&root, &config).unwrap();
+        let proposal = proposal.expect("the floors leave a proposal");
+        assert_eq!(proposal.threshold, Some(0.9), "{proposal:?}");
+        assert_eq!(proposal.pre_check_threshold, Some(0.3), "{proposal:?}");
+        assert!(proposal.bounded_by.is_empty(), "{proposal:?}");
+
+        // The default model is capped from its default 0.37 and held.
+        let (_measured_dir, measured) = project();
+        write_events(&measured, &labels_of(&groups, auto_answer::DEFAULT_MODEL));
+        write_config(&measured, "");
+        let config = crate::config::auto_answer_config(&measured);
+        assert_eq!(prepare_proposal(&measured, &config).unwrap(), None);
+    }
 }

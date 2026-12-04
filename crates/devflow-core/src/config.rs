@@ -2425,4 +2425,79 @@ recommended = "research"
         assert_eq!(config.threshold_source, ThresholdSource::Explicit);
         assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
     }
+
+    // --- A model the defaults were not measured for (#386, R1-C2) ---
+
+    const UNMEASURED_MODEL: &str = "jev-1.15.0";
+
+    /// `[auto_answer] enabled = true` on the unmeasured model, then `keys`.
+    fn unmeasured_with(keys: &str) -> String {
+        enabled_with(&format!("model = \"{UNMEASURED_MODEL}\"\n{keys}"))
+    }
+
+    #[test]
+    fn an_unmeasured_model_has_no_default_thresholds() {
+        let (config, warnings) = resolved_with(&unmeasured_with(""), &[]);
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, ThresholdSource::Unmeasured);
+        assert_eq!(config.pre_check_source, ThresholdSource::Unmeasured);
+        assert_eq!(config.shadow_scoring, Some(EscalateReason::UnmeasuredModel));
+        assert!(!config.config_error);
+    }
+
+    #[test]
+    fn explicit_thresholds_win_for_an_unmeasured_model() {
+        let (config, _) = resolved_with(
+            &unmeasured_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(config.shadow_scoring, None);
+    }
+
+    #[test]
+    fn one_explicit_threshold_leaves_an_unmeasured_model_scoring() {
+        let (config, _) = resolved_with(&unmeasured_with("threshold = 0.95\n"), &[]);
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.pre_check_source, ThresholdSource::Unmeasured);
+        assert_eq!(config.shadow_scoring, Some(EscalateReason::UnmeasuredModel));
+    }
+
+    #[test]
+    fn a_config_error_with_an_unmeasured_model_does_not_score() {
+        let (config, _) = resolved_with(&unmeasured_with("exclude_label_phases = \"53.1\"\n"), &[]);
+        assert!(config.config_error);
+        assert_eq!(config.shadow_scoring, None);
+        assert_eq!(config.threshold_source, unavailable_config_error());
+        assert_eq!(config.pre_check_source, unavailable_config_error());
+    }
+
+    #[test]
+    fn an_unmeasured_model_keeps_an_unreadable_history_as_the_reason() {
+        let (config, _) = resolved_with_a_history_directory(&unmeasured_with(""));
+        let unavailable = ThresholdSource::Unavailable {
+            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
+        };
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert_eq!(config.shadow_scoring, None);
+
+        // An approved escalate-all for the unmeasured model keeps its source.
+        let mut escalate_all = escalate_all_line();
+        escalate_all["model"] = json!(UNMEASURED_MODEL);
+        let (config, _) = resolved_with(&unmeasured_with(""), &[escalate_all, approval_line()]);
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+        assert_eq!(
+            config.shadow_scoring,
+            Some(EscalateReason::CalibratedEscalateAll)
+        );
+    }
 }
