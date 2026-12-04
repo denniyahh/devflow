@@ -534,6 +534,14 @@ fn fallback_agent_to(
         .transpose()
 }
 
+/// The table a binary before the auto-answer rename read. Only its presence
+/// is checked, to report it; none of its keys is read (D-05).
+pub const LEGACY_AUTO_ANSWER_TABLE: &str = "triage";
+
+/// Names the renamed table, so a leftover `[triage]` is never silently
+/// ignored.
+pub const RENAMED_TABLE_NOTE: &str = "[triage] was renamed to [auto_answer]";
+
 /// Resolve `devflow.toml`'s `[auto_answer]` table (D-07, D-09), writing a
 /// `warning:` line to stderr for every value it cannot use.
 pub fn triage_config(project_root: &Path) -> TriageConfig {
@@ -567,6 +575,17 @@ pub fn triage_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> Tr
             return TriageConfig::default();
         }
     };
+    if table.contains_key(LEGACY_AUTO_ANSWER_TABLE) {
+        let consequence = if table.contains_key("auto_answer") {
+            ""
+        } else {
+            " and auto-answer is off"
+        };
+        config_warning(
+            err,
+            &format!("{RENAMED_TABLE_NOTE}; the [triage] table is ignored{consequence}"),
+        );
+    }
     match table.get("auto_answer") {
         None => TriageConfig::default(),
         Some(toml::Value::Table(triage)) => triage_from_table(triage, err),

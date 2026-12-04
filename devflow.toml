@@ -9,9 +9,9 @@ base_branch = "workspace/denniyahh"
 # refuses pi (#393). Restore once #393 lands.
 # fallback_agent = "pi"
 
-# Decision triage (Phase 54). Turned on by the operator 2026-11-30 (it was left
-# off at first, D-09). Phases 53.1 and 53.2 are not used as examples of how the
-# operator answers (D-23).
-[triage]
+# Auto-answer (Jev), Phase 54; renamed from [triage] in Phase 54.4. Turned on
+# by the operator 2026-11-30 (it was left off at first, D-09). Phases 53.1 and
+# 53.2 are not used as examples of how the operator answers (D-23).
+[auto_answer]
 enabled = true
 exclude_label_phases = ["53.1", "53.2"]
