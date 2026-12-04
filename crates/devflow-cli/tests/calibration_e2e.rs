@@ -619,3 +619,137 @@ fn status_prints_the_calibration_lines_once() {
     assert_eq!(count_lines(&two_runs, CALIBRATION), 1, "{two_runs}");
     assert_eq!(count_lines(&two_runs, THRESHOLDS), 1, "{two_runs}");
 }
+
+/// Run `devflow calibration approve <id> --project <root>` in `fixture`,
+/// with `answered_by` as `DEVFLOW_ANSWERED_BY` when given, else unset.
+fn approve(fixture: &AskFixture, id: &str, answered_by: Option<&str>) -> std::process::Output {
+    let mut command = fixture.devflow();
+    command
+        .args(["calibration", "approve", id, "--project"])
+        .arg(fixture.root());
+    match answered_by {
+        Some(marker) => command.env("DEVFLOW_ANSWERED_BY", marker),
+        None => command.env_remove("DEVFLOW_ANSWERED_BY"),
+    };
+    command.output().expect("run devflow calibration approve")
+}
+
+/// Ask a two-option `decision` question as call `id` that `fake` scores.
+fn ask_budget(client: &mut AskClient, id: u64) {
+    ask(
+        client,
+        id,
+        "decision",
+        "How long should the budget be?",
+        &["a", "b"],
+    );
+}
+
+#[test]
+fn the_operator_approves_the_pending_proposal() {
+    let fixture = fixture_with("", "");
+    write_history(fixture.root(), &[thresholds_line(0.35, 0.90)]);
+
+    let output = approve(&fixture, PROPOSAL_ID, None);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "approve failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.starts_with(&format!("approved proposal {PROPOSAL_ID}")),
+        "{stdout}"
+    );
+    let lines = calibration_lines(fixture.root());
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    let approval = &lines[1];
+    assert_eq!(approval["record"], "approval", "{approval}");
+    assert_eq!(approval["proposal_id"], PROPOSAL_ID, "{approval}");
+    let approved_by = approval["approved_by"]
+        .as_str()
+        .expect("approved_by is a string");
+    assert!(!approved_by.starts_with("agent:"), "{approval}");
+
+    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
+        DEFAULT_MODEL,
+        0.99,
+        "a",
+        &[("a", 0.91), ("b", 0.09)],
+    ))]);
+    let mut client = client_for(&fixture, &fake);
+    ask_budget(&mut client, CALL_ID);
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+}
+
+#[test]
+fn an_agent_marked_caller_cannot_approve() {
+    let fixture = fixture_with("", "");
+    write_history(fixture.root(), &[thresholds_line(0.35, 0.90)]);
+    let path = devflow_core::calibration::calibration_path(fixture.root());
+    let before = std::fs::read(&path).expect("read the history");
+
+    let output = approve(&fixture, PROPOSAL_ID, Some("agent:pi"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "an agent approved: {stderr}");
+    assert!(stderr.contains("calibration approve"), "{stderr}");
+    assert!(stderr.contains("nothing was written"), "{stderr}");
+    assert_eq!(std::fs::read(&path).expect("read the history"), before);
+
+    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
+        DEFAULT_MODEL,
+        0.99,
+        "a",
+        &[("a", 0.91), ("b", 0.09)],
+    ))]);
+    let mut client = client_for(&fixture, &fake);
+    ask_budget(&mut client, CALL_ID);
+    assert!(!fixture.wait_for_gate_id().is_empty());
+}
+
+/// A pending proposal at option 0.97 and pre-check 0.2, measured as Plan 12
+/// measures it under an explicit `pre_check_threshold = 0.2`.
+fn pinned_pre_check_line() -> Value {
+    let mut line = thresholds_line(0.2, 0.97);
+    line["explicit_pre_check_threshold"] = json!(0.2);
+    line["in_force_pre_check_threshold"] = json!(0.2);
+    line
+}
+
+#[test]
+fn an_approval_beside_an_explicit_pre_check_below_its_floor_is_in_force() {
+    let fixture = fixture_with("pre_check_threshold = 0.2", "");
+    write_history(fixture.root(), &[pinned_pre_check_line()]);
+    let at_095 = || {
+        FakeReply::json(jev_answer(
+            DEFAULT_MODEL,
+            0.99,
+            "a",
+            &[("a", 0.95), ("b", 0.05)],
+        ))
+    };
+    let fake = FakeJev::serve(vec![at_095(), at_095()]);
+    let mut client = client_for(&fixture, &fake);
+
+    ask_budget(&mut client, CALL_ID);
+    let before = answered(&client, CALL_ID);
+    assert_eq!(before["answered_by"], "auto:jev", "{before}");
+    assert!(!fixture.gate_path().exists(), "a gate opened before approval");
+
+    let output = approve(&fixture, PROPOSAL_ID, None);
+    assert!(
+        output.status.success(),
+        "approve failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        devflow_core::config::auto_answer_config(fixture.root()).threshold,
+        Some(0.97)
+    );
+
+    ask_budget(&mut client, CALL_ID + 1);
+    assert!(!fixture.wait_for_gate_id().is_empty());
+    assert_eq!(fake.request_count(), 2);
+}
