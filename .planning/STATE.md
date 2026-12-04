@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-13-PLAN.md
-last_updated: "2026-12-04T14:17:09.376Z"
+stopped_at: Completed 54.4-10-PLAN.md
+last_updated: "2026-12-04T14:41:29.786Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: 1ae58b3987c3e0cec699ebc1fbc5569bc0915521
+state_head: d80f01dc7ec1a417e6744ef8c07e4c8b8492c37d
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 159
+  completed_plans: 160
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 12 of 13
+Plan: 13 of 13
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1177,6 +1177,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-09: under shadow scoring only the NoThreshold pre_decide skip is lifted; single-option and blocking-human questions still skip Jev
 - [Phase 54.4]: 54.4-13: status prints thresholds and calibration lines once per call in the project-level block; calibration_line order is errors, pending, since latest proposal, assess
 - [Phase 54.4]: 54.4-13: a ledger override triggers record_if_due only after its event is appended (D-15)
+- [Phase 54.4]: 54.4-10: calibration approve checks model and measured-with keys with the pre-lock config; only the cap check re-resolves thresholds in force inside the lock
+- [Phase 54.4]: 54.4-10: with neither a pending nor an approved proposal for the model, approval refuses with 'is not pending' instead of unwrapping
+- [Phase 54.4]: 54.4-10: one explicit key appends '. devflow.toml sets <key>, which still wins', naming the key as in devflow.toml
 
 ## Roadmap Evolution
 
@@ -1445,11 +1448,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P12 | 16min | 3 tasks | 2 files |
 | Phase 54.4 P09 | 31min | 3 tasks | 5 files |
 | Phase 54.4 P13 | 29min | 3 tasks | 2 files |
+| Phase 54.4 P10 | 23min | 3 tasks | 10 files |
 
 ## Session
 
-**Last session:** 2026-12-04T14:17:05.346Z
-**Stopped at:** Completed 54.4-13-PLAN.md
+**Last session:** 2026-12-04T14:41:26.179Z
+**Stopped at:** Completed 54.4-10-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
