@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::auto_answer::{AutoAnswerConfig, JevScores};
+use crate::auto_answer::{self, AutoAnswerConfig, JevScores};
 use crate::corpus::{self, EventLabel, ScoredEntry, ThresholdChoice};
 use crate::phase_id::PhaseId;
 use crate::{events, liveness, workflow};
@@ -362,7 +362,8 @@ pub struct Proposal {
     pub proposed_pre_check: Option<ThresholdCounts>,
     /// The counts at the proposed option threshold; null for escalate-all.
     pub proposed_option: Option<ThresholdCounts>,
-    /// The guardrails that bounded the rule's pair (Plan 12); empty here.
+    /// The guardrails the rule's own values sit below (`pre_check_cap`,
+    /// `pre_check_floor`, `option_cap`, `option_floor`, in that order).
     pub bounded_by: Vec<String>,
     /// The option threshold in force when it was made.
     pub in_force_threshold: Option<f64>,
@@ -398,7 +399,14 @@ pub enum Assessment {
     },
     /// A proposal (OQ1 outcomes b and c).
     Propose(Proposal),
-    /// No allowed pair meets the rule (Plan 12): nothing is proposed.
+    /// The rule's option was chosen, but no pair within the move cap and
+    /// floors meets the rule: nothing is written. This is the driving
+    /// agent's reading of the operator's outcome (b), "propose it, with
+    /// move cap and floors" (R2-M1): no pair within the bounds can be
+    /// proposed, so none is, and the rule's escalate-all (outcome c) is not
+    /// manufactured from a window whose rule pair qualifies below the
+    /// bounds. It carries the lowest allowed pair, the counts there and
+    /// which key fails the rule (R1-C3).
     Held {
         /// The lowest allowed pre-check threshold.
         pre_check: f64,
@@ -419,9 +427,157 @@ pub enum Assessment {
     },
 }
 
-/// Run the Phase 54 rule (`corpus::choose_thresholds`) unchanged on the
-/// window: a qualifying pair is proposed with the rule's counts, none
-/// qualifying proposes escalate-all (D-13; OQ1).
+/// How far one proposal may loosen a threshold below its reference (D-16).
+/// One capped step may try a looser value than the one in force, and
+/// tightening is not capped, because it sends more questions to the
+/// operator.
+pub const MAX_LOOSENING_STEP: f64 = 0.05;
+
+/// The lowest option threshold a proposal may reach (D-16). The default
+/// 0.92 is the value the Phase 54 measurement chose by this same rule
+/// (54-BAKEOFF.md), so no sequence of approved proposals may drift far
+/// below it.
+pub const OPTION_THRESHOLD_FLOOR: f64 = 0.90;
+
+/// The lowest pre-check threshold a proposal may reach (D-16), for the
+/// reason [`OPTION_THRESHOLD_FLOOR`] gives, from the measured 0.37.
+pub const PRE_CHECK_THRESHOLD_FLOOR: f64 = 0.30;
+
+/// One key's guardrails: the move cap below its reference and its floor.
+#[derive(Debug, Clone, Copy)]
+struct KeyBound {
+    /// `pre_check` or `option`, as `bounded_by` names it.
+    name: &'static str,
+    cap: Option<f64>,
+    floor: f64,
+}
+
+impl KeyBound {
+    /// Where the key's allowed region starts: `max(cap, floor)` (R3-M1).
+    fn lo(self) -> f64 {
+        self.cap.map_or(self.floor, |cap| cap.max(self.floor))
+    }
+
+    /// Push the guardrails the rule's own value sits below: the cap, then
+    /// the floor under `max(rule, cap)`. A value exactly at a bound is not
+    /// bounded.
+    fn bounding(self, rule: Option<f64>, bounded_by: &mut Vec<String>) {
+        let Some(rule) = rule else {
+            return;
+        };
+        if self.cap.is_some_and(|cap| rule < cap) {
+            bounded_by.push(format!("{}_cap", self.name));
+        }
+        if self.cap.map_or(rule, |cap| rule.max(cap)) < self.floor {
+            bounded_by.push(format!("{}_floor", self.name));
+        }
+    }
+
+    /// The key's candidates over `points`: the bound itself, only when the
+    /// rule over the same points chooses a value below it, then every
+    /// observed score at or above the bound, ascending. No candidate lies
+    /// in a score range the points hold no evidence for.
+    fn candidates(self, points: &[(f64, bool)]) -> Vec<f64> {
+        let lo = self.lo();
+        let mut candidates = Vec::new();
+        if corpus::threshold_rule(points)
+            .threshold()
+            .is_some_and(|rule| rule < lo)
+        {
+            candidates.push(lo);
+        }
+        candidates.extend(
+            corpus::threshold_candidates(points)
+                .into_iter()
+                .filter(|score| *score >= lo),
+        );
+        candidates.dedup();
+        candidates
+    }
+}
+
+/// The key's bound counted from `reference` (the value in force, else the
+/// code default).
+fn key_bound(name: &'static str, reference: Option<f64>, floor: f64) -> KeyBound {
+    KeyBound {
+        name,
+        cap: reference.map(|reference| reference - MAX_LOOSENING_STEP),
+        floor,
+    }
+}
+
+/// A pair and the counts there.
+type CountedPair = (f64, f64, corpus::PairCounts);
+
+/// The lowest pair in the allowed region that meets the rule, searched
+/// pre-check first, with the option's candidates taken afresh over the
+/// entries reaching each pre-check candidate (D-24 order, R3-M1). `Err`
+/// carries the lowest allowed pair when none meets the rule.
+fn search(
+    labels: &[ScoredEntry],
+    pre_check: KeyBound,
+    option: KeyBound,
+) -> Result<CountedPair, CountedPair> {
+    let mut lowest = None;
+    for pre in pre_check.candidates(&corpus::pre_check_points(labels)) {
+        let options = option.candidates(&corpus::option_points(labels, pre));
+        lowest.get_or_insert((pre, options.first().copied().unwrap_or(option.lo())));
+        for opt in options {
+            let counts = corpus::counts_at(labels, pre, opt);
+            if !corpus::meets_rule(counts.pre_check_answered, counts.pre_check_agreeing) {
+                break;
+            }
+            if corpus::meets_rule(counts.option_answered, counts.option_agreeing) {
+                return Ok((pre, opt, counts));
+            }
+        }
+    }
+    let (pre, opt) = lowest.unwrap_or((pre_check.lo(), option.lo()));
+    Err((pre, opt, corpus::counts_at(labels, pre, opt)))
+}
+
+/// The counts at a found pair, as a proposal records them.
+fn proposed_counts((pre, opt, counts): CountedPair) -> (ThresholdCounts, ThresholdCounts) {
+    (
+        ThresholdCounts {
+            threshold: pre,
+            answered: counts.pre_check_answered,
+            agreeing: counts.pre_check_agreeing,
+        },
+        ThresholdCounts {
+            threshold: opt,
+            answered: counts.option_answered,
+            agreeing: counts.option_agreeing,
+        },
+    )
+}
+
+/// The `Held` of the lowest allowed pair.
+fn held((pre_check, option, counts): CountedPair) -> Assessment {
+    Assessment::Held {
+        pre_check,
+        option,
+        pre_check_answered: counts.pre_check_answered,
+        pre_check_agreeing: counts.pre_check_agreeing,
+        option_answered: counts.option_answered,
+        option_agreeing: counts.option_agreeing,
+        pre_check_meets_rule: corpus::meets_rule(
+            counts.pre_check_answered,
+            counts.pre_check_agreeing,
+        ),
+        option_meets_rule: corpus::meets_rule(counts.option_answered, counts.option_agreeing),
+    }
+}
+
+/// Run the Phase 54 rule (`corpus::choose_thresholds`) on the window and
+/// bound it (D-13, D-16). First match wins: (1) the rule's pre-check
+/// qualifies nowhere → escalate-all; (2) no guardrail binds → the rule's
+/// pair with its counts, or escalate-all when its option qualifies nowhere
+/// (the Phase 54 rule unchanged); (3) otherwise the lowest allowed pair
+/// that meets the rule, with the counts at that pair; with none,
+/// escalate-all when the rule's option qualified nowhere, else [`Held`].
+///
+/// [`Held`]: Assessment::Held
 pub fn assess(window: &Window, in_force: &InForce) -> Assessment {
     if window.labels.len() < TRIGGER_LABELS {
         return Assessment::TooFewLabels {
@@ -429,18 +585,49 @@ pub fn assess(window: &Window, in_force: &InForce) -> Assessment {
         };
     }
     let chosen = corpus::choose_thresholds(&window.labels);
-    let (outcome, pre_check_threshold, threshold, proposed_pre_check, proposed_option) =
-        match chosen.both() {
-            Some((pre_check, option)) => (
-                ProposalOutcome::Thresholds,
-                Some(pre_check),
-                Some(option),
-                ThresholdCounts::of(chosen.pre_check),
-                ThresholdCounts::of(chosen.option),
-            ),
-            None => (ProposalOutcome::EscalateAll, None, None, None, None),
-        };
-    Assessment::Propose(Proposal {
+    let pre_bound = key_bound(
+        "pre_check",
+        in_force
+            .pre_check_threshold
+            .or(auto_answer::DEFAULT_PRE_CHECK_THRESHOLD),
+        PRE_CHECK_THRESHOLD_FLOOR,
+    );
+    let option_bound = key_bound(
+        "option",
+        in_force.threshold.or(auto_answer::DEFAULT_THRESHOLD),
+        OPTION_THRESHOLD_FLOOR,
+    );
+    let mut bounded_by = Vec::new();
+    pre_bound.bounding(chosen.pre_check.threshold(), &mut bounded_by);
+    option_bound.bounding(chosen.option.threshold(), &mut bounded_by);
+    let pair = if chosen.pre_check.threshold().is_none() {
+        None
+    } else if bounded_by.is_empty() {
+        ThresholdCounts::of(chosen.pre_check).zip(ThresholdCounts::of(chosen.option))
+    } else {
+        match search(&window.labels, pre_bound, option_bound) {
+            Ok(found) => Some(proposed_counts(found)),
+            Err(lowest) if chosen.option.threshold().is_some() => return held(lowest),
+            Err(_) => None,
+        }
+    };
+    Assessment::Propose(build_proposal(window, in_force, &chosen, pair, bounded_by))
+}
+
+/// The proposal of `pair` (escalate-all when `None`).
+fn build_proposal(
+    window: &Window,
+    in_force: &InForce,
+    chosen: &corpus::ChosenThresholds,
+    pair: Option<(ThresholdCounts, ThresholdCounts)>,
+    bounded_by: Vec<String>,
+) -> Proposal {
+    let outcome = if pair.is_some() {
+        ProposalOutcome::Thresholds
+    } else {
+        ProposalOutcome::EscalateAll
+    };
+    Proposal {
         proposal_id: liveness::new_launch_id(),
         ts: events::unix_now(),
         model: window.model.clone(),
@@ -448,16 +635,16 @@ pub fn assess(window: &Window, in_force: &InForce) -> Assessment {
         window_labels: window.labels.len(),
         last_label: window.last_label.clone().unwrap_or_default(),
         outcome,
-        pre_check_threshold,
-        threshold,
+        pre_check_threshold: pair.map(|(pre, _)| pre.threshold),
+        threshold: pair.map(|(_, opt)| opt.threshold),
         rule_pre_check: chosen.pre_check.into(),
         rule_option: chosen.option.into(),
-        proposed_pre_check,
-        proposed_option,
-        bounded_by: Vec::new(),
+        proposed_pre_check: pair.map(|(pre, _)| pre),
+        proposed_option: pair.map(|(_, opt)| opt),
+        bounded_by,
         in_force_threshold: in_force.threshold,
         in_force_pre_check_threshold: in_force.pre_check_threshold,
-    })
+    }
 }
 
 /// [`assess`] narrowed to the proposal.
