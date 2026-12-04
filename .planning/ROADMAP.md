@@ -660,7 +660,7 @@ Plans:
 **Goal:** Decision triage is renamed auto-answer (#380), operator standing rules answer matching agent questions without a gate (#379), and auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
 **Requirements**: in this order: #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #379 (standing answers, operator 2026-11-30); #386 (continual calibration with an audit sample, operator 2026-12-01). To settle in discuss (operator 2026-12-01): whether an answer given by a standing rule counts as an operator decision when Jev recalibrates. Before this phase starts (operator 2026-12-02): #305 and #292 land on a fix branch
 **Depends on:** Phase 54.3
-**Plans:** 2/13 plans executed
+**Plans:** 3/13 plans executed
 
 Plans:
 **Wave 1**
@@ -670,7 +670,7 @@ Plans:
 - [x] 54.4-02-PLAN.md — #380: `--no-auto-answer`, `auto_answer_off`, the agent ask policy, and both docs in auto-answer terms
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 54.4-03-PLAN.md — #380: public core module, types and functions renamed in one breaking commit with a CHANGELOG line; `not_auto_answered`; semver report read against the phase rename table
+- [x] 54.4-03-PLAN.md — #380: public core module, types and functions renamed in one breaking commit with a CHANGELOG line; `not_auto_answered`; semver report read against the phase rename table
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 54.4-04-PLAN.md — #380: hidden `__auto-answer-score` command, source-scan test for the old name, CLI modules, private names and test files renamed
@@ -908,7 +908,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.1. Pause at the stage boundary | 5/5 | Complete    | 2026-11-30 |
 | 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
-| 54.4. Continual Jev calibration | 2/13 | In Progress | - |
+| 54.4. Continual Jev calibration | 3/13 | In Progress | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 
