@@ -6405,7 +6405,11 @@ pub(crate) fn calibration_approve_report(
 /// `[auto_answer]` table are checked first; the re-read of the history,
 /// every check of it and the append then run under the calibration lock
 /// proposals take (R2-C2), so no refusal writes and an append that fails
-/// acknowledges nothing.
+/// acknowledges nothing. The calibration epoch is read again after the
+/// append: the ask server logs questions without the lock, so a question
+/// scored by another model can start a new calibration while the approval
+/// is written. That approval is recorded but not in force, and is reported
+/// as an error (DR-10, D-16).
 fn calibration_approve_report_by(
     project_root: &Path,
     proposal_id: &str,
@@ -6440,7 +6444,20 @@ fn calibration_approve_report_by(
                  in force"
             ))
         })?;
-        Ok(approval_text(&proposal, &config))
+        match calibration::current_epoch(project_root, &config.model) {
+            Ok(epoch) if epoch == proposal.epoch => Ok(approval_text(&proposal, &config)),
+            Ok(_) => Err(CliError::Message(format!(
+                "the approval of proposal {proposal_id} was recorded, but a question scored by \
+                 another model reached .devflow/events.jsonl while it was written: a new \
+                 calibration began and this approval is not in force. devflow status shows the \
+                 current calibration"
+            ))),
+            Err(error) => Err(CliError::Message(format!(
+                "the approval of proposal {proposal_id} was recorded, but \
+                 .devflow/events.jsonl could not be read again ({error}) to confirm it is in \
+                 force; devflow status shows whether it is"
+            ))),
+        }
     })
     .map_err(|error| {
         CliError::Message(format!(
