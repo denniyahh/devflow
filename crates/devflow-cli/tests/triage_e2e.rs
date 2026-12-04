@@ -483,7 +483,7 @@ fn auto_answer_off_by_default_sends_no_request() {
 #[test]
 fn auto_answer_off_for_the_run_sends_no_request() {
     let fixture = triage_fixture(&TriageToml::at(0.5));
-    fixture.edit_state(|state| state.triage_off = true);
+    fixture.edit_state(|state| state.auto_answer_off = true);
     let fake = FakeJev::serve(vec![scoring_a(0.93)]);
     let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
     ask(

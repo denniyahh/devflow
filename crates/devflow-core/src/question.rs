@@ -324,7 +324,7 @@ pub struct AskAnswer {
 pub const LEGACY_ANSWERER_PREFIX: &str = "triage:";
 
 /// The kind of answerer an `answered_by` / `responded_by` string names (#343,
-/// D-13). Only [`AnswererKind::Operator`] answers count as triage reference
+/// D-13). Only [`AnswererKind::Operator`] answers count as auto-answer reference
 /// labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -336,7 +336,7 @@ pub enum AnswererKind {
     /// DevFlow's own auto-answer, `auto:<model>` (or
     /// [`LEGACY_ANSWERER_PREFIX`]`<model>` in a log written before the
     /// rename).
-    Triage,
+    AutoAnswer,
     /// Nobody recorded: `unknown`, which `devflow_ask` writes when a response
     /// names no answerer, or a blank string.
     Unknown,
@@ -349,7 +349,7 @@ pub fn answerer_kind(answered_by: &str) -> AnswererKind {
     if answered_by.starts_with("agent:") {
         AnswererKind::Agent
     } else if answered_by.starts_with("auto:") || answered_by.starts_with(LEGACY_ANSWERER_PREFIX) {
-        AnswererKind::Triage
+        AnswererKind::AutoAnswer
     } else if answered_by.trim().is_empty() || answered_by == "unknown" {
         AnswererKind::Unknown
     } else {
@@ -393,8 +393,8 @@ mod tests {
             ("devflow-cli", AnswererKind::Operator),
             ("op", AnswererKind::Operator),
             ("agent:claude", AnswererKind::Agent),
-            ("triage:jev", AnswererKind::Triage),
-            ("auto:jev", AnswererKind::Triage),
+            ("triage:jev", AnswererKind::AutoAnswer),
+            ("auto:jev", AnswererKind::AutoAnswer),
             ("unknown", AnswererKind::Unknown),
             ("", AnswererKind::Unknown),
         ] {

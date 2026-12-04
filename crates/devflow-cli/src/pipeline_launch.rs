@@ -2843,7 +2843,7 @@ fn resume_loaded(
         && let Some(refusal) = crate::commands::no_auto_answer_refusal(
             crate::commands::LaunchVerb::Resume,
             project_root,
-            state.triage_off,
+            state.auto_answer_off,
         )
     {
         return Err(refusal);
@@ -2970,7 +2970,7 @@ fn resume_loaded(
         }
         // D-09: a plain resume keeps the run's triage setting.
         if no_auto_answer {
-            s.triage_off = true;
+            s.auto_answer_off = true;
         }
         s.gate_pending = false;
         // D-01's re-arm, in the commit every resume makes, so it applies to a stopped
@@ -11266,7 +11266,7 @@ mod tests {
         state.verification_baseline_captured = true;
         state.stage = Stage::Code;
         state.stopped = true;
-        state.triage_off = auto_answer_off;
+        state.auto_answer_off = auto_answer_off;
         workflow::save_state(&state).unwrap();
         let bytes = std::fs::read(workflow::state_path(root, phase)).unwrap();
         (state, bytes)

@@ -26,6 +26,7 @@
 //! failure, sends it down the gate path above unchanged (D-12, D-19).
 
 use crate::triage_client::{self, TransportFailure};
+use devflow_core::auto_answer::{AutoAnswerConfig, AutoAnswerOutcome, FallbackReason};
 use devflow_core::gates::{
     AwaitOutcome, Claim, GateAnswer, GateId, GateKind, Gates, WaiterRegistration,
 };
@@ -36,8 +37,7 @@ use devflow_core::question::{
 };
 use devflow_core::stage::Stage;
 use devflow_core::state::State;
-use devflow_core::triage::{FallbackReason, TriageConfig, TriageOutcome};
-use devflow_core::{config, corpus, events, triage, workflow};
+use devflow_core::{auto_answer, config, corpus, events, workflow};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -766,8 +766,8 @@ impl AskServer {
         state: &State,
         control: &CallControl<'_>,
     ) -> Triaged {
-        let config = config::triage_config(&self.args.project);
-        if !config.enabled || state.triage_off {
+        let config = config::auto_answer_config(&self.args.project);
+        if !config.enabled || state.auto_answer_off {
             return Triaged::ToGate;
         }
         let mut outcome = score_question(&self.args, &config, &question.spec, question.deadline);
@@ -778,7 +778,7 @@ impl AskServer {
             if let Err(why) = check_run_binding(&self.args) {
                 return Triaged::Ended(Some(tool_error(&why)));
             }
-            if let TriageOutcome::Decided { option_id, .. } = &outcome {
+            if let AutoAnswerOutcome::Decided { option_id, .. } = &outcome {
                 let fields = outcome.event_fields(&config);
                 match record_decision(&self.args, &question.spec, option_id, fields) {
                     Ok(answer) => return Triaged::Answered(answer),
@@ -788,7 +788,7 @@ impl AskServer {
                              ({error}); asking the operator",
                             question.spec.question_id
                         );
-                        outcome = TriageOutcome::Fallback {
+                        outcome = AutoAnswerOutcome::Fallback {
                             reason: FallbackReason::LedgerUnwritable,
                             detail: "the event log could not be appended".to_string(),
                         };
@@ -799,7 +799,7 @@ impl AskServer {
         // Past the deadline the question goes to `hold`, which ends it as
         // timed out before any gate opens.
         question.triage = Some(outcome.event_fields(&config));
-        if let TriageOutcome::Fallback { reason, detail } = outcome {
+        if let AutoAnswerOutcome::Fallback { reason, detail } = outcome {
             question.fallback = Some((reason, detail));
         }
         Triaged::ToGate
@@ -924,10 +924,10 @@ fn closed_error(ending: Ending, detail: &str) -> Value {
 fn answered_result(answer: &AskAnswer) -> Value {
     let by = &answer.answered_by;
     let text = match (answerer_kind(by), &answer.answer) {
-        (AnswererKind::Triage, QuestionChoice::Option { option_id }) => format!(
+        (AnswererKind::AutoAnswer, QuestionChoice::Option { option_id }) => format!(
             "DevFlow auto-answer (Jev) chose option `{option_id}` on the operator's auto-answer policy."
         ),
-        (AnswererKind::Triage, QuestionChoice::Text { text }) => {
+        (AnswererKind::AutoAnswer, QuestionChoice::Text { text }) => {
             format!(
                 "DevFlow auto-answer (Jev) answered on the operator's auto-answer policy: {text}"
             )
@@ -1221,7 +1221,7 @@ fn emit_triage_fallback(args: &AskArgs, spec: &QuestionSpec, reason: FallbackRea
     events::emit(
         &args.project,
         args.phase,
-        events::TRIAGE_FALLBACK,
+        events::AUTO_ANSWER_FALLBACK,
         json!({
             "stage": args.stage.to_string(),
             "question_id": spec.question_id,
@@ -1280,7 +1280,7 @@ fn record_decision(
         answer: QuestionChoice::Option {
             option_id: option_id.to_string(),
         },
-        answered_by: triage::TRIAGE_ANSWERER.to_string(),
+        answered_by: auto_answer::AUTO_ANSWERER.to_string(),
         answered_at: unix_now(),
     };
     events::try_emit(
@@ -1291,7 +1291,7 @@ fn record_decision(
             "stage": args.stage.to_string(),
             "question_id": answer.question_id,
             "answer": answer.answer,
-            "policy": events::ANSWERING_POLICY_TRIAGE,
+            "policy": events::ANSWERING_POLICY_AUTO_ANSWER,
             "answered_by": answer.answered_by,
         }),
     )?;
@@ -1304,21 +1304,21 @@ fn record_decision(
 /// most the question's time left less [`TRIAGE_GATE_RESERVE`].
 fn score_question(
     args: &AskArgs,
-    config: &TriageConfig,
+    config: &AutoAnswerConfig,
     spec: &QuestionSpec,
     deadline: Instant,
-) -> TriageOutcome {
-    if let Some(outcome) = triage::pre_decide(spec, config) {
+) -> AutoAnswerOutcome {
+    if let Some(outcome) = auto_answer::pre_decide(spec, config) {
         return outcome;
     }
     let precedents = corpus::precedents_for(&args.project, config, spec);
-    let request = triage::jev_request(spec, &precedents, &config.model);
+    let request = auto_answer::jev_request(spec, &precedents, &config.model);
     let left = deadline
         .saturating_duration_since(Instant::now())
         .saturating_sub(TRIAGE_GATE_RESERVE);
     let budget = config.timeout.min(left);
     if budget < MIN_TRIAGE_BUDGET {
-        return TriageOutcome::Fallback {
+        return AutoAnswerOutcome::Fallback {
             reason: FallbackReason::AskBudgetSpent,
             detail: format!(
                 "{} ms left for the model call, under the {} s minimum",
@@ -1333,16 +1333,16 @@ fn score_question(
         Ok(body) => body,
         Err(failure) => return transport_fallback(&failure),
     };
-    match triage::parse_jev_response(&body, spec, &config.model) {
-        Ok(scores) => triage::decide(&scores, config),
-        Err((reason, detail)) => TriageOutcome::Fallback { reason, detail },
+    match auto_answer::parse_jev_response(&body, spec, &config.model) {
+        Ok(scores) => auto_answer::decide(&scores, config),
+        Err((reason, detail)) => AutoAnswerOutcome::Fallback { reason, detail },
     }
 }
 
 /// A transport failure as its fallback; the failure's text never carries the
 /// key or the endpoint's reply.
-fn transport_fallback(failure: &TransportFailure) -> TriageOutcome {
-    TriageOutcome::Fallback {
+fn transport_fallback(failure: &TransportFailure) -> AutoAnswerOutcome {
+    AutoAnswerOutcome::Fallback {
         reason: failure.fallback_reason(),
         detail: failure.to_string(),
     }

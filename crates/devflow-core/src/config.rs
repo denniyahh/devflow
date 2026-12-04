@@ -8,11 +8,11 @@
 
 use std::path::Path;
 
+use crate::auto_answer::{
+    AutoAnswerConfig, DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS,
+};
 use crate::phase_id::PhaseId;
 use crate::state::AgentKind;
-use crate::triage::{
-    DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS, TriageConfig,
-};
 
 /// Number of capture generations retained when not otherwise configured.
 ///
@@ -544,24 +544,27 @@ pub const RENAMED_TABLE_NOTE: &str = "[triage] was renamed to [auto_answer]";
 
 /// Resolve `devflow.toml`'s `[auto_answer]` table (D-07, D-09), writing a
 /// `warning:` line to stderr for every value it cannot use.
-pub fn triage_config(project_root: &Path) -> TriageConfig {
-    triage_config_to(project_root, &mut std::io::stderr())
+pub fn auto_answer_config(project_root: &Path) -> AutoAnswerConfig {
+    auto_answer_config_to(project_root, &mut std::io::stderr())
 }
 
-/// [`triage_config`], writing its warning lines to `err`.
-pub fn triage_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> TriageConfig {
+/// [`auto_answer_config`], writing its warning lines to `err`.
+pub fn auto_answer_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> AutoAnswerConfig {
     let path = project_root.join("devflow.toml");
     let contents = match std::fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return TriageConfig::default();
+            return AutoAnswerConfig::default();
         }
         Err(error) => {
             config_warning(
                 err,
                 &format!("could not be read ({error}); auto-answer is off"),
             );
-            return TriageConfig::default();
+            return AutoAnswerConfig::default();
         }
     };
     let table = match toml::from_str::<toml::Table>(&contents) {
@@ -572,7 +575,7 @@ pub fn triage_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> Tr
                 err,
                 &format!("does not parse ({error}); auto-answer is off"),
             );
-            return TriageConfig::default();
+            return AutoAnswerConfig::default();
         }
     };
     if table.contains_key(LEGACY_AUTO_ANSWER_TABLE) {
@@ -587,19 +590,19 @@ pub fn triage_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> Tr
         );
     }
     match table.get("auto_answer") {
-        None => TriageConfig::default(),
+        None => AutoAnswerConfig::default(),
         Some(toml::Value::Table(triage)) => triage_from_table(triage, err),
         Some(other) => {
             config_warning(
                 err,
                 &format!("auto_answer = {other} is not a table; auto-answer is off"),
             );
-            TriageConfig::default()
+            AutoAnswerConfig::default()
         }
     }
 }
 
-/// The `[auto_answer]` keys [`triage_config`] reads.
+/// The `[auto_answer]` keys [`auto_answer_config`] reads.
 const TRIAGE_KEYS: [&str; 6] = [
     "enabled",
     "threshold",
@@ -612,8 +615,8 @@ const TRIAGE_KEYS: [&str; 6] = [
 /// Resolve each `[auto_answer]` key on its own, so one bad key cannot hide the
 /// others. A value that could make triage decide wrongly escalates every
 /// question instead.
-fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> TriageConfig {
-    let mut config = TriageConfig::default();
+fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> AutoAnswerConfig {
+    let mut config = AutoAnswerConfig::default();
     for key in triage
         .keys()
         .filter(|key| !TRIAGE_KEYS.contains(&key.as_str()))
@@ -1454,13 +1457,13 @@ mod tests {
 
     /// The triage config for a project whose `devflow.toml` holds `contents`,
     /// and the warning lines it wrote.
-    fn triage_for(contents: Option<&str>) -> (TriageConfig, String) {
+    fn triage_for(contents: Option<&str>) -> (AutoAnswerConfig, String) {
         let dir = tempfile::tempdir().unwrap();
         if let Some(contents) = contents {
             std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
         }
         let mut sink = Vec::new();
-        let config = triage_config_to(dir.path(), &mut sink);
+        let config = auto_answer_config_to(dir.path(), &mut sink);
         (config, String::from_utf8(sink).unwrap())
     }
 
@@ -1543,10 +1546,10 @@ mod tests {
     #[test]
     fn a_configured_threshold_overrides_the_default() {
         let (absent, _) = triage_for(Some("[auto_answer]\nenabled = true\n"));
-        assert_eq!(absent.threshold, crate::triage::DEFAULT_THRESHOLD);
+        assert_eq!(absent.threshold, crate::auto_answer::DEFAULT_THRESHOLD);
         assert_eq!(
             absent.pre_check_threshold,
-            crate::triage::DEFAULT_PRE_CHECK_THRESHOLD
+            crate::auto_answer::DEFAULT_PRE_CHECK_THRESHOLD
         );
         for value in [0.25, 0.75] {
             let (config, warnings) = triage_for(Some(&format!(

@@ -25,6 +25,7 @@ use crate::staleness::{enforce_build_staleness, run_git_stdout};
 use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
+use devflow_core::auto_answer::AutoAnswerConfig;
 use devflow_core::config::{self, DEVELOP, FEATURE_PREFIX, MAIN};
 use devflow_core::events;
 use devflow_core::gates::{
@@ -40,7 +41,6 @@ use devflow_core::question::QuestionChoice;
 use devflow_core::registry;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::triage::TriageConfig;
 use devflow_core::workflow;
 use devflow_core::worktree;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -419,7 +419,7 @@ pub(crate) fn start(
     {
         return Err(refusal);
     }
-    state.triage_off = no_auto_answer;
+    state.auto_answer_off = no_auto_answer;
 
     if dry_run {
         return start_dry_run(project_root, &state).map(|()| None);
@@ -813,7 +813,7 @@ pub(crate) fn no_auto_answer_refusal(
     already_off: bool,
 ) -> Option<CliError> {
     let verb = verb.label();
-    let reason = if !config::triage_config(project_root).enabled {
+    let reason = if !config::auto_answer_config(project_root).enabled {
         "devflow.toml's [auto_answer] enabled is not true, so auto-answer does not run for this project"
     } else if already_off {
         "auto-answer is already off for this run"
@@ -3699,7 +3699,7 @@ fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackT
 /// What `status` knows of the project's auto-answer configuration.
 enum StatusAutoAnswer {
     /// devflow.toml has an `[auto_answer]` table.
-    Configured(TriageConfig),
+    Configured(AutoAnswerConfig),
     /// devflow.toml has only a leftover `[triage]` table.
     RenamedTable,
     /// devflow.toml exists but does not parse.
@@ -3708,7 +3708,7 @@ enum StatusAutoAnswer {
 
 impl StatusAutoAnswer {
     /// The configuration, when devflow.toml has an `[auto_answer]` table.
-    fn config(&self) -> Option<&TriageConfig> {
+    fn config(&self) -> Option<&AutoAnswerConfig> {
         match self {
             StatusAutoAnswer::Configured(config) => Some(config),
             StatusAutoAnswer::RenamedTable | StatusAutoAnswer::Unparsable => None,
@@ -3724,15 +3724,15 @@ impl StatusAutoAnswer {
 fn status_triage_config(project_root: &Path) -> Option<StatusAutoAnswer> {
     let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
     let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
-        config::triage_config(project_root);
+        config::auto_answer_config(project_root);
         return Some(StatusAutoAnswer::Unparsable);
     };
     if table.contains_key("auto_answer") {
-        Some(StatusAutoAnswer::Configured(config::triage_config(
+        Some(StatusAutoAnswer::Configured(config::auto_answer_config(
             project_root,
         )))
     } else if table.contains_key(config::LEGACY_AUTO_ANSWER_TABLE) {
-        config::triage_config(project_root);
+        config::auto_answer_config(project_root);
         Some(StatusAutoAnswer::RenamedTable)
     } else {
         None
@@ -3801,7 +3801,7 @@ const MODEL_MISMATCH_TEXT: &str = "Jev answered with a model other than the conf
 /// [`MODEL_MISMATCH_TEXT`] instead of its detail.
 fn triage_line(
     state: &State,
-    config: Option<&TriageConfig>,
+    config: Option<&AutoAnswerConfig>,
     tally: Option<&FallbackTally>,
     base_url: Option<&str>,
 ) -> Option<String> {
@@ -3809,7 +3809,7 @@ fn triage_line(
     match tally.filter(|tally| tally.count > 0) {
         Some(tally) => {
             let detail = if tally.last_reason
-                == devflow_core::triage::FallbackReason::ModelMismatch.as_str()
+                == devflow_core::auto_answer::FallbackReason::ModelMismatch.as_str()
             {
                 MODEL_MISMATCH_TEXT
             } else {
@@ -3822,7 +3822,7 @@ fn triage_line(
                 via_host(base_url)
             ))
         }
-        None if config.enabled && state.triage_off => {
+        None if config.enabled && state.auto_answer_off => {
             Some("  auto-answer: off for this run (--no-auto-answer)".to_string())
         }
         None => None,
@@ -19695,7 +19695,7 @@ mod tests {
     /// all at the same `ts` second.
     fn fallback_event(run_started_at: &str, reason: &str, detail: &str) -> String {
         serde_json::json!({
-            "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": events::TRIAGE_FALLBACK,
+            "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": events::AUTO_ANSWER_FALLBACK,
             "question_id": "q-1", "run_started_at": run_started_at,
             "reason": reason, "detail": detail,
         })
@@ -19729,7 +19729,7 @@ mod tests {
     #[test]
     fn status_says_triage_fell_back() {
         let state = triage_state("1700000000");
-        let config = TriageConfig::with_thresholds(Some(0.5), Some(0.5));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         let log = [
             fallback_event("1699999999", "timeout", "earlier run"),
             fallback_event("1700000000", "unreachable", "connection refused"),
@@ -19754,15 +19754,15 @@ mod tests {
     }
 
     /// The project-level auto-answer line for `config`.
-    fn project_line_for(config: TriageConfig, base_url: Option<&str>) -> Option<String> {
+    fn project_line_for(config: AutoAnswerConfig, base_url: Option<&str>) -> Option<String> {
         project_auto_answer_line(Some(&StatusAutoAnswer::Configured(config)), base_url)
     }
 
     #[test]
     fn status_shows_auto_answer_on_with_its_thresholds() {
-        let config = TriageConfig::with_thresholds(
-            devflow_core::triage::DEFAULT_THRESHOLD,
-            devflow_core::triage::DEFAULT_PRE_CHECK_THRESHOLD,
+        let config = AutoAnswerConfig::with_thresholds(
+            devflow_core::auto_answer::DEFAULT_THRESHOLD,
+            devflow_core::auto_answer::DEFAULT_PRE_CHECK_THRESHOLD,
         );
         let line = project_line_for(config, None).expect("an auto-answer line");
         assert_eq!(
@@ -19775,14 +19775,14 @@ mod tests {
     #[test]
     fn status_shows_auto_answer_off() {
         let mut state = triage_state("1");
-        let enabled = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
+        let enabled = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.7));
         assert_eq!(project_auto_answer_line(None, None), None);
         assert_eq!(triage_line(&state, None, None, None), None);
-        let off = project_line_for(TriageConfig::default(), None).expect("an auto-answer line");
+        let off = project_line_for(AutoAnswerConfig::default(), None).expect("an auto-answer line");
         assert_eq!(off, "  auto-answer: off (enabled = false in devflow.toml)");
         let on = project_line_for(enabled.clone(), None).expect("an auto-answer line");
         assert!(!on.contains("off"), "{on}");
-        state.triage_off = true;
+        state.auto_answer_off = true;
         let for_run = triage_line(&state, Some(&enabled), None, None).expect("a run line");
         assert_eq!(
             for_run,
@@ -19792,7 +19792,7 @@ mod tests {
 
     #[test]
     fn status_shows_escalate_all() {
-        let config = TriageConfig::with_thresholds(None, None);
+        let config = AutoAnswerConfig::with_thresholds(None, None);
         let line = project_line_for(config, None).expect("an auto-answer line");
         assert_eq!(
             line,
@@ -19802,7 +19802,7 @@ mod tests {
 
     #[test]
     fn status_names_a_non_default_endpoint() {
-        let config = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.7));
         let local = project_line_for(config.clone(), Some("http://127.0.0.1:9"))
             .expect("an auto-answer line");
         assert!(local.contains("via 127.0.0.1"), "{local}");
@@ -19844,7 +19844,7 @@ mod tests {
     #[test]
     fn a_model_mismatch_fallback_line_names_no_model() {
         let state = triage_state("1700000000");
-        let config = TriageConfig::with_thresholds(Some(0.5), Some(0.5));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         let key = (state.phase, state.started_at.clone());
         let mismatch = fallback_tallies_from(&fallback_event(
             "1700000000",
