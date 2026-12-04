@@ -1,4 +1,4 @@
-//! End-to-end tests of `devflow __triage-score` (Phase 54, D-01, D-04, D-05,
+//! End-to-end tests of `devflow __auto-answer-score` (Phase 54, D-01, D-04, D-05,
 //! D-06): synthetic projects are mined, each question is scored by a loopback
 //! Jev fake, and a counts-only report lands under the user data dir.
 //!
@@ -105,8 +105,8 @@ impl Fixture {
         }
     }
 
-    /// `<data>/triage`.
-    fn triage_dir(&self) -> PathBuf {
+    /// `<data>/triage`: the scored-data directory keeps its pre-rename name.
+    fn score_data_dir(&self) -> PathBuf {
         self.data.path().join("triage")
     }
 
@@ -115,7 +115,7 @@ impl Fixture {
     fn run(&self, fake: &FakeJev, key: Option<&str>) -> Output {
         let mut command = hermetic_devflow(&self.home);
         command
-            .arg("__triage-score")
+            .arg("__auto-answer-score")
             .arg("--project")
             .arg(project_arg("alpha", self.alpha.path()))
             .arg("--project")
@@ -125,7 +125,7 @@ impl Fixture {
         if let Some(key) = key {
             command.env("TYPESAFE_API_KEY", key);
         }
-        command.output().expect("run devflow __triage-score")
+        command.output().expect("run devflow __auto-answer-score")
     }
 }
 
@@ -155,7 +155,7 @@ fn scoring_a_synthetic_corpus_writes_a_counts_only_report() {
     let fake = answering_fake(5);
     let output = scored(&fixture, &fake);
 
-    let report_path = fixture.triage_dir().join("report.md");
+    let report_path = fixture.score_data_dir().join("report.md");
     let report = std::fs::read_to_string(&report_path).expect("report.md is written");
     for line in [
         "- alpha: decision 3, discuss 0, blocking-human 0",
@@ -212,7 +212,7 @@ fn scoring_never_puts_a_question_among_its_own_precedents() {
     let fake = answering_fake(5);
     scored(&fixture, &fake);
 
-    let lines = json_lines(&fixture.triage_dir().join("scores.jsonl"));
+    let lines = json_lines(&fixture.score_data_dir().join("scores.jsonl"));
     assert_eq!(lines.len(), 5);
     for line in &lines {
         let id = &line["entry_id"];
@@ -281,7 +281,7 @@ fn the_corpus_files_are_private_to_the_user() {
             .mode()
             & 0o777
     };
-    let dir = fixture.triage_dir();
+    let dir = fixture.score_data_dir();
     assert_eq!(mode(&dir), 0o700, "{}", dir.display());
     for name in ["corpus.jsonl", "scores.jsonl", "report.md"] {
         assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
@@ -294,10 +294,11 @@ fn the_report_names_no_question_text() {
     let fake = answering_fake(5);
     let output = scored(&fixture, &fake);
 
-    let report = std::fs::read_to_string(fixture.triage_dir().join("report.md")).expect("report");
+    let report =
+        std::fs::read_to_string(fixture.score_data_dir().join("report.md")).expect("report");
     let stdout = text(&output.stdout);
     let corpus =
-        std::fs::read_to_string(fixture.triage_dir().join("corpus.jsonl")).expect("corpus");
+        std::fs::read_to_string(fixture.score_data_dir().join("corpus.jsonl")).expect("corpus");
     for token in [ALPHA_TOKEN, BETA_TOKEN] {
         assert!(
             !report.contains(token),
@@ -322,9 +323,9 @@ fn scoring_without_a_key_is_refused() {
     assert!(stderr.contains("TYPESAFE_API_KEY"), "stderr:\n{stderr}");
     assert_eq!(fake.request_count(), 0);
     assert!(
-        !fixture.triage_dir().exists(),
+        !fixture.score_data_dir().exists(),
         "the refused run wrote {}",
-        fixture.triage_dir().display()
+        fixture.score_data_dir().display()
     );
     let stdout = text(&output.stdout);
     for line in [
@@ -333,4 +334,31 @@ fn scoring_without_a_key_is_refused() {
     ] {
         assert!(stdout.contains(line), "stdout lacks `{line}`:\n{stdout}");
     }
+}
+
+/// The hidden command was renamed with no alias: the old name is an unknown
+/// subcommand. `scoring_a_synthetic_corpus_writes_a_counts_only_report` runs
+/// the new name over the same fixture and succeeds.
+#[test]
+fn the_old_hidden_command_name_is_gone() {
+    let fixture = Fixture::new();
+    let output = hermetic_devflow(&fixture.home)
+        .arg("__triage-score")
+        .arg("--project")
+        .arg(project_arg("alpha", fixture.alpha.path()))
+        .env("DEVFLOW_DATA_DIR", fixture.data.path())
+        .output()
+        .expect("run devflow __triage-score");
+
+    assert!(!output.status.success(), "the old command name succeeded");
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("unrecognized subcommand '__triage-score'"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        !fixture.score_data_dir().exists(),
+        "the refused run wrote {}",
+        fixture.score_data_dir().display()
+    );
 }
