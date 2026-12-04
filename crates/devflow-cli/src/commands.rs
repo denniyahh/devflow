@@ -3656,7 +3656,7 @@ fn status_run_lines(state: &State) -> Vec<String> {
     lines
 }
 
-/// One run's triage fallbacks: how many, and the last one's reason and detail.
+/// One run's auto-answer fallbacks: how many, and the last one's reason and detail.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct FallbackTally {
     count: usize,
@@ -3664,16 +3664,16 @@ struct FallbackTally {
     last_detail: String,
 }
 
-/// Every run's triage fallbacks, keyed by phase and the run's `started_at`
-/// (a `triage_fallback` event's `run_started_at`, matched by value), from
+/// Every run's auto-answer fallbacks, keyed by phase and the run's `started_at`
+/// (an `auto_answer_fallback` event's `run_started_at`, matched by value), from
 /// one read of events.jsonl. A missing log is no fallbacks.
-fn triage_fallback_tallies(project_root: &Path) -> HashMap<(PhaseId, String), FallbackTally> {
+fn auto_answer_fallback_tallies(project_root: &Path) -> HashMap<(PhaseId, String), FallbackTally> {
     std::fs::read_to_string(events::events_path(project_root))
         .map(|contents| fallback_tallies_from(&contents))
         .unwrap_or_default()
 }
 
-/// [`triage_fallback_tallies`] over the text of events.jsonl.
+/// [`auto_answer_fallback_tallies`] over the text of events.jsonl.
 fn fallback_tallies_from(contents: &str) -> HashMap<(PhaseId, String), FallbackTally> {
     let mut tallies: HashMap<(PhaseId, String), FallbackTally> = HashMap::new();
     for event in contents
@@ -3721,7 +3721,7 @@ impl StatusAutoAnswer {
 /// nor a leftover `[triage]` table, so a project that never configured
 /// auto-answer gets no auto-answer line. Every form but `None` goes through
 /// the config reader, whose warning reaches stderr.
-fn status_triage_config(project_root: &Path) -> Option<StatusAutoAnswer> {
+fn status_auto_answer_config(project_root: &Path) -> Option<StatusAutoAnswer> {
     let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
     let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
         config::auto_answer_config(project_root);
@@ -3750,7 +3750,7 @@ fn url_host(base_url: &str) -> Option<String> {
 fn via_host(base_url: Option<&str>) -> String {
     base_url
         .and_then(url_host)
-        .filter(|host| host != crate::triage_client::TYPESAFE_API_HOST)
+        .filter(|host| host != crate::auto_answer_client::TYPESAFE_API_HOST)
         .map_or(String::new(), |host| format!(" via {host}"))
 }
 
@@ -3799,7 +3799,7 @@ const MODEL_MISMATCH_TEXT: &str = "Jev answered with a model other than the conf
 /// is off for this run; `None` otherwise, or when the project has no
 /// `[auto_answer]` table. A model-mismatch fallback shows
 /// [`MODEL_MISMATCH_TEXT`] instead of its detail.
-fn triage_line(
+fn auto_answer_line(
     state: &State,
     config: Option<&AutoAnswerConfig>,
     tally: Option<&FallbackTally>,
@@ -3897,7 +3897,7 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
     let mut current_worktree: Option<PathBuf> = None;
     // devflow.toml is read once per call, not per phase; the project-level
     // auto-answer line is printed once, right after `project_root:`.
-    let auto_answer = status_triage_config(project_root);
+    let auto_answer = status_auto_answer_config(project_root);
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
     let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
     if rows.is_empty() {
@@ -3919,9 +3919,9 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
         let mut last_events = events::last_events_by_phase(project_root);
         // The fallback tallies are read once per call, not per phase, and
         // not at all for a project without an `[auto_answer]` table.
-        let triage = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
-        let fallbacks = triage
-            .map(|_| triage_fallback_tallies(project_root))
+        let auto_answer_config = auto_answer.as_ref().and_then(StatusAutoAnswer::config);
+        let fallbacks = auto_answer_config
+            .map(|_| auto_answer_fallback_tallies(project_root))
             .unwrap_or_default();
         println!("project_root: {}", project_root.display());
         if let Some(line) = &project_line {
@@ -3942,7 +3942,9 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
                     println!("{line}");
                 }
                 let tally = fallbacks.get(&(*phase, state.started_at.clone()));
-                if let Some(line) = triage_line(state, triage, tally, base_url.as_deref()) {
+                if let Some(line) =
+                    auto_answer_line(state, auto_answer_config, tally, base_url.as_deref())
+                {
                     println!("{line}");
                 }
                 current_worktree = current_worktree.or_else(|| state.worktree_path.clone());
@@ -7990,8 +7992,8 @@ mod tests {
         }
     }
 
-    /// A phase-54 log with one question triage decided and one it escalated
-    /// that the operator has not answered.
+    /// A phase-54 log, written under the pre-rename names, with one question
+    /// auto-answer decided and one it escalated that the operator has not answered.
     fn write_triaged_and_escalated_questions(root: &Path) {
         let triage = |outcome: &str, reason: Option<&str>| {
             let mut fields = serde_json::json!({
@@ -8101,7 +8103,7 @@ mod tests {
         )
     }
 
-    /// Criterion 3 / D-15: an override of a triage-decided question is one
+    /// Criterion 3 / D-15: an override of an auto-answer-decided question is one
     /// `question_overridden` event, and the ledger lists it beside the
     /// original answer.
     #[test]
@@ -19679,8 +19681,8 @@ mod tests {
         assert_eq!(local_utc_offset_secs(TZ_TEST_INSTANT), Some(-18_000));
     }
 
-    /// A run state for the triage line, started at `started_at`.
-    fn triage_state(started_at: &str) -> State {
+    /// A run state for the auto-answer line, started at `started_at`.
+    fn auto_answer_state(started_at: &str) -> State {
         let mut state = State::new(
             PhaseId::from(54),
             AgentKind::Claude,
@@ -19691,7 +19693,7 @@ mod tests {
         state
     }
 
-    /// A `triage_fallback` line for phase 54 and the run `run_started_at`,
+    /// An `auto_answer_fallback` line for phase 54 and the run `run_started_at`,
     /// all at the same `ts` second.
     fn fallback_event(run_started_at: &str, reason: &str, detail: &str) -> String {
         serde_json::json!({
@@ -19727,8 +19729,8 @@ mod tests {
     }
 
     #[test]
-    fn status_says_triage_fell_back() {
-        let state = triage_state("1700000000");
+    fn status_says_auto_answer_fell_back() {
+        let state = auto_answer_state("1700000000");
         let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         let log = [
             fallback_event("1699999999", "timeout", "earlier run"),
@@ -19737,8 +19739,8 @@ mod tests {
         .join("\n");
         let tallies = fallback_tallies_from(&log);
         let key = (state.phase, state.started_at.clone());
-        let line =
-            triage_line(&state, Some(&config), tallies.get(&key), None).expect("a triage line");
+        let line = auto_answer_line(&state, Some(&config), tallies.get(&key), None)
+            .expect("an auto-answer line");
         assert!(line.starts_with("  auto-answer:"), "{line}");
         assert!(line.contains("fell back"), "{line}");
         assert!(line.contains("unreachable"), "{line}");
@@ -19748,7 +19750,7 @@ mod tests {
         );
         assert!(!line.contains("earlier run"), "{line}");
 
-        assert_eq!(triage_line(&state, Some(&config), None, None), None);
+        assert_eq!(auto_answer_line(&state, Some(&config), None, None), None);
         let only_earlier = fallback_tallies_from(&fallback_event("1699999999", "timeout", "x"));
         assert!(!only_earlier.contains_key(&key), "{only_earlier:?}");
     }
@@ -19774,16 +19776,16 @@ mod tests {
 
     #[test]
     fn status_shows_auto_answer_off() {
-        let mut state = triage_state("1");
+        let mut state = auto_answer_state("1");
         let enabled = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.7));
         assert_eq!(project_auto_answer_line(None, None), None);
-        assert_eq!(triage_line(&state, None, None, None), None);
+        assert_eq!(auto_answer_line(&state, None, None, None), None);
         let off = project_line_for(AutoAnswerConfig::default(), None).expect("an auto-answer line");
         assert_eq!(off, "  auto-answer: off (enabled = false in devflow.toml)");
         let on = project_line_for(enabled.clone(), None).expect("an auto-answer line");
         assert!(!on.contains("off"), "{on}");
         state.auto_answer_off = true;
-        let for_run = triage_line(&state, Some(&enabled), None, None).expect("a run line");
+        let for_run = auto_answer_line(&state, Some(&enabled), None, None).expect("a run line");
         assert_eq!(
             for_run,
             "  auto-answer: off for this run (--no-auto-answer)"
@@ -19818,7 +19820,7 @@ mod tests {
         if let Some(contents) = contents {
             std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
         }
-        project_auto_answer_line(status_triage_config(dir.path()).as_ref(), None)
+        project_auto_answer_line(status_auto_answer_config(dir.path()).as_ref(), None)
     }
 
     #[test]
@@ -19843,7 +19845,7 @@ mod tests {
 
     #[test]
     fn a_model_mismatch_fallback_line_names_no_model() {
-        let state = triage_state("1700000000");
+        let state = auto_answer_state("1700000000");
         let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         let key = (state.phase, state.started_at.clone());
         let mismatch = fallback_tallies_from(&fallback_event(
@@ -19851,8 +19853,8 @@ mod tests {
             "model_mismatch",
             "the response's `model` is not the configured jev-1.14.0",
         ));
-        let line =
-            triage_line(&state, Some(&config), mismatch.get(&key), None).expect("a fallback line");
+        let line = auto_answer_line(&state, Some(&config), mismatch.get(&key), None)
+            .expect("a fallback line");
         assert!(
             line.contains(
                 "last: model_mismatch (Jev answered with a model other than the configured one)"
@@ -19863,8 +19865,8 @@ mod tests {
         // Control: any other reason keeps its recorded detail.
         let timeout =
             fallback_tallies_from(&fallback_event("1700000000", "timeout", "no reply in 2 s"));
-        let line =
-            triage_line(&state, Some(&config), timeout.get(&key), None).expect("a fallback line");
+        let line = auto_answer_line(&state, Some(&config), timeout.get(&key), None)
+            .expect("a fallback line");
         assert!(line.contains("last: timeout (no reply in 2 s)"), "{line}");
     }
 }

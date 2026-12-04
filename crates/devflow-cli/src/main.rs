@@ -22,7 +22,7 @@ mod pipeline_gate;
 
 mod ask_server;
 
-mod triage_client;
+mod auto_answer_client;
 
 mod auto_answer_score;
 
