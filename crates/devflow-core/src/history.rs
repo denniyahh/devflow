@@ -1207,6 +1207,47 @@ mod tests {
         assert_eq!(json["escalated"], serde_json::json!([]), "{json}");
     }
 
+    /// The question ids of the ledger JSON's `section`, empty when it has none.
+    fn section_ids<'a>(json: &'a serde_json::Value, section: &str) -> Vec<&'a str> {
+        json[section]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry["question_id"].as_str().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_standing_answer_is_its_own_ledger_section() {
+        let mut rule_asked = asked(10, "q-rule", "Research before planning?");
+        rule_asked["standing_answer"] =
+            serde_json::json!({"name": "research-first", "option_id": "keep"});
+        rule_asked.as_object_mut().unwrap().remove("gate_id");
+        let mut rule_answer = answered(11, "q-rule", serde_json::json!({"option_id": "keep"}));
+        rule_answer["policy"] = serde_json::json!(events::ANSWERING_POLICY_STANDING_ANSWER);
+        rule_answer["answered_by"] = serde_json::json!("rule:research-first");
+        rule_answer.as_object_mut().unwrap().remove("gate_id");
+
+        let ledger = ledger_of(&[
+            rule_asked,
+            rule_answer,
+            asked(20, "q-op", "Drop the cache?"),
+            answered(21, "q-op", serde_json::json!({"option_id": "drop"})),
+        ]);
+
+        let json = serde_json::to_value(&ledger).unwrap();
+        assert_eq!(section_ids(&json, "standing"), ["q-rule"], "{json}");
+        assert_eq!(section_ids(&json, "escalated"), ["q-op"], "{json}");
+        assert!(section_ids(&json, "decided").is_empty(), "{json}");
+        assert_eq!(
+            json["standing"][0]["standing_answer"]["name"], "research-first",
+            "{json}"
+        );
+    }
+
     #[test]
     fn entries_keep_log_order_within_one_second() {
         let ledger = ledger_of(&[
