@@ -6534,9 +6534,15 @@ fn approvable_proposal(
     }
     // An approval that landed after this proposal was measured moves the
     // reference its cap counts from: resolve the thresholds in force again
-    // under the lock (the read above already printed the warnings).
-    let now = config::auto_answer_config_to(project_root, &mut std::io::sink());
-    if let Some(key) = calibration::exceeds_cap(proposal, &InForce::of(&now)) {
+    // under the lock (the read above already printed the warnings). A
+    // config that cannot be resolved again records nothing (DR-3).
+    let now = calibration::in_force_now(project_root, &config.model).map_err(|reason| {
+        CliError::Message(format!(
+            "the thresholds in force could not be resolved again under the calibration lock \
+             ({reason}); nothing was written"
+        ))
+    })?;
+    if let Some(key) = calibration::exceeds_cap(proposal, &now) {
         return refused(format!(
             "proposal {proposal_id} would loosen the {key} threshold by more than 0.05 from the \
              value in force now; nothing was written. A later proposal is measured from it"
