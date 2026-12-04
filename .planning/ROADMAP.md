@@ -660,7 +660,7 @@ Plans:
 **Goal:** Decision triage is renamed auto-answer (#380), operator standing rules answer matching agent questions without a gate (#379), and auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
 **Requirements**: in this order: #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #379 (standing answers, operator 2026-11-30); #386 (continual calibration with an audit sample, operator 2026-12-01). To settle in discuss (operator 2026-12-01): whether an answer given by a standing rule counts as an operator decision when Jev recalibrates. Before this phase starts (operator 2026-12-02): #305 and #292 land on a fix branch
 **Depends on:** Phase 54.3
-**Plans:** 13/13 plans executed
+**Plans:** 13/19 plans executed
 
 Plans:
 **Wave 1**
@@ -701,6 +701,20 @@ Plans:
 
 **Wave 13** *(blocked on Wave 12 completion)*
 - [x] 54.4-11-PLAN.md — #386: defaults only for the measured model, other models escalate while scored, a model change starts a new calibration epoch, an unreadable log is an error
+
+**Wave 14** *(gap closure; blocked on Wave 13 completion)*
+- [ ] 54.4-14-PLAN.md — #379: one read of devflow.toml per question, duplicate rule names counted before validation, an unreadable devflow.toml or non-table auto_answer reported (G-54.4-4, G-54.4-5, G-54.4-11)
+- [ ] 54.4-15-PLAN.md — #379, #380: a question asked twice mined once, the allowlist check reads only scanned lines, skip-event docs match the rules listed (G-54.4-14, G-54.4-15, G-54.4-16)
+- [ ] 54.4-16-PLAN.md — #386: a torn event line is an error for the epoch and the window, a held window counted at a pre-check that meets the rule (G-54.4-8, G-54.4-9)
+
+**Wave 15** *(blocked on Wave 14 completion)*
+- [ ] 54.4-17-PLAN.md — #386: the answer is sent before calibration takes its lock, a bounded lock wait, an audited question's answer is a window label (G-54.4-18, G-54.4-10)
+
+**Wave 16** *(blocked on Wave 15 completion)*
+- [ ] 54.4-18-PLAN.md — #386: an unusable re-read under the lock refuses the write, the approval cap recheck proven under overlap, approve refuses a proposal outside the floors (G-54.4-6, G-54.4-7, G-54.4-12)
+
+**Wave 17** *(blocked on Wave 16 completion)*
+- [ ] 54.4-19-PLAN.md — #386: a damaged calibration history clears the free keys, approve reports an epoch change during the write, status proofs and docs for the event-log and held-window fixes (G-54.4-17, G-54.4-13)
 
 ### Phase 55: Failover Generalized
 
