@@ -36,7 +36,7 @@ use devflow_core::question::{
     AnswererKind, AskAnswer, QuestionChoice, QuestionSpec, answerer_kind, render_question_context,
 };
 use devflow_core::stage::Stage;
-use devflow_core::standing_answer::{self, RuleMatch, match_rules};
+use devflow_core::standing_answer::{self, RuleMatch, SkipReason, match_rules};
 use devflow_core::state::State;
 use devflow_core::{auto_answer, config, corpus, events, workflow};
 use serde_json::{Value, json};
@@ -631,6 +631,10 @@ struct OpenQuestion {
     /// Why auto-answer could not score the question, and its detail, recorded as
     /// `auto_answer_fallback` when the gate opens; `None` for any other outcome.
     fallback: Option<(FallbackReason, String)>,
+    /// Why matching standing answers stepped aside, and their names, recorded
+    /// as `standing_answer_skipped` once the question's `question_asked` is on
+    /// the log; `None` when no rule matched or a rule answered.
+    standing_skip: Option<(SkipReason, Vec<String>)>,
 }
 
 /// What auto-answer did with a question's first call.
@@ -697,8 +701,9 @@ impl Worker for AskServer {
                     gate: None,
                     auto_answer: None,
                     fallback: None,
+                    standing_skip: None,
                 };
-                let reply = match self.standing_answer(&question, control) {
+                let reply = match self.standing_answer(&mut question, control) {
                     RuleStep::ToGate => return self.hold(question, control),
                     RuleStep::Answered(answer) => Some(answered_result(&answer)),
                     RuleStep::Ended(reply) => reply,
@@ -780,10 +785,22 @@ impl AskServer {
     /// after the call is re-checked (ended, deadline, run binding) and both of
     /// its event lines are appended; a rule answer that cannot be recorded
     /// sends the question to the operator, never on to Jev.
-    fn standing_answer(&self, question: &OpenQuestion, control: &CallControl<'_>) -> RuleStep {
+    /// Rules that step aside are stashed on `question` for its record; a
+    /// `recommended` rule whose condition does not hold sends the question to
+    /// the operator (#379).
+    fn standing_answer(&self, question: &mut OpenQuestion, control: &CallControl<'_>) -> RuleStep {
         let rules = config::standing_answers(&self.args.project);
-        let RuleMatch::Answer { rule, option_id } = match_rules(&question.spec, &rules) else {
-            return RuleStep::Continue;
+        let (rule, option_id) = match match_rules(&question.spec, &rules) {
+            RuleMatch::Answer { rule, option_id } => (rule, option_id),
+            RuleMatch::ToOperator { rules } => {
+                question.standing_skip = Some((SkipReason::RecommendationDiffers, rules));
+                return RuleStep::ToGate;
+            }
+            RuleMatch::Skipped { reason, rules } => {
+                question.standing_skip = Some((reason, rules));
+                return RuleStep::Continue;
+            }
+            _ => return RuleStep::Continue,
         };
         if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
             return RuleStep::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
@@ -834,7 +851,26 @@ impl AskServer {
             if let AutoAnswerOutcome::Decided { option_id, .. } = &outcome {
                 let fields = outcome.event_fields(&config);
                 match record_decision(&self.args, &question.spec, option_id, fields) {
-                    Ok(answer) => return AutoAnswered::Answered(answer),
+                    Ok(answer) => {
+                        // Both of the question's lines are on the log.
+                        if let Some((reason, rules)) = &question.standing_skip {
+                            emit_standing_answer_skipped(
+                                &self.args,
+                                &question.spec,
+                                *reason,
+                                rules,
+                                &mut |event, fields| {
+                                    events::try_emit(
+                                        &self.args.project,
+                                        self.args.phase,
+                                        event,
+                                        fields,
+                                    )
+                                },
+                            );
+                        }
+                        return AutoAnswered::Answered(answer);
+                    }
                     Err(error) => {
                         eprintln!(
                             "devflow __ask: could not record the auto-answer to question {} \
@@ -1082,7 +1118,15 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
             phase.padded()
         );
         emit_question_gate_fired(args, spec, &gate_id);
-        emit_question_asked(args, spec, &gate_id, question.auto_answer.as_ref());
+        // The gate stays open whether or not its lines could be recorded.
+        let _ = record_opened_question(
+            args,
+            spec,
+            &gate_id,
+            question.auto_answer.as_ref(),
+            question.standing_skip.as_ref(),
+            &mut |event, fields| events::try_emit(root, phase, event, fields),
+        );
         if let Some((reason, detail)) = &question.fallback {
             emit_auto_answer_fallback(args, spec, *reason, detail);
         }
@@ -1265,20 +1309,71 @@ fn emit_question_gate_fired(args: &AskArgs, spec: &QuestionSpec, gate_id: &GateI
     );
 }
 
+/// The appender the event recorders write through: `events::try_emit` in
+/// the server, a recorder in tests.
+type Append<'a> = dyn FnMut(&str, Value) -> std::io::Result<()> + 'a;
+
+/// Record `question_asked` for `spec`'s open gate (D-15), then the stashed
+/// `standing_skip`, only once `question_asked` is on the log, so the log
+/// never holds a skip for a question it does not hold.
+fn record_opened_question(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    gate_id: &GateId,
+    auto_answer: Option<&Value>,
+    standing_skip: Option<&(SkipReason, Vec<String>)>,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    emit_question_asked(args, spec, gate_id, auto_answer, append)?;
+    if let Some((reason, rules)) = standing_skip {
+        emit_standing_answer_skipped(args, spec, *reason, rules, append);
+    }
+    Ok(())
+}
+
 /// Record `question_asked` for `spec`'s open gate (D-15), with its `auto_answer`
-/// object when auto-answer ran.
+/// object when auto-answer ran; a failed append is warned about and returned.
 fn emit_question_asked(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate_id: &GateId,
     auto_answer: Option<&Value>,
-) {
-    events::emit(
-        &args.project,
-        args.phase,
+    append: &mut Append<'_>,
+) -> std::io::Result<()> {
+    append(
         events::QUESTION_ASKED,
         question_asked_fields(args, spec, Some(gate_id), auto_answer),
-    );
+    )
+    .inspect_err(|error| {
+        eprintln!(
+            "warning: could not record the question_asked event for question {} ({error})",
+            spec.question_id
+        );
+    })
+}
+
+/// Record `standing_answer_skipped` for `spec`: why its matching rules did not
+/// answer. Its failure is a warning only.
+fn emit_standing_answer_skipped(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    reason: SkipReason,
+    rules: &[String],
+    append: &mut Append<'_>,
+) {
+    let fields = json!({
+        "stage": args.stage.to_string(),
+        "question_id": spec.question_id,
+        "reason": reason.as_str(),
+        "rules": rules,
+    });
+    if let Err(error) = append(events::STANDING_ANSWER_SKIPPED, fields) {
+        eprintln!(
+            "warning: could not record the standing_answer_skipped event for question {} \
+             ({error})",
+            spec.question_id
+        );
+    }
 }
 
 /// Record `auto_answer_fallback` for `spec` (D-19), beside its `question_asked`
@@ -2018,12 +2113,12 @@ mod tests {
 
             let names: Vec<&str> = appended.iter().map(|(name, _)| name.as_str()).collect();
             if asked_fails {
-                assert!(result.is_err(), "a failed question_asked returned Ok");
                 assert_eq!(
                     names,
                     ["question_asked"],
                     "a skip after a failed question_asked"
                 );
+                assert!(result.is_err(), "a failed question_asked returned Ok");
             } else {
                 assert!(result.is_ok(), "{result:?}");
                 assert_eq!(names, ["question_asked", "standing_answer_skipped"]);
