@@ -210,14 +210,21 @@ pub struct InForce {
     pub threshold: Option<f64>,
     /// The pre-check threshold.
     pub pre_check_threshold: Option<f64>,
+    /// The `devflow.toml` option threshold in force, if the key is set.
+    pub explicit_threshold: Option<f64>,
+    /// The `devflow.toml` pre-check threshold in force, if the key is set.
+    pub explicit_pre_check_threshold: Option<f64>,
 }
 
 impl InForce {
-    /// The configuration's two thresholds.
+    /// The configuration's two thresholds. The explicit keys stay `None`
+    /// until Plan 09 reads the threshold sources.
     pub fn of(config: &AutoAnswerConfig) -> InForce {
         InForce {
             threshold: config.threshold,
             pre_check_threshold: config.pre_check_threshold,
+            explicit_threshold: None,
+            explicit_pre_check_threshold: None,
         }
     }
 }
@@ -369,6 +376,14 @@ pub struct Proposal {
     pub in_force_threshold: Option<f64>,
     /// The pre-check threshold in force when it was made.
     pub in_force_pre_check_threshold: Option<f64>,
+    /// The `devflow.toml` option threshold it was measured with; null when
+    /// the key was not set.
+    #[serde(default)]
+    pub explicit_threshold: Option<f64>,
+    /// The `devflow.toml` pre-check threshold it was measured with; null
+    /// when the key was not set.
+    #[serde(default)]
+    pub explicit_pre_check_threshold: Option<f64>,
 }
 
 impl Proposal {
@@ -653,7 +668,14 @@ fn build_proposal(
         bounded_by,
         in_force_threshold: in_force.threshold,
         in_force_pre_check_threshold: in_force.pre_check_threshold,
+        explicit_threshold: in_force.explicit_threshold,
+        explicit_pre_check_threshold: in_force.explicit_pre_check_threshold,
     }
+}
+
+/// Stand-in until GREEN: never reports a cap.
+pub fn exceeds_cap(_proposal: &Proposal, _in_force: &InForce) -> Option<&'static str> {
+    None
 }
 
 /// [`assess`] narrowed to the proposal.
@@ -1294,6 +1316,8 @@ mod tests {
             bounded_by: Vec::new(),
             in_force_threshold: Some(0.92),
             in_force_pre_check_threshold: Some(0.37),
+            explicit_threshold: None,
+            explicit_pre_check_threshold: None,
         }
     }
 
@@ -1853,5 +1877,203 @@ mod tests {
             proposal.bounded_by,
             vec!["pre_check_cap", "option_cap", "option_floor"]
         );
+    }
+
+    const UNMEASURED_MODEL: &str = "jev-1.15.0";
+
+    /// In force with `devflow.toml` keys set: an explicit key is the value
+    /// in force; an unset one is at its default.
+    fn pinned(explicit_threshold: Option<f64>, explicit_pre_check: Option<f64>) -> InForce {
+        InForce {
+            threshold: explicit_threshold.or(auto_answer::DEFAULT_THRESHOLD),
+            pre_check_threshold: explicit_pre_check.or(auto_answer::DEFAULT_PRE_CHECK_THRESHOLD),
+            explicit_threshold,
+            explicit_pre_check_threshold: explicit_pre_check,
+        }
+    }
+
+    fn thresholds_at(model: &str, pre_check: f64, option: f64) -> Proposal {
+        Proposal {
+            outcome: ProposalOutcome::Thresholds,
+            pre_check_threshold: Some(pre_check),
+            threshold: Some(option),
+            ..proposal_at(model, 20, FIRST_ID)
+        }
+    }
+
+    fn thresholds(pre_check: f64, option: f64) -> ProposedThresholds {
+        ProposedThresholds::Thresholds { pre_check, option }
+    }
+
+    /// 20 labels at accept 0.30 / top 0.90, all agreeing: the rule's pair
+    /// sits exactly at the floors.
+    #[test]
+    fn an_unmeasured_model_is_bounded_only_by_the_floors() {
+        let unmeasured = AutoAnswerConfig {
+            model: UNMEASURED_MODEL.to_string(),
+            ..AutoAnswerConfig::with_thresholds(None, None)
+        };
+        let groups = [(20, 0.3, 0.9, option_a())];
+        let window = window_with(&groups, &unmeasured);
+
+        let proposal = proposal_of(assess(&window, &InForce::of(&unmeasured)));
+
+        assert_eq!(proposal.proposed(), thresholds(0.3, 0.9), "{proposal:?}");
+        assert!(proposal.bounded_by.is_empty(), "{proposal:?}");
+
+        // The default model's cap from 0.37 leaves no label at 0.32.
+        let measured = window_with(&groups, &config());
+        match assess(&measured, &in_force(None, None)) {
+            Assessment::Held {
+                pre_check,
+                option,
+                pre_check_answered,
+                ..
+            } => assert_eq!((pre_check, option, pre_check_answered), (0.32, 0.9, 0)),
+            other => panic!("expected Held, got {other:?}"),
+        }
+    }
+
+    /// 20 labels at accept 0.95 / top 0.90 agree and 3 at accept 0.40 / top
+    /// 0.92 answered in own words: the rule gives (0.95, 0.90); at the
+    /// explicit pre-check 0.40, 23 answer and 20 agree on each key.
+    #[test]
+    fn an_explicit_pre_check_below_the_rules_holds_the_proposal() {
+        let window = window_with(
+            &[(20, 0.95, 0.9, option_a()), (3, 0.4, 0.92, own_words())],
+            &config(),
+        );
+
+        let proposal = proposal_of(assess(&window, &InForce::of(&config())));
+        assert_eq!(proposal.proposed(), thresholds(0.95, 0.9), "{proposal:?}");
+        assert!(proposal.bounded_by.is_empty(), "{proposal:?}");
+
+        assert_eq!(
+            assess(&window, &pinned(None, Some(0.40))),
+            Assessment::Held {
+                pre_check: 0.4,
+                option: 0.9,
+                pre_check_answered: 23,
+                pre_check_agreeing: 20,
+                option_answered: 23,
+                option_agreeing: 20,
+                pre_check_meets_rule: false,
+                option_meets_rule: false,
+            }
+        );
+    }
+
+    /// The rule gives (0.40, 0.95) at 38 of 40; at the explicit pre-check
+    /// 0.60 only the 20 labels at accept 0.99 remain, 18 of them agreeing.
+    #[test]
+    fn an_explicit_key_pins_the_pair_the_other_is_measured_at() {
+        let window = window_with(
+            &[
+                (18, 0.99, 0.95, option_a()),
+                (2, 0.99, 0.95, option_b()),
+                (20, 0.4, 0.95, option_a()),
+            ],
+            &config(),
+        );
+
+        let proposal = proposal_of(assess(&window, &InForce::of(&config())));
+        assert_eq!(proposal.proposed(), thresholds(0.4, 0.95), "{proposal:?}");
+
+        assert_eq!(
+            assess(&window, &pinned(None, Some(0.60))),
+            Assessment::Held {
+                pre_check: 0.6,
+                option: 0.95,
+                pre_check_answered: 20,
+                pre_check_agreeing: 20,
+                option_answered: 20,
+                option_agreeing: 18,
+                pre_check_meets_rule: true,
+                option_meets_rule: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_proposal_records_the_explicit_thresholds_it_was_measured_with() {
+        let window = window_of(&window_21_2_17(), &config());
+
+        let proposal = proposal_of(assess(&window, &pinned(None, Some(0.99))));
+
+        assert_eq!(proposal.proposed(), thresholds(0.99, 0.95), "{proposal:?}");
+        assert_eq!(proposal.proposed_option, counts(0.95, 21, 21));
+        assert_eq!(proposal.bounded_by, vec!["option_cap", "option_floor"]);
+        let line: Value = serde_json::from_str(&proposal_line(&proposal).unwrap()).unwrap();
+        assert_eq!(line["explicit_pre_check_threshold"], json!(0.99), "{line}");
+        assert_eq!(line.get("explicit_threshold"), Some(&Value::Null), "{line}");
+    }
+
+    #[test]
+    fn exceeds_cap_counts_from_the_reference_it_is_given() {
+        let loose = thresholds_at(MODEL, 0.40, 0.99);
+        let high = in_force(Some(0.99), Some(0.50));
+
+        assert_eq!(exceeds_cap(&loose, &in_force(Some(0.92), Some(0.37))), None);
+        assert_eq!(exceeds_cap(&loose, &high), Some("pre-check"));
+        let high_pinned = InForce {
+            explicit_pre_check_threshold: Some(0.5),
+            ..high
+        };
+        assert_eq!(exceeds_cap(&loose, &high_pinned), None);
+        let option_low = thresholds_at(MODEL, 0.40, 0.93);
+        assert_eq!(
+            exceeds_cap(&option_low, &in_force(Some(0.99), Some(0.37))),
+            Some("option")
+        );
+        assert_eq!(exceeds_cap(&proposal_at(MODEL, 20, FIRST_ID), &high), None);
+        let at_floors = thresholds_at(UNMEASURED_MODEL, 0.30, 0.90);
+        assert_eq!(exceeds_cap(&at_floors, &in_force(None, None)), None);
+        let default_at_floors = thresholds_at(MODEL, 0.30, 0.90);
+        assert_eq!(
+            exceeds_cap(&default_at_floors, &in_force(None, None)),
+            Some("pre-check")
+        );
+    }
+
+    #[test]
+    fn a_proposal_whose_pair_contradicts_its_pins_is_unreadable() {
+        let (_dir, root) = project();
+        let pinned_pre = |id: &str, pre_check: f64| Proposal {
+            proposal_id: id.to_string(),
+            explicit_pre_check_threshold: Some(0.4),
+            ..thresholds_at(MODEL, pre_check, 0.9)
+        };
+        let consistent_pin = pinned_pre(FIRST_ID, 0.4);
+        let contradicted_pre = pinned_pre("00000000000000b1", 0.95);
+        let contradicted_option = Proposal {
+            proposal_id: "00000000000000b2".to_string(),
+            explicit_threshold: Some(0.95),
+            ..thresholds_at(MODEL, 0.4, 0.9)
+        };
+        let escalate = Proposal {
+            explicit_threshold: Some(0.95),
+            ..proposal_at(MODEL, 20, SECOND_ID)
+        };
+        let lines: Vec<String> = [
+            consistent_pin,
+            contradicted_pre,
+            contradicted_option,
+            escalate,
+        ]
+        .iter()
+        .map(|proposal| proposal_line(proposal).unwrap())
+        .collect();
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        std::fs::write(calibration_path(&root), lines.join("\n") + "\n").unwrap();
+
+        let history = read_history(&root).unwrap();
+
+        let ids: Vec<&str> = history
+            .proposals
+            .iter()
+            .map(|proposal| proposal.proposal_id.as_str())
+            .collect();
+        assert_eq!(ids, vec![FIRST_ID, SECOND_ID]);
+        assert_eq!(history.unreadable_lines, 2);
     }
 }
