@@ -1615,4 +1615,136 @@ mod tests {
         assert!(control.enabled, "a bool enabled turns triage on");
         assert_eq!(control_warnings, "");
     }
+
+    /// The rules `contents` (no devflow.toml for `None`) holds, and the warnings.
+    fn rules_for(contents: Option<&str>) -> (Vec<StandingAnswer>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        let mut sink = Vec::new();
+        let rules = standing_answers_to(dir.path(), &mut sink);
+        (rules, written(sink))
+    }
+
+    /// The names of `rules`, in order.
+    fn rule_names(rules: &[StandingAnswer]) -> Vec<&str> {
+        rules.iter().map(|rule| rule.name.as_str()).collect()
+    }
+
+    const VALID_RULE: &str = "[[standing_answer]]\nname = \"research-first\"\n\
+         question_prefix = \"Research before planning\"\nrecommended = \"research\"\n";
+
+    #[test]
+    fn standing_answers_are_read_in_file_order() {
+        let (rules, warnings) = rules_for(Some(&format!(
+            "{VALID_RULE}\n[[standing_answer]]\nname = \"always-skip\"\n\
+             question_prefix = \"Skip?\"\noption = \"skip\"\n"
+        )));
+        assert_eq!(warnings, "");
+        assert_eq!(rule_names(&rules), ["research-first", "always-skip"]);
+        assert_eq!(rules[0].question_prefix, "Research before planning");
+        assert_eq!(
+            rules[0].answer,
+            RuleAnswer::Recommended("research".to_string())
+        );
+        assert_eq!(rules[1].answer, RuleAnswer::Option("skip".to_string()));
+    }
+
+    #[test]
+    fn no_standing_answers_is_no_rules_and_no_warning() {
+        for contents in [None, Some("[auto_answer]\nenabled = true\n")] {
+            let (rules, warnings) = rules_for(contents);
+            assert!(rules.is_empty(), "{contents:?}: {rules:?}");
+            assert_eq!(warnings, "", "{contents:?}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_standing_answer_warns_and_is_skipped() {
+        let invalid = [
+            ("question_prefix = \"Q\"\noption = \"a\"\n", "name"),
+            (
+                "name = \"Bad Name\"\nquestion_prefix = \"Q\"\noption = \"a\"\n",
+                "name",
+            ),
+            (
+                "name = \"empty\"\nquestion_prefix = \"\"\noption = \"a\"\n",
+                "question_prefix",
+            ),
+            (
+                "name = \"both\"\nquestion_prefix = \"Q\"\nrecommended = \"a\"\noption = \"a\"\n",
+                "recommended",
+            ),
+            (
+                "name = \"neither\"\nquestion_prefix = \"Q\"\n",
+                "recommended",
+            ),
+            (
+                "name = \"unknown-key\"\nquestion_prefix = \"Q\"\noption = \"a\"\n\
+                 options = [\"research\"]\n",
+                "options",
+            ),
+            (
+                "name = \"number\"\nquestion_prefix = \"Q\"\nrecommended = 3\n",
+                "recommended",
+            ),
+        ];
+        let mut contents = VALID_RULE.to_string();
+        for (entry, _) in invalid {
+            contents.push_str(&format!("\n[[standing_answer]]\n{entry}"));
+        }
+
+        let (rules, warnings) = rules_for(Some(&contents));
+
+        assert_eq!(rule_names(&rules), ["research-first"], "{warnings}");
+        let lines: Vec<&str> = warnings.lines().collect();
+        assert_eq!(lines.len(), invalid.len(), "{warnings}");
+        for (index, (line, (_, problem))) in lines.iter().zip(invalid).enumerate() {
+            let position = format!("#{} ", index + 2);
+            assert!(
+                line.starts_with(&format!(
+                    "warning: devflow.toml [[standing_answer]] {position}"
+                )),
+                "{line}"
+            );
+            assert!(line.contains(problem), "{line} names {problem}");
+            assert!(line.ends_with("; it is skipped"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_duplicate_rule_name_skips_every_rule_with_it() {
+        let rule = |name: &str| {
+            format!(
+                "[[standing_answer]]\nname = \"{name}\"\nquestion_prefix = \"Q\"\n\
+                 option = \"a\"\n"
+            )
+        };
+        let (rules, warnings) = rules_for(Some(&format!(
+            "{}\n{}\n{}",
+            rule("x"),
+            rule("y"),
+            rule("x")
+        )));
+        assert_eq!(rule_names(&rules), ["y"], "{warnings}");
+        let lines: Vec<&str> = warnings.lines().collect();
+        assert_eq!(lines.len(), 1, "{warnings}");
+        assert!(
+            lines[0].starts_with("warning: devflow.toml [[standing_answer]]"),
+            "{warnings}"
+        );
+        assert!(lines[0].contains("(x)"), "{warnings}");
+    }
+
+    #[test]
+    fn a_standing_answer_value_that_is_not_an_array_of_tables_warns() {
+        let (rules, warnings) = rules_for(Some("standing_answer = \"x\"\n"));
+        assert!(rules.is_empty(), "{rules:?}");
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(
+            warnings.trim_end().ends_with("; no standing answers apply"),
+            "{warnings}"
+        );
+    }
 }

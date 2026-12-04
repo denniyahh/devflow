@@ -1822,6 +1822,7 @@ mod tests {
         [
             "## Questions go through `devflow_ask`\n",
             "auto-answer (Jev)",
+            "a standing answer",
             "`answered_by`",
         ]
         .into_iter()
