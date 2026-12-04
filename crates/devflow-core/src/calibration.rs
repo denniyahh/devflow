@@ -944,6 +944,21 @@ pub struct CalibrationHistory {
     pub unreadable_lines: usize,
 }
 
+impl CalibrationHistory {
+    /// `<n> unreadable line(s) in .devflow/calibration.jsonl` when any line
+    /// was not a readable record, else `None`. A dropped line may be the
+    /// approval in force, so which calibration was approved is unknown and
+    /// the history cannot be trusted as read (WR-01, R2-C5).
+    pub fn damage(&self) -> Option<String> {
+        (self.unreadable_lines > 0).then(|| {
+            format!(
+                "{} unreadable line(s) in .devflow/calibration.jsonl",
+                self.unreadable_lines
+            )
+        })
+    }
+}
+
 const SCHEMA_VERSION: u64 = 1;
 const PROPOSAL_RECORD: &str = "proposal";
 const APPROVAL_RECORD: &str = "approval";

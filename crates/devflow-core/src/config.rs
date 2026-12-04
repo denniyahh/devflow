@@ -809,6 +809,14 @@ fn apply_calibration(
             return;
         }
     };
+    if let Some(damage) = history.damage() {
+        calibration_warning(
+            err,
+            &format!("could not read .devflow/calibration.jsonl ({damage}); {ESCALATE_ALL}"),
+        );
+        clear_free_keys(config, UNAVAILABLE_HISTORY);
+        return;
+    }
     let epoch = match calibration::current_epoch(project_root, &config.model) {
         Ok(epoch) => epoch,
         Err(error) => {

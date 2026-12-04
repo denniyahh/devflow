@@ -3924,6 +3924,9 @@ fn calibration_line(
     let text = match (config.config_error, history, window) {
         (true, _, _) => format!("not computed ({UNAVAILABLE_CONFIG_ERROR})"),
         (_, Err(error), _) => format!("history unreadable ({error})"),
+        (_, Ok(history), _) if let Some(damage) = history.damage() => {
+            format!("history unreadable ({damage})")
+        }
         (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
         (_, Ok(history), window) => match calibration::pending(history, &config.model, epoch) {
             Some(proposal) => format!(
@@ -6464,6 +6467,12 @@ fn approvable_proposal(
             "could not read .devflow/calibration.jsonl ({error}); nothing was written"
         ))
     })?;
+    if let Some(damage) = history.damage() {
+        return refused(format!(
+            "the calibration history is damaged ({damage}); nothing was written. Repair or \
+             remove the damaged line(s), then approve again"
+        ));
+    }
     let Some(proposal) = history
         .proposals
         .iter()
