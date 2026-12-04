@@ -136,16 +136,18 @@ pub fn mine_project(
     report
 }
 
-/// The event log, reporting a read error (RED scaffolding).
-pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, usize)> {
-    Ok(read_events(project_root))
-}
-
 /// The event log's v1 lines in `(ts, line index)` order, and how many lines
 /// were not a JSON object (a torn last line while another process appends,
-/// or garbage). Blank lines are neither.
-pub(crate) fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
-    let text = std::fs::read_to_string(events::events_path(project_root)).unwrap_or_default();
+/// or garbage). Blank lines are neither. A missing log is an empty one; any
+/// other read error is returned. For readers whose wrong answer on an
+/// unreadable log would loosen or revive a calibration: the calibration
+/// window here, and the epoch, status and approval that read through it.
+pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, usize)> {
+    let text = match std::fs::read_to_string(events::events_path(project_root)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
     let mut unreadable = 0;
     let mut indexed: Vec<(u64, usize, Value)> = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -164,7 +166,13 @@ pub(crate) fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
     }
     indexed.sort_by_key(|(ts, index, _)| (*ts, *index));
     let events = indexed.into_iter().map(|(_, _, event)| event).collect();
-    (events, unreadable)
+    Ok((events, unreadable))
+}
+
+/// [`read_events_strict`] with an unreadable log read as an empty one: the
+/// corpus miner's reader, whose result an unreadable log only shrinks.
+pub(crate) fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
+    read_events_strict(project_root).unwrap_or_default()
 }
 
 /// Whether the answerer an event field names is the operator (D-13). An
