@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-05-PLAN.md
-last_updated: "2026-12-04T11:49:12.084Z"
+stopped_at: Completed 54.4-06-PLAN.md
+last_updated: "2026-12-04T12:12:52.039Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: 2cf3c394416c420c70037fea4359fd4aac11bec1
+state_head: cd7262f2cdafc6add19e581ba8250005e0a6beff
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 153
+  completed_plans: 154
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 6 of 13
+Plan: 7 of 13
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1167,6 +1167,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: devflow-core triage API renamed to auto-answer in one breaking commit, no aliases (D-03); semver-checks 7 major failures all mapped to the #380 rename table
 - [Phase 54.4]: 54.4-04: the no-triage scan strips allowed substrings before checking, so an allowlisted phrase cannot hide a second use on the same line
 - [Phase 54.4]: 54.4-05: standing answers run before auto-answer and independent of it; a recommended rule whose option is not the agent's recommendation sends the question to the operator, never to Jev (#379)
+- [Phase 54.4]: 54.4-06: Ledger sorts a standing_answer-policy answer into its own standing section; verbs look questions up through Ledger::entries
+- [Phase 54.4]: 54.4-06: DEVFLOW_ANSWERED_BY=rule:* is refused by name; rule answers stay non-operator in corpus mining, an operator override of one is a label
 
 ## Roadmap Evolution
 
@@ -1429,11 +1431,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P03 | 25min | 2 tasks | 19 files |
 | Phase 54.4 P04 | 18min | 3 tasks | 11 files |
 | Phase 54.4 P05 | 22min | 3 tasks | 16 files |
+| Phase 54.4 P06 | 26min | 3 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-04T11:49:08.097Z
-**Stopped at:** Completed 54.4-05-PLAN.md
+**Last session:** 2026-12-04T12:12:48.592Z
+**Stopped at:** Completed 54.4-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
