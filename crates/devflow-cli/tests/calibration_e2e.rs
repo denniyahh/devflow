@@ -367,3 +367,193 @@ fn an_operator_override_of_a_rule_answer_is_not_a_window_label() {
     assert_eq!(window.labels_total, 1, "{window:#?}");
     assert_eq!(window.labels[0].entry_id, format!("events:{q2}"));
 }
+
+/// The proposal id the history fixtures use.
+const PROPOSAL_ID: &str = "a1b2c3d4e5f60718";
+
+/// A `thresholds` proposal line for `DEFAULT_MODEL` at `pre_check` /
+/// `option`, recorded with no `devflow.toml` keys.
+fn thresholds_line(pre_check: f64, option: f64) -> Value {
+    json!({
+        "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
+        "model": DEFAULT_MODEL, "labels_total": 20, "window_labels": 20,
+        "last_label": "20:q20", "outcome": "thresholds",
+        "pre_check_threshold": pre_check, "threshold": option,
+        "rule_pre_check": {"choice": "chosen", "threshold": pre_check,
+                           "answered": 20, "agreeing": 20},
+        "rule_option": {"choice": "chosen", "threshold": option,
+                        "answered": 20, "agreeing": 20},
+        "proposed_pre_check": {"threshold": pre_check, "answered": 20, "agreeing": 20},
+        "proposed_option": {"threshold": option, "answered": 20, "agreeing": 20},
+        "bounded_by": [], "in_force_threshold": 0.92,
+        "in_force_pre_check_threshold": 0.37,
+        "explicit_threshold": null, "explicit_pre_check_threshold": null,
+    })
+}
+
+/// An `escalate_all` proposal line for `DEFAULT_MODEL`.
+fn escalate_all_line() -> Value {
+    json!({
+        "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
+        "model": DEFAULT_MODEL, "labels_total": 20, "window_labels": 20,
+        "last_label": "20:q20", "outcome": "escalate_all",
+        "pre_check_threshold": null, "threshold": null,
+        "rule_pre_check": {"choice": "none_qualifies"},
+        "rule_option": {"choice": "not_computed"},
+        "proposed_pre_check": null, "proposed_option": null,
+        "bounded_by": [], "in_force_threshold": 0.92,
+        "in_force_pre_check_threshold": 0.37,
+        "explicit_threshold": null, "explicit_pre_check_threshold": null,
+    })
+}
+
+/// The operator's approval of [`PROPOSAL_ID`], in the Plan 08 format.
+fn approval_line() -> Value {
+    json!({"v": 1, "record": "approval", "proposal_id": PROPOSAL_ID,
+           "ts": 2, "approved_by": "op"})
+}
+
+/// Write `lines` as the project's `.devflow/calibration.jsonl`.
+fn write_history(root: &Path, lines: &[Value]) {
+    let path = devflow_core::calibration::calibration_path(root);
+    std::fs::create_dir_all(path.parent().expect("the history has a directory"))
+        .expect("create .devflow");
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(path, text).expect("write the calibration history");
+}
+
+/// Ask a two-option `decision` question that Jev scores `a` at accept 0.99 /
+/// top 0.91 in a fixture whose history is `history`; the call's fake.
+fn ask_scored_at_091(history: &[Value]) -> (AskFixture, AskClient, FakeJev) {
+    let fixture = fixture_with("", "");
+    write_history(fixture.root(), history);
+    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
+        DEFAULT_MODEL,
+        0.99,
+        "a",
+        &[("a", 0.91), ("b", 0.09)],
+    ))]);
+    let mut client = client_for(&fixture, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+        &["a", "b"],
+    );
+    (fixture, client, fake)
+}
+
+#[test]
+fn an_approved_threshold_is_in_force_for_the_next_question() {
+    let (fixture, client, fake) =
+        ask_scored_at_091(&[thresholds_line(0.35, 0.90), approval_line()]);
+
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answered_by"], "auto:jev", "{reply}");
+    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+    assert_eq!(fake.request_count(), 1);
+}
+
+#[test]
+fn a_pending_threshold_is_not_in_force() {
+    let (fixture, _client, fake) = ask_scored_at_091(&[thresholds_line(0.35, 0.90)]);
+
+    let gate_id = fixture.wait_for_gate_id();
+    assert!(!gate_id.is_empty());
+    assert_eq!(fake.request_count(), 1);
+}
+
+/// The `auto_answer` object of the fixture's only `question_asked`, once its
+/// gate has opened.
+fn gated_auto_answer(fixture: &AskFixture) -> Value {
+    let gate_id = fixture.wait_for_gate_id();
+    common::wait_for(
+        || !fixture.events_named("question_asked").is_empty(),
+        REPLY_WAIT,
+        "the question_asked line",
+    );
+    let asked = fixture.events_named("question_asked");
+    assert_eq!(asked.len(), 1, "{asked:#?}");
+    assert_eq!(asked[0]["gate_id"], gate_id.as_str(), "{asked:#?}");
+    asked[0]["auto_answer"].clone()
+}
+
+#[test]
+fn an_approved_escalate_all_scores_and_escalates() {
+    let (fixture, _client, fake) = ask_scored_at_091(&[escalate_all_line(), approval_line()]);
+
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(
+        auto_answer["reason"], "calibrated_escalate_all",
+        "{auto_answer}"
+    );
+    assert_eq!(auto_answer["top_probability"], 0.91, "{auto_answer}");
+    assert_eq!(fake.request_count(), 1, "the question was not scored");
+}
+
+#[test]
+fn a_config_error_escalates_without_asking_jev() {
+    let fixture = fixture_with("model = 3", "");
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99)]);
+    let mut client = client_for(&fixture, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+        &["a", "b"],
+    );
+
+    gated_auto_answer(&fixture);
+    assert_eq!(
+        fake.request_count(),
+        0,
+        "Jev was asked under a config error"
+    );
+}
+
+/// A project with `keys` whose 20 seeded labels make a window that is due;
+/// a live `blocking-human` question opens a gate with no Jev request and is
+/// answered `a`.
+fn answer_a_blocking_human_question_with(keys: &str) -> AskFixture {
+    let fixture = fixture_with(keys, "");
+    seed_labels(fixture.root(), 20);
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.99)]);
+    let mut client = client_for(&fixture, &fake);
+    ask(
+        &mut client,
+        CALL_ID,
+        "blocking-human",
+        "May I delete the release tag?",
+        &["a", "b"],
+    );
+    let gate_id = fixture.wait_for_gate_id();
+    answer_gate(&fixture, &gate_id, "a");
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
+    assert_eq!(
+        fake.request_count(),
+        0,
+        "a blocking-human question was scored"
+    );
+    fixture
+}
+
+#[test]
+fn a_config_error_writes_no_proposal() {
+    let broken = answer_a_blocking_human_question_with("exclude_label_phases = \"53.1\"");
+    assert!(
+        !devflow_core::calibration::calibration_path(broken.root()).exists(),
+        "a broken config wrote a proposal: {:#?}",
+        calibration_lines(broken.root())
+    );
+
+    let valid = answer_a_blocking_human_question_with("");
+    let lines = calibration_lines(valid.root());
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(lines[0]["labels_total"], 20, "{lines:#?}");
+    assert_eq!(lines[0]["threshold"], 0.99, "{lines:#?}");
+    assert_eq!(lines[0]["pre_check_threshold"], 0.99, "{lines:#?}");
+}

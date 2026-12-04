@@ -962,6 +962,14 @@ fn append_proposal_line(project_root: &Path, proposal: &Proposal) -> std::io::Re
         .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
 }
 
+/// Why calibration does not run under `config`, or `None` when it runs:
+/// auto-answer is off, or a `devflow.toml` value forced escalate-all
+/// (R1-C7). The one place that decides whether calibration runs.
+pub fn skip_reason(config: &AutoAnswerConfig) -> Option<&'static str> {
+    let _ = config;
+    None
+}
+
 /// Append the window's proposal when one is [`due`]. Returns the proposal
 /// only when this call appended it. Due-ness is checked before any write
 /// and the lock is taken only when there is a proposal to write, so a
@@ -997,8 +1005,12 @@ mod tests {
         (dir, root)
     }
 
+    /// Auto-answer on with the default thresholds: calibration runs.
     fn config() -> AutoAnswerConfig {
-        AutoAnswerConfig::default()
+        AutoAnswerConfig::with_thresholds(
+            auto_answer::DEFAULT_THRESHOLD,
+            auto_answer::DEFAULT_PRE_CHECK_THRESHOLD,
+        )
     }
 
     /// A `question_asked` event whose auto-answer object carries `scores`.
@@ -1089,6 +1101,28 @@ mod tests {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
             "{id}"
         );
+    }
+
+    #[test]
+    fn a_config_error_skips_calibration() {
+        let broken = AutoAnswerConfig {
+            config_error: true,
+            ..config()
+        };
+        let (_dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 20));
+
+        assert_eq!(record_if_due(&root, &broken).unwrap(), None);
+        assert!(!calibration_path(&root).exists(), "a broken config wrote");
+        assert_eq!(
+            skip_reason(&broken),
+            Some("devflow.toml [auto_answer] has an error (see its warning)")
+        );
+
+        let (_control_dir, control) = project();
+        write_events(&control, &agreeing_labels(0, 20));
+        assert!(record_if_due(&control, &config()).unwrap().is_some());
+        assert_eq!(history_lines(&control).len(), 1);
     }
 
     #[test]
