@@ -154,7 +154,7 @@ usual `v`, `ts`, `phase` and `event` fields, and these:
 |---|---|---|
 | `question_asked` | the question's gate opened | `stage`, `question_id`, `gate_id`, `kind` (`decision`, `blocking-human` or `discuss`), `question`, `options` (each `{id, label, description?}`), `context`, `recommended` |
 | `question_answered` | `gate answer` reached the agent | `stage`, `question_id`, `gate_id`, `answer` (`{option_id}` or `{text}`), `policy` (`operator_via_gate`; `auto_answer` for an auto-answer, `standing_answer` for a standing answer, both with no `gate_id`), `answered_by` |
-| `standing_answer_skipped` | standing answers matched the question but did not answer it, after its `question_asked` | `stage`, `question_id`, `reason` (`conflict`, `option_not_offered` or `recommendation_differs`), `rules` (the matching rules' names in file order) |
+| `standing_answer_skipped` | standing answers matched the question but did not answer it, after its `question_asked` | `stage`, `question_id`, `reason` (`conflict`, `option_not_offered` or `recommendation_differs`), `rules` (rule names in file order: for `recommendation_differs`, the rules whose recommended option differs; otherwise every matching rule) |
 | `auto_answer_fallback` | auto-answer could not score the question, beside its `question_asked` once the gate opened | `stage`, `question_id`, `run_started_at`, `reason`, `detail` |
 | `question_closed` | the question ended without an answer | `stage`, `question_id`, `gate_id`, `reason`, `closed_by` (the responder for `aborted_by_operator`, otherwise null) |
 
