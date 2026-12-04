@@ -118,7 +118,9 @@ How rules apply:
   `standing_answer_skipped` event records why.
 - A rule that is invalid (a bad or duplicated `name`, an empty
   `question_prefix`, both or neither of `recommended` and `option`, an unknown
-  key) is ignored with a `warning:` line, which `devflow status` prints.
+  key) is ignored with a `warning:` line, which `devflow status` prints. A
+  `name` another entry also uses, valid or not, is a duplicate: every entry
+  with it is ignored.
 
 Deleting a table turns its rule off. A rule answer can be replaced with
 `devflow ledger override`, and rule answers never count as your answers when
