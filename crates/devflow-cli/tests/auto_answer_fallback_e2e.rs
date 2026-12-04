@@ -33,7 +33,7 @@ fn auto_answer_fixture(timeout_secs: u64) -> AskFixture {
     let fixture = AskFixture::new(Stage::Code);
     let toml = format!(
         "[auto_answer]\nenabled = true\nthreshold = 0.5\npre_check_threshold = 0.5\n\
-         model = \"{MODEL}\"\ntimeout_secs = {timeout_secs}\n"
+         model = \"{MODEL}\"\ntimeout_secs = {timeout_secs}\naudit_rate = 0\n"
     );
     std::fs::write(fixture.root().join("devflow.toml"), toml)
         .expect("write the fixture's devflow.toml");

@@ -39,6 +39,16 @@ pub const DEFAULT_THRESHOLD: Option<f64> = Some(0.92);
 /// the value the Phase 54 measurement chose (54-BAKEOFF.md, D-07).
 pub const DEFAULT_PRE_CHECK_THRESHOLD: Option<f64> = Some(0.37);
 
+/// The share of would-decide questions sent to the operator anyway when
+/// `[auto_answer] audit_rate` is absent: 10% (D-18).
+pub const DEFAULT_AUDIT_RATE: f64 = 0.1;
+
+/// 2^-53: scales the top 53 bits of a hash into [0, 1).
+const DRAW_SCALE: f64 = 1.0 / (1u64 << 53) as f64;
+
+/// How far a 64-bit hash is shifted to keep its top 53 bits.
+const DRAW_SHIFT: u32 = 64 - 53;
+
 /// The instructions of the `accept` question.
 const ACCEPT_INSTRUCTIONS: &str = "Would the operator accept one of the offered `options` as \
      offered, rather than answering `question` in their own words? Use `precedents` as evidence \
@@ -75,6 +85,9 @@ pub struct AutoAnswerConfig {
     pub timeout: Duration,
     /// Phases whose recorded answers are not used as precedents (D-23).
     pub exclude_label_phases: Vec<PhaseId>,
+    /// The share of questions auto-answer would decide that go to the
+    /// operator anyway, so its accuracy keeps being measured (D-18).
+    pub audit_rate: f64,
 }
 
 impl Default for AutoAnswerConfig {
@@ -98,6 +111,7 @@ impl AutoAnswerConfig {
             model: DEFAULT_MODEL.to_string(),
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             exclude_label_phases: Vec::new(),
+            audit_rate: DEFAULT_AUDIT_RATE,
         }
     }
 }
@@ -229,6 +243,9 @@ pub enum AutoAnswerOutcome {
         reason: FallbackReason,
         detail: String,
     },
+    /// Jev would have decided, but `draw` fell below the audit rate, so the
+    /// question goes to the operator anyway (outcome `audit`, D-18).
+    Audited { scores: JevScores, draw: f64 },
 }
 
 impl AutoAnswerOutcome {
@@ -240,6 +257,7 @@ impl AutoAnswerOutcome {
                 ("escalated", Some(reason.as_str()), scores.as_ref())
             }
             AutoAnswerOutcome::Fallback { reason, .. } => ("fallback", Some(reason.as_str()), None),
+            AutoAnswerOutcome::Audited { scores, .. } => ("audit", None, Some(scores)),
         };
         let mut fields = Map::new();
         fields.insert("outcome".into(), json!(outcome));
@@ -258,7 +276,41 @@ impl AutoAnswerOutcome {
         );
         let model = scores.map_or(config.model.as_str(), |scores| scores.model.as_str());
         fields.insert("model".into(), json!(model));
+        if let AutoAnswerOutcome::Audited { draw, .. } = self {
+            fields.insert("audit_draw".into(), json!(draw));
+            fields.insert("audit_rate".into(), json!(config.audit_rate));
+        }
         Value::Object(fields)
+    }
+
+    /// [`Self::event_fields`] plus the `audit_draw` and `audit_rate` this
+    /// question was drawn under, for a would-decide question that was not
+    /// audited (D-18).
+    pub fn event_fields_with_draw(&self, config: &AutoAnswerConfig, draw: f64) -> Value {
+        let mut fields = self.event_fields(config);
+        if let Value::Object(map) = &mut fields {
+            map.insert("audit_draw".into(), json!(draw));
+            map.insert("audit_rate".into(), json!(config.audit_rate));
+        }
+        fields
+    }
+}
+
+/// An audit draw from 64 random bits: their top 53 bits scaled by 2^-53, an
+/// exact binary fraction in [0, 1) whose largest value is 1 - 2^-53.
+pub fn audit_draw_from(bits: u64) -> f64 {
+    (bits >> DRAW_SHIFT) as f64 * DRAW_SCALE
+}
+
+/// A `Decided` outcome whose `draw` is below `rate` becomes `Audited`; every
+/// other outcome is returned unchanged (D-18). A draw equal to the rate is
+/// not audited.
+pub fn apply_audit(outcome: AutoAnswerOutcome, draw: f64, rate: f64) -> AutoAnswerOutcome {
+    match outcome {
+        AutoAnswerOutcome::Decided { scores, .. } if draw < rate => {
+            AutoAnswerOutcome::Audited { scores, draw }
+        }
+        other => other,
     }
 }
 
