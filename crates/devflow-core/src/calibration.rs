@@ -138,16 +138,39 @@ fn epoch_boundary(log: &[Value], model: &str) -> Option<(usize, String)> {
     })
 }
 
+/// The sorted event log for calibration, read strictly: any non-blank line
+/// that is not a JSON object is an `InvalidData` error naming how many,
+/// never read as if the line were absent (D-13, D-15, DR-5). A torn line
+/// may be the model change that starts an epoch (A→B→A would revive an
+/// earlier approval) or a label, so the calibration is unknown. A final
+/// line another process has not finished appending counts as unreadable
+/// at that moment, so a question asked then goes to the operator: the
+/// fail-safe direction, and the next read sees the whole line. A final
+/// line with no newline is not skipped, since a crash-torn last line has
+/// none either.
+fn read_log(project_root: &Path) -> std::io::Result<Vec<Value>> {
+    let (log, unreadable) = corpus::read_events_strict(project_root)?;
+    if unreadable > 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{unreadable} unreadable line(s) in .devflow/events.jsonl"),
+        ));
+    }
+    Ok(log)
+}
+
 /// `model`'s calibration epoch (R1-C2): the `"{ts}:{question_id}"` of the
 /// last question in `.devflow/events.jsonl` that Jev scored under another
 /// model, after which the epoch begins; `None` when no other model ever
 /// scored a question. A model change is observed from the first question
 /// the new model scores: devflow.toml keeps no history of earlier values,
 /// so switching to B and back before B scores anything changes no epoch.
-/// The log is read strictly: a missing log has no boundary, any other read
-/// error is returned, never read as an empty log (R2-C1).
+/// The log is read strictly ([`read_log`]): a missing log has no boundary,
+/// any other read error is returned, never read as an empty log (R2-C1),
+/// and an unreadable line is an error, since it may be the model change
+/// that starts the epoch (DR-5).
 pub fn current_epoch(project_root: &Path, model: &str) -> std::io::Result<Option<String>> {
-    let (log, _unreadable) = corpus::read_events_strict(project_root)?;
+    let log = read_log(project_root)?;
     Ok(epoch_boundary(&log, model).map(|(_, key)| key))
 }
 
@@ -169,9 +192,11 @@ struct QuestionEvents<'a> {
 /// Labels are ordered by the labelling event's place in the log (the
 /// override's for an overridden question), ties in log order. Only questions
 /// asked in the model's current epoch ([`current_epoch`]) count, so neither
-/// the labels nor `labels_total` carry an earlier epoch's (R1-C2).
+/// the labels nor `labels_total` carry an earlier epoch's (R1-C2). An
+/// unreadable line is an error ([`read_log`]): it may be a label or the
+/// model change that starts the epoch, so the window is unknown (DR-5).
 pub fn window(project_root: &Path, config: &AutoAnswerConfig) -> std::io::Result<Window> {
-    let (log, _unreadable) = corpus::read_events_strict(project_root)?;
+    let log = read_log(project_root)?;
     let boundary = epoch_boundary(&log, &config.model);
     let mut questions: HashMap<&str, QuestionEvents> = HashMap::new();
     for (position, event) in log.iter().enumerate() {
