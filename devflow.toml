@@ -15,3 +15,13 @@ base_branch = "workspace/denniyahh"
 [auto_answer]
 enabled = true
 exclude_label_phases = ["53.1", "53.2"]
+
+# Standing answer (#379): GSD's plan-phase asks "Research before planning
+# Phase N: ...?"; take its recommendation when it is research. This is the
+# operator's existing rule, enforced in Claude Code sessions by a hook that
+# devflow_ask never reaches (Phase 54.2 gate 18ededfea79969bd). Removing the
+# table turns it off.
+[[standing_answer]]
+name = "research-first"
+question_prefix = "Research before planning"
+recommended = "research"
