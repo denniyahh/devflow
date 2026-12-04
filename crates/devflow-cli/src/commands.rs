@@ -20708,6 +20708,55 @@ mod tests {
     }
 
     #[test]
+    fn status_shows_a_torn_event_line_as_an_unreadable_event_log() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(20));
+        append_raw_line(
+            &devflow_core::events::events_path(dir.path()),
+            r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#,
+        );
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the event log is unreadable)"
+        );
+        assert_eq!(
+            calibration,
+            "  calibration: event log unreadable (1 unreadable line(s) in .devflow/events.jsonl)"
+        );
+
+        let whole = calibration_project("");
+        write_seeds(whole.path(), &default_seeds(20));
+        assert_eq!(
+            calibration_line_of(whole.path()),
+            "  calibration: 20 labels; the next label writes a proposal"
+        );
+    }
+
+    #[test]
+    fn status_names_only_the_failing_key_at_the_lowest_meeting_pre_check() {
+        let dir = calibration_project("");
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.95, 0.85)).collect();
+        seeds.push(Seed {
+            accept: 0.95,
+            top: 0.85,
+            answer: serde_json::json!({"option_id": "b"}),
+        });
+        seeds.extend((0..3).map(|_| Seed {
+            accept: 0.40,
+            top: 0.92,
+            answer: serde_json::json!({"text": "in my own words"}),
+        }));
+        write_seeds(dir.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: no proposal at 23 labels (failing: option): at the lowest allowed \
+             pair, option 0.9 has 0 answered and 0 agreeing, pre-check 0.95 has 20 answered \
+             and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+    }
+
+    #[test]
     fn status_shows_escalate_all_that_keeps_scoring() {
         let dir = calibration_project("");
         write_calibration_history(
