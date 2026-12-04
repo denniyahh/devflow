@@ -253,8 +253,8 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// List a phase's questions from the event log: those triage decided, and
-    /// those escalated to the operator with the reason, answered or not.
+    /// List a phase's questions from the event log: those auto-answer decided,
+    /// and those escalated to the operator with the reason, answered or not.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Ledger {
         #[command(subcommand)]
