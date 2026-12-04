@@ -557,30 +557,85 @@ pub fn auto_answer_config_to(
     project_root: &Path,
     err: &mut dyn std::io::Write,
 ) -> AutoAnswerConfig {
-    let path = project_root.join("devflow.toml");
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return AutoAnswerConfig::default();
-        }
-        Err(error) => {
+    auto_answer_config_in(project_root, &read_devflow_toml(project_root), err)
+}
+
+/// What one read of `devflow.toml` found.
+enum DevflowToml {
+    /// The file does not exist.
+    Missing,
+    /// The file exists but could not be read as UTF-8 text.
+    Unreadable(std::io::Error),
+    /// The file was read but is not TOML; holds the parser's message.
+    Unparsable(String),
+    /// The file's top-level table.
+    Parsed(toml::Table),
+}
+
+/// Read and parse `devflow.toml` once.
+fn read_devflow_toml(project_root: &Path) -> DevflowToml {
+    match std::fs::read_to_string(project_root.join("devflow.toml")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DevflowToml::Missing,
+        Err(error) => DevflowToml::Unreadable(error),
+        Ok(contents) => match toml::from_str::<toml::Table>(&contents) {
+            Ok(table) => DevflowToml::Parsed(table),
+            Err(error) => DevflowToml::Unparsable(error.message().to_string()),
+        },
+    }
+}
+
+/// The settings that route one first-time question: its standing answers
+/// and its `[auto_answer]` config, taken from one parse of `devflow.toml`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct QuestionConfig {
+    /// The `[[standing_answer]]` rules, as [`standing_answers`] reads them.
+    pub standing_answers: Vec<StandingAnswer>,
+    /// The `[auto_answer]` config, as [`auto_answer_config`] resolves it.
+    pub auto_answer: AutoAnswerConfig,
+}
+
+/// Read a question's standing answers and auto-answer config from one parse
+/// of `devflow.toml`, writing warning lines to stderr. Two reads could pair
+/// one file's rules with another file's auto-answer when the file changes in
+/// between, and let Jev answer a question each file alone gates (DR-2).
+pub fn question_config(project_root: &Path) -> QuestionConfig {
+    question_config_to(project_root, &mut std::io::stderr())
+}
+
+/// [`question_config`], writing its warning lines to `err`. Both halves come
+/// from the same parse, so they always describe the same file (DR-2).
+pub fn question_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> QuestionConfig {
+    let file = read_devflow_toml(project_root);
+    QuestionConfig {
+        standing_answers: standing_answers_in(&file, err),
+        auto_answer: auto_answer_config_in(project_root, &file, err),
+    }
+}
+
+/// [`auto_answer_config_to`] over an already read `devflow.toml`.
+fn auto_answer_config_in(
+    project_root: &Path,
+    file: &DevflowToml,
+    err: &mut dyn std::io::Write,
+) -> AutoAnswerConfig {
+    let table = match file {
+        DevflowToml::Missing => return AutoAnswerConfig::default(),
+        DevflowToml::Unreadable(error) => {
             config_warning(
                 err,
                 &format!("could not be read ({error}); auto-answer is off"),
             );
             return AutoAnswerConfig::default();
         }
-    };
-    let table = match toml::from_str::<toml::Table>(&contents) {
-        Ok(table) => table,
-        Err(error) => {
-            let error = error.message().to_string();
+        DevflowToml::Unparsable(error) => {
             config_warning(
                 err,
                 &format!("does not parse ({error}); auto-answer is off"),
             );
             return AutoAnswerConfig::default();
         }
+        DevflowToml::Parsed(table) => table,
     };
     if table.contains_key(LEGACY_AUTO_ANSWER_TABLE) {
         let consequence = if table.contains_key("auto_answer") {
@@ -972,10 +1027,12 @@ pub fn standing_answers_to(
     project_root: &Path,
     err: &mut dyn std::io::Write,
 ) -> Vec<StandingAnswer> {
-    let Ok(contents) = std::fs::read_to_string(project_root.join("devflow.toml")) else {
-        return Vec::new();
-    };
-    let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
+    standing_answers_in(&read_devflow_toml(project_root), err)
+}
+
+/// [`standing_answers_to`] over an already read `devflow.toml`.
+fn standing_answers_in(file: &DevflowToml, err: &mut dyn std::io::Write) -> Vec<StandingAnswer> {
+    let DevflowToml::Parsed(table) = file else {
         return Vec::new();
     };
     let entries = match table.get("standing_answer") {
