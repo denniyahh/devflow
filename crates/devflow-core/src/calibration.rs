@@ -2086,6 +2086,89 @@ mod tests {
         );
     }
 
+    /// Write `toml` as the project's `devflow.toml`.
+    fn write_toml(root: &Path, toml: &str) {
+        std::fs::write(root.join("devflow.toml"), toml).unwrap();
+    }
+
+    #[test]
+    fn a_proposal_is_measured_with_the_explicit_thresholds_of_devflow_toml() {
+        let events = labels_of(
+            &[(20, 0.95, 0.9, option_a()), (3, 0.4, 0.92, own_words())],
+            MODEL,
+        );
+        let (_dir, root) = project();
+        write_events(&root, &events);
+        write_toml(
+            &root,
+            "[auto_answer]\nenabled = true\npre_check_threshold = 0.4\n",
+        );
+        let pinned = crate::config::auto_answer_config_to(&root, &mut std::io::sink());
+        assert_eq!(InForce::of(&pinned).explicit_pre_check_threshold, Some(0.4));
+        assert_eq!(prepare_proposal(&root, &pinned).unwrap(), None);
+
+        let (_control_dir, control) = project();
+        write_events(&control, &events);
+        write_toml(&control, "[auto_answer]\nenabled = true\n");
+        let free = crate::config::auto_answer_config_to(&control, &mut std::io::sink());
+        let proposal = prepare_proposal(&control, &free).unwrap().unwrap();
+        assert_eq!(proposal.threshold, Some(0.9));
+        assert_eq!(proposal.pre_check_threshold, Some(0.95));
+    }
+
+    /// A project with 40 labels at accept 0.40 / top 0.99 and a pending
+    /// proposal P1 at pre-check 0.50, option 0.99, under a `devflow.toml`
+    /// that sets no threshold.
+    fn a_project_with_pending_p1() -> (TempDir, PathBuf) {
+        let (dir, root) = project();
+        write_toml(&root, "[auto_answer]\nenabled = true\n");
+        write_events(&root, &labels_of(&[(40, 0.40, 0.99, option_a())], MODEL));
+        let p1 = thresholds_at(MODEL, 0.50, 0.99);
+        std::fs::write(
+            calibration_path(&root),
+            format!("{}\n", proposal_line(&p1).unwrap()),
+        )
+        .unwrap();
+        (dir, root)
+    }
+
+    /// Append the operator's approval of `proposal_id` in the Plan 08 format.
+    fn approve(root: &Path, proposal_id: &str) {
+        let line = json!({"v": 1, "record": "approval", "proposal_id": proposal_id,
+                          "ts": 2, "approved_by": "op"});
+        let mut text = std::fs::read_to_string(calibration_path(root)).unwrap();
+        text.push_str(&format!("{line}\n"));
+        std::fs::write(calibration_path(root), text).unwrap();
+    }
+
+    fn holds_proposal(root: &Path, proposal_id: &str) -> bool {
+        history_lines(root)
+            .iter()
+            .any(|line| line["proposal_id"] == proposal_id)
+    }
+
+    #[test]
+    fn a_proposal_prepared_before_an_approval_past_its_cap_is_not_written() {
+        let resolve =
+            |root: &Path| crate::config::auto_answer_config_to(root, &mut std::io::sink());
+        let (_dir, root) = a_project_with_pending_p1();
+        let p2 = prepare_proposal(&root, &resolve(&root)).unwrap().unwrap();
+        assert_eq!(p2.proposed(), thresholds(0.40, 0.99), "{p2:?}");
+
+        approve(&root, FIRST_ID);
+        assert!(!commit_proposal(&root, &p2).unwrap(), "P2 was written");
+        assert!(!holds_proposal(&root, &p2.proposal_id));
+        assert_eq!(record_if_due(&root, &resolve(&root)).unwrap(), None);
+        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
+
+        let (_control_dir, control) = a_project_with_pending_p1();
+        let p2 = prepare_proposal(&control, &resolve(&control))
+            .unwrap()
+            .unwrap();
+        assert!(commit_proposal(&control, &p2).unwrap(), "P2 was refused");
+        assert!(holds_proposal(&control, &p2.proposal_id));
+    }
+
     /// The rule gives (0.40, 0.95) at 38 of 40; at the explicit pre-check
     /// 0.60 only the 20 labels at accept 0.99 remain, 18 of them agreeing.
     #[test]

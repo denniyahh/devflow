@@ -2318,4 +2318,86 @@ recommended = "research"
         assert_eq!(valid.threshold_source, ThresholdSource::Explicit);
         assert_eq!(valid.pre_check_source, ThresholdSource::Explicit);
     }
+
+    #[test]
+    fn an_approval_measured_with_other_explicit_thresholds_is_not_applied() {
+        let toml = enabled_with("pre_check_threshold = 0.4\n");
+        let (config, warnings) =
+            resolved_with(&toml, &[default_model_line(0.95, 0.90), approval_line()]);
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
+        assert!(
+            warnings.contains("measured with other devflow.toml thresholds"),
+            "{warnings}"
+        );
+
+        let mut pinned = default_model_line(0.4, 0.90);
+        pinned["explicit_pre_check_threshold"] = json!(0.4);
+        let (config, warnings) = resolved_with(&toml, &[pinned, approval_line()]);
+        assert_eq!(config.threshold, Some(0.90));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(warnings, "");
+    }
+
+    /// The config for a project whose `devflow.toml` is `toml` and whose
+    /// `.devflow/calibration.jsonl` is a directory, and the warnings.
+    fn resolved_with_a_history_directory(toml: &str) -> (AutoAnswerConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
+        std::fs::create_dir_all(crate::calibration::calibration_path(dir.path())).unwrap();
+        let mut sink = Vec::new();
+        let config = auto_answer_config_to(dir.path(), &mut sink);
+        (config, String::from_utf8(sink).unwrap())
+    }
+
+    #[test]
+    fn an_unreadable_calibration_history_escalates_without_scoring() {
+        let (config, warnings) = resolved_with_a_history_directory(&enabled_with(""));
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(
+            warnings.contains("could not read .devflow/calibration.jsonl"),
+            "{warnings}"
+        );
+        let unavailable = ThresholdSource::Unavailable {
+            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
+        };
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert_eq!(config.shadow_scoring, None);
+    }
+
+    #[test]
+    fn a_disabled_table_reads_no_calibration_file() {
+        let (config, warnings) =
+            resolved_with_a_history_directory("[auto_answer]\nenabled = false\n");
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+
+        let (_, warnings) = resolved_with_a_history_directory(&enabled_with(""));
+        assert!(
+            warnings.contains("could not read .devflow/calibration.jsonl"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn both_explicit_thresholds_read_no_calibration_file() {
+        let (config, warnings) = resolved_with_a_history_directory(&enabled_with(
+            "threshold = 0.95\npre_check_threshold = 0.4\n",
+        ));
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+    }
 }
