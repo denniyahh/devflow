@@ -6450,8 +6450,9 @@ fn calibration_approve_report_by(
 /// now: it is the pending proposal for the configured model in its current
 /// calibration epoch (read under the lock, R2-C2, so no proposal or approval
 /// lands between the check and the append), measured with
-/// the devflow.toml thresholds set now (R2-C3), and within the move cap of
-/// the thresholds in force now (R3-C2). Runs under the calibration lock.
+/// the devflow.toml thresholds set now (R2-C3), inside the floors (DR-9),
+/// and within the move cap of the thresholds in force now, resolved again
+/// under the lock (R3-C2, DR-3). Runs under the calibration lock.
 fn approvable_proposal(
     project_root: &Path,
     proposal_id: &str,
@@ -6542,6 +6543,13 @@ fn approvable_proposal(
              ({reason}); nothing was written"
         ))
     })?;
+    // Only a hand-edited history holds one; config would ignore it (DR-9).
+    if let Some(key) = calibration::outside_floors(proposal, &now) {
+        return refused(format!(
+            "proposal {proposal_id} sets the {key} threshold outside its floor or [0, 1], which \
+             config would ignore; nothing was written"
+        ));
+    }
     if let Some(key) = calibration::exceeds_cap(proposal, &now) {
         return refused(format!(
             "proposal {proposal_id} would loosen the {key} threshold by more than 0.05 from the \

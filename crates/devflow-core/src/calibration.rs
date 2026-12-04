@@ -885,6 +885,32 @@ pub fn exceeds_cap(proposal: &Proposal, in_force: &InForce) -> Option<&'static s
     }
 }
 
+/// The first key (`pre-check`, then `option`) of a thresholds proposal that
+/// is not explicit in `in_force` and whose value is not finite or lies
+/// outside [floor, 1] ([`PRE_CHECK_THRESHOLD_FLOOR`],
+/// [`OPTION_THRESHOLD_FLOOR`]); `None` for an escalate-all proposal. The one
+/// home of the floor check: config ignores an approved proposal it names,
+/// and `devflow calibration approve` refuses one (DR-9).
+pub fn outside_floors(proposal: &Proposal, in_force: &InForce) -> Option<&'static str> {
+    let ProposedThresholds::Thresholds { pre_check, option } = proposal.proposed() else {
+        return None;
+    };
+    let outside = |explicit: Option<f64>, value: f64, floor: f64| {
+        explicit.is_none() && !(value.is_finite() && (floor..=1.0).contains(&value))
+    };
+    if outside(
+        in_force.explicit_pre_check_threshold,
+        pre_check,
+        PRE_CHECK_THRESHOLD_FLOOR,
+    ) {
+        Some("pre-check")
+    } else if outside(in_force.explicit_threshold, option, OPTION_THRESHOLD_FLOOR) {
+        Some("option")
+    } else {
+        None
+    }
+}
+
 /// [`assess`] narrowed to the proposal.
 pub fn propose(window: &Window, in_force: &InForce) -> Option<Proposal> {
     match assess(window, in_force) {
