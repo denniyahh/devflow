@@ -851,11 +851,7 @@ fn apply_calibration(
     };
     match proposal.proposed() {
         ProposedThresholds::Thresholds { pre_check, option } => {
-            let within =
-                |value: f64, floor: f64| value.is_finite() && (floor..=1.0).contains(&value);
-            let in_range = (!free_threshold || within(option, calibration::OPTION_THRESHOLD_FLOOR))
-                && (!free_pre_check || within(pre_check, calibration::PRE_CHECK_THRESHOLD_FLOOR));
-            if !in_range {
+            if calibration::outside_floors(proposal, &calibration::InForce::of(config)).is_some() {
                 calibration_warning(
                     err,
                     &format!(
