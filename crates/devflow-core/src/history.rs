@@ -165,7 +165,13 @@ fn question_rows<'a>(
             let mut rows = format!("  question {id}: {}\n", text_field(event, "question"));
             rows.push_str(&format!("  options: {}\n", options_line(event)));
             if let Some(scored) = events::auto_answer_object(event) {
-                rows.push_str(&format!("  {}\n", auto_answer_line(scored, false)));
+                let open = !key.is_some_and(|key| resolved.contains(key));
+                let shown = if open && is_audit(Some(scored)) {
+                    without_jev_pick(scored)
+                } else {
+                    scored.clone()
+                };
+                rows.push_str(&format!("  {}\n", auto_answer_line(&shown, false)));
             }
             if event.get("recommended").is_none() {
                 rows.push_str(&format!("  recommended: {MISSING_FIELD}\n"));
@@ -302,11 +308,13 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Every entry of every section: `decided`, `standing`, then `escalated`.
+    /// Every entry of every section: `decided`, `standing`, `audited`, then
+    /// `escalated`.
     pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
         self.decided
             .iter()
             .chain(&self.standing)
+            .chain(&self.audited)
             .chain(&self.escalated)
     }
 }
@@ -439,7 +447,8 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
         apply_event(&mut entries[index], *timestamp, event, &mut resolved, index);
     }
 
-    let (mut decided, mut standing, mut escalated) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut decided, mut standing, mut audited, mut escalated) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for mut entry in entries {
         entry.effective_answer = entry
             .overrides
@@ -448,6 +457,16 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
             .or_else(|| entry.answer.clone());
         if entry.policy.as_deref() == Some(events::ANSWERING_POLICY_STANDING_ANSWER) {
             standing.push(entry);
+            continue;
+        }
+        if is_audit(entry.auto_answer.as_ref()) {
+            entry.jev_agreed = audit_agreement(&entry);
+            let open =
+                entry.answer.is_none() && entry.overrides.is_empty() && entry.closed.is_none();
+            if open {
+                entry.auto_answer = entry.auto_answer.as_ref().map(without_jev_pick);
+            }
+            audited.push(entry);
             continue;
         }
         entry.reason = escalation_reason(entry.auto_answer.as_ref());
@@ -461,7 +480,7 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
         phase,
         decided,
         standing,
-        audited: Vec::new(),
+        audited,
         escalated,
     }
 }
@@ -525,6 +544,47 @@ fn apply_event(
         }
         _ => {}
     }
+}
+
+/// The `auto_answer` outcome of a question the audit draw sent to the
+/// operator although Jev would have decided it (D-18).
+const AUDIT_OUTCOME: &str = "audit";
+
+/// The `auto_answer` keys that carry Jev's pick, hidden while an audit is
+/// open so the pick cannot anchor the operator's answer.
+const JEV_PICK_KEYS: [&str; 3] = ["top_option", "top_probability", "pre_check"];
+
+/// Whether `auto_answer` records an audited question.
+fn is_audit(auto_answer: Option<&serde_json::Value>) -> bool {
+    auto_answer
+        .and_then(|auto_answer| auto_answer.get("outcome"))
+        .and_then(|outcome| outcome.as_str())
+        == Some(AUDIT_OUTCOME)
+}
+
+/// A copy of `auto_answer` without Jev's pick.
+fn without_jev_pick(auto_answer: &serde_json::Value) -> serde_json::Value {
+    let mut shown = auto_answer.clone();
+    if let Some(fields) = shown.as_object_mut() {
+        for key in JEV_PICK_KEYS {
+            fields.remove(key);
+        }
+    }
+    shown
+}
+
+/// Whether an audited question's effective answer is Jev's pick; `None`
+/// unless the operator gave its first answer, since only the operator's
+/// unanchored answer measures Jev (an own-words answer never agrees).
+fn audit_agreement(entry: &LedgerEntry) -> Option<bool> {
+    let answered_by = entry.answered_by.as_deref()?;
+    if answerer_kind(answered_by) != AnswererKind::Operator {
+        return None;
+    }
+    let effective = entry.effective_answer.as_ref()?;
+    let pick = entry.auto_answer.as_ref()?.get("top_option")?.as_str()?;
+    let chosen = effective.get("option_id").and_then(|id| id.as_str());
+    Some(chosen == Some(pick))
 }
 
 /// `None` for a question triage decided; otherwise why it was escalated.
@@ -643,12 +703,13 @@ fn choice_field(event: &serde_json::Value, key: &str) -> Option<QuestionChoice> 
 }
 
 /// The ledger as text: a `Decided (N)` section, then `Standing answers (N)`,
-/// then `Escalated (N)`.
+/// `Audited (N)`, then `Escalated (N)`.
 pub fn render_ledger(ledger: &Ledger) -> String {
     let mut rendered = format!("decision ledger for phase {}\n", ledger.phase);
     for (heading, entries) in [
         ("Decided", &ledger.decided),
         ("Standing answers", &ledger.standing),
+        ("Audited", &ledger.audited),
         ("Escalated", &ledger.escalated),
     ] {
         rendered.push_str(&format!("{heading} ({})\n", entries.len()));
@@ -725,7 +786,35 @@ fn ledger_entry_block(entry: &LedgerEntry) -> String {
             answer_value_text(effective)
         ));
     }
+    if let Some(line) = audit_line(entry) {
+        block.push_str(&format!("    {line}\n"));
+    }
     block
+}
+
+/// `audit: ...` for an audited entry: whether Jev agreed with the operator,
+/// who answered it when that was not the operator, or that it is closed or
+/// still open.
+fn audit_line(entry: &LedgerEntry) -> Option<String> {
+    if !is_audit(entry.auto_answer.as_ref()) {
+        return None;
+    }
+    Some(match (entry.jev_agreed, &entry.answer, &entry.closed) {
+        (Some(true), _, _) => "audit: Jev agreed".into(),
+        (Some(false), _, _) => "audit: Jev disagreed".into(),
+        (None, Some(_), _) => format!(
+            "audit: answered by {}, not scored",
+            safe_text(
+                entry
+                    .answered_by
+                    .as_deref()
+                    .map(current_answerer)
+                    .as_deref()
+            )
+        ),
+        (None, None, Some(_)) => "audit: closed".into(),
+        (None, None, None) => "audit: open, Jev's pick is hidden until you answer".into(),
+    })
 }
 
 /// `answer: ...` for an answered, closed or still open question.
