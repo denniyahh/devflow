@@ -751,10 +751,12 @@ pub fn standing_answers(project_root: &Path) -> Vec<StandingAnswer> {
 
 /// [`standing_answers`], writing its warning lines to `err`. A missing or
 /// unparsable devflow.toml gives no rules; the auto-answer reader warns about
-/// it.
+/// it. Each entry is checked on its own, so one bad entry cannot hide
+/// another; an invalid entry, and every entry sharing a duplicated name, is
+/// skipped with a warning and never answers (D-10).
 pub fn standing_answers_to(
     project_root: &Path,
-    _err: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
 ) -> Vec<StandingAnswer> {
     let Ok(contents) = std::fs::read_to_string(project_root.join("devflow.toml")) else {
         return Vec::new();
@@ -762,26 +764,117 @@ pub fn standing_answers_to(
     let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
         return Vec::new();
     };
-    let Some(toml::Value::Array(entries)) = table.get("standing_answer") else {
-        return Vec::new();
+    let entries = match table.get("standing_answer") {
+        None => return Vec::new(),
+        Some(toml::Value::Array(entries)) => entries,
+        Some(other) => {
+            config_warning(
+                err,
+                &format!(
+                    "standing_answer = {other} is not an array of tables; no standing \
+                     answers apply"
+                ),
+            );
+            return Vec::new();
+        }
     };
-    entries.iter().filter_map(standing_answer_from).collect()
+    let rules: Vec<StandingAnswer> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match standing_answer_from(entry) {
+            Ok(rule) => Some(rule),
+            Err(problem) => {
+                let name = entry.get("name").and_then(toml::Value::as_str);
+                standing_answer_warning(err, index, name, &problem);
+                None
+            }
+        })
+        .collect();
+    without_duplicate_names(rules, err)
 }
 
-/// One `[[standing_answer]]` entry as a rule.
-fn standing_answer_from(entry: &toml::Value) -> Option<StandingAnswer> {
-    let entry = entry.as_table()?;
-    let text = |key: &str| entry.get(key).and_then(toml::Value::as_str);
-    let answer = match (text("recommended"), text("option")) {
-        (Some(id), None) => RuleAnswer::Recommended(id.to_string()),
-        (None, Some(id)) => RuleAnswer::Option(id.to_string()),
-        _ => return None,
+/// The keys a `[[standing_answer]]` entry may carry.
+const STANDING_ANSWER_KEYS: [&str; 4] = ["name", "question_prefix", "recommended", "option"];
+
+/// One `[[standing_answer]]` entry as a rule, or what is wrong with it.
+fn standing_answer_from(entry: &toml::Value) -> Result<StandingAnswer, String> {
+    let entry = entry.as_table().ok_or("it is not a table")?;
+    if let Some(key) = entry
+        .keys()
+        .find(|key| !STANDING_ANSWER_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!("{key} is not a known key"));
+    }
+    let text = |key: &str| match entry.get(key) {
+        None => Ok(None),
+        Some(toml::Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
+        Some(other) => Err(format!("{key} = {other} is not a non-empty string")),
     };
-    Some(StandingAnswer {
-        name: text("name")?.to_string(),
-        question_prefix: text("question_prefix")?.to_string(),
+    let name = text("name")?.ok_or("name is missing")?;
+    if !crate::standing_answer::is_rule_name(&name) {
+        return Err(format!(
+            "name {name:?} is not 1-{} of a-z, 0-9, - and _ starting with a letter or digit",
+            crate::standing_answer::RULE_NAME_MAX
+        ));
+    }
+    let question_prefix = text("question_prefix")?.ok_or("question_prefix is missing")?;
+    let answer = match (text("recommended")?, text("option")?) {
+        (Some(id), None) => RuleAnswer::Recommended(id),
+        (None, Some(id)) => RuleAnswer::Option(id),
+        (Some(_), Some(_)) => return Err("it sets both recommended and option".into()),
+        (None, None) => return Err("it sets neither recommended nor option".into()),
+    };
+    Ok(StandingAnswer {
+        name,
+        question_prefix,
         answer,
     })
+}
+
+/// `rules` less every rule whose name another also has, warning once per
+/// duplicated name.
+fn without_duplicate_names(
+    rules: Vec<StandingAnswer>,
+    err: &mut dyn std::io::Write,
+) -> Vec<StandingAnswer> {
+    let count = |name: &str| rules.iter().filter(|rule| rule.name == name).count();
+    let mut warned: Vec<&str> = Vec::new();
+    for rule in &rules {
+        if count(&rule.name) > 1 && !warned.contains(&rule.name.as_str()) {
+            warned.push(&rule.name);
+            config_warning(
+                err,
+                &format!(
+                    "[[standing_answer]] ({}): the name is used by more than one entry; \
+                     every entry with it is skipped",
+                    rule.name
+                ),
+            );
+        }
+    }
+    let duplicated: Vec<String> = warned.into_iter().map(str::to_string).collect();
+    rules
+        .into_iter()
+        .filter(|rule| !duplicated.contains(&rule.name))
+        .collect()
+}
+
+/// Write one `warning: devflow.toml [[standing_answer]] #<n> (<name>): …; it
+/// is skipped` line for the entry at `index`.
+fn standing_answer_warning(
+    err: &mut dyn std::io::Write,
+    index: usize,
+    name: Option<&str>,
+    message: &str,
+) {
+    config_warning(
+        err,
+        &format!(
+            "[[standing_answer]] #{} ({}): {message}; it is skipped",
+            index + 1,
+            name.unwrap_or("unnamed")
+        ),
+    );
 }
 
 /// Write one `warning: devflow.toml …` line about auto-answer and its
