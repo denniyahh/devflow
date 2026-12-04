@@ -398,6 +398,25 @@ pub enum Assessment {
     },
     /// A proposal (OQ1 outcomes b and c).
     Propose(Proposal),
+    /// No allowed pair meets the rule (Plan 12): nothing is proposed.
+    Held {
+        /// The lowest allowed pre-check threshold.
+        pre_check: f64,
+        /// The lowest allowed option threshold at it.
+        option: f64,
+        /// Labels whose accept reaches `pre_check`.
+        pre_check_answered: usize,
+        /// Of those, the labels answered with an option.
+        pre_check_agreeing: usize,
+        /// Of those, the labels whose top probability reaches `option`.
+        option_answered: usize,
+        /// Of those, the labels answered with Jev's pick.
+        option_agreeing: usize,
+        /// Whether the pre-check counts meet the rule.
+        pre_check_meets_rule: bool,
+        /// Whether the option counts meet the rule.
+        option_meets_rule: bool,
+    },
 }
 
 /// Run the Phase 54 rule (`corpus::choose_thresholds`) unchanged on the
@@ -445,7 +464,7 @@ pub fn assess(window: &Window, in_force: &InForce) -> Assessment {
 pub fn propose(window: &Window, in_force: &InForce) -> Option<Proposal> {
     match assess(window, in_force) {
         Assessment::Propose(proposal) => Some(proposal),
-        Assessment::TooFewLabels { .. } => None,
+        Assessment::TooFewLabels { .. } | Assessment::Held { .. } => None,
     }
 }
 
@@ -1273,5 +1292,210 @@ mod tests {
         ] {
             assert!(!is_proposal_id(bad), "{bad}");
         }
+    }
+
+    fn option_b() -> Value {
+        json!({"option_id": "b"})
+    }
+
+    /// Labels for `groups` of `(count, accept, top, answer)`: `decision`
+    /// questions whose top option is `a`, scored by `model` and answered by
+    /// the operator, numbered in order.
+    fn labels_of(groups: &[(usize, f64, f64, Value)], model: &str) -> Vec<Value> {
+        let mut events = Vec::new();
+        let mut n = 0u64;
+        for (count, accept, top, answer) in groups {
+            for _ in 0..*count {
+                let qid = format!("q{n}");
+                let ts = 10 * n + 1;
+                events.push(asked_with(
+                    &qid,
+                    ts,
+                    "auto_answer",
+                    scores(*accept, *top, model),
+                ));
+                events.push(answered(&qid, ts + 1, answer.clone(), "op"));
+                n += 1;
+            }
+        }
+        events
+    }
+
+    fn window_with(groups: &[(usize, f64, f64, Value)], config: &AutoAnswerConfig) -> Window {
+        window_of(&labels_of(groups, &config.model), config)
+    }
+
+    fn proposal_of(assessment: Assessment) -> Proposal {
+        match assessment {
+            Assessment::Propose(proposal) => proposal,
+            other => panic!("expected a proposal, got {other:?}"),
+        }
+    }
+
+    fn counts(threshold: f64, answered: usize, agreeing: usize) -> Option<ThresholdCounts> {
+        Some(ThresholdCounts {
+            threshold,
+            answered,
+            agreeing,
+        })
+    }
+
+    fn chosen(threshold: f64, answered: usize, agreeing: usize) -> RuleChoice {
+        ThresholdChoice::Chosen {
+            threshold,
+            answered,
+            agreeing,
+        }
+        .into()
+    }
+
+    /// Codex's 21/2/17 window (R2-M1): 40 labels at accept 0.99; the rule
+    /// chooses option 0.50 (38 of 40), the option's bound is the 0.90 floor
+    /// (cap 0.87 from 0.92), and 0.90 and 0.91 count 21 of 23 (short of
+    /// 95%), so the lowest allowed option that meets the rule is 0.95.
+    fn window_21_2_17() -> Vec<Value> {
+        labels_of(
+            &[
+                (21, 0.99, 0.95, option_a()),
+                (2, 0.99, 0.91, option_b()),
+                (17, 0.99, 0.5, option_a()),
+            ],
+            MODEL,
+        )
+    }
+
+    /// Codex's 20-of-21 window (R1-C3): the rule gives pre-check 0.20 and
+    /// option 0.50 (20 of 21); the bounds are pre-check 0.32 and option
+    /// 0.90, and no allowed pair has 20 option answers.
+    fn window_20_of_21() -> Vec<Value> {
+        labels_of(
+            &[
+                (19, 0.99, 0.95, option_a()),
+                (1, 0.99, 0.5, option_a()),
+                (1, 0.2, 0.5, option_b()),
+            ],
+            MODEL,
+        )
+    }
+
+    fn held_20_of_21() -> Assessment {
+        Assessment::Held {
+            pre_check: 0.32,
+            option: 0.9,
+            pre_check_answered: 20,
+            pre_check_agreeing: 20,
+            option_answered: 19,
+            option_agreeing: 19,
+            pre_check_meets_rule: true,
+            option_meets_rule: false,
+        }
+    }
+
+    #[test]
+    fn record_if_due_writes_the_lowest_allowed_pair_that_meets_the_rule() {
+        let (_dir, root) = project();
+        write_events(&root, &window_21_2_17());
+
+        let proposal = record_if_due(&root, &config()).unwrap();
+
+        assert!(
+            proposal.is_some(),
+            "the 21/2/17 window must write a proposal"
+        );
+        let lines = history_lines(&root);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["threshold"], json!(0.95), "{line}");
+        assert_eq!(line["pre_check_threshold"], json!(0.99), "{line}");
+        assert_eq!(line["bounded_by"], json!(["option_cap", "option_floor"]));
+        assert_eq!(
+            line["proposed_option"],
+            json!({"threshold": 0.95, "answered": 21, "agreeing": 21})
+        );
+        assert_eq!(
+            line["proposed_pre_check"],
+            json!({"threshold": 0.99, "answered": 40, "agreeing": 40})
+        );
+        assert_eq!(
+            line["rule_option"],
+            json!({"choice": "chosen", "threshold": 0.5, "answered": 40, "agreeing": 38})
+        );
+
+        let (_held_dir, held_root) = project();
+        write_events(&held_root, &window_20_of_21());
+
+        assert_eq!(record_if_due(&held_root, &config()).unwrap(), None);
+        assert!(!calibration_path(&held_root).exists());
+        let window = window(&held_root, &config()).unwrap();
+        assert_eq!(assess(&window, &InForce::of(&config())), held_20_of_21());
+    }
+
+    /// The rule gives pre-check 0.20 (60 of 60) and, at 0.20, option 0.99
+    /// (at 0.91: 60 answered, 40 agreeing). The pre-check cap 0.32 leaves
+    /// the 20 labels at accept 0.99, whose own option rule chooses 0.91; an
+    /// option bound inherited from the rule's 0.99 would hold the window.
+    #[test]
+    fn the_option_is_measured_afresh_at_each_pre_check_candidate() {
+        let window = window_with(
+            &[
+                (20, 0.2, 0.91, option_b()),
+                (20, 0.99, 0.91, option_a()),
+                (20, 0.2, 0.99, option_a()),
+            ],
+            &config(),
+        );
+
+        let proposal = proposal_of(assess(&window, &InForce::of(&config())));
+
+        assert_eq!(proposal.threshold, Some(0.91), "{proposal:?}");
+        assert_eq!(proposal.pre_check_threshold, Some(0.32), "{proposal:?}");
+        assert_eq!(proposal.bounded_by, vec!["pre_check_cap"]);
+        assert_eq!(proposal.proposed_pre_check, counts(0.32, 20, 20));
+        assert_eq!(proposal.proposed_option, counts(0.91, 20, 20));
+        assert_eq!(proposal.rule_option, chosen(0.99, 20, 20));
+    }
+
+    /// The rule gives pre-check 0.20 and no option there (0.95: 40 answered,
+    /// 20 agreeing); at the capped pre-check 0.32 the 20 labels at accept
+    /// 0.99 meet the rule at option 0.95.
+    #[test]
+    fn a_bounded_pre_check_can_rescue_an_option_that_qualifies_nowhere_at_the_rules() {
+        let window = window_with(
+            &[(20, 0.2, 0.95, option_b()), (20, 0.99, 0.95, option_a())],
+            &config(),
+        );
+        let in_force = InForce::of(&config());
+
+        let proposal = proposal_of(assess(&window, &in_force));
+
+        assert_eq!(proposal.rule_option.choice, RuleChoiceKind::NoneQualifies);
+        assert_eq!(proposal.pre_check_threshold, Some(0.32), "{proposal:?}");
+        assert_eq!(proposal.threshold, Some(0.95), "{proposal:?}");
+        assert_eq!(proposal.proposed_pre_check, counts(0.32, 20, 20));
+        assert_eq!(proposal.proposed_option, counts(0.95, 20, 20));
+        assert_eq!(proposal.bounded_by, vec!["pre_check_cap"]);
+
+        // No allowed pair: the rule's own escalate-all stands, not Held.
+        let no_pair = window_with(
+            &[
+                (20, 0.2, 0.95, option_b()),
+                (10, 0.99, 0.95, option_a()),
+                (10, 0.99, 0.95, option_b()),
+            ],
+            &config(),
+        );
+        let escalated = proposal_of(assess(&no_pair, &in_force));
+        assert_eq!(escalated.proposed(), ProposedThresholds::EscalateAll);
+
+        // No bound and no pin: the rule's escalate-all stands although
+        // (0.99, 0.95) would meet the rule (D-13).
+        let unbounded = window_with(
+            &[(20, 0.5, 0.95, option_b()), (20, 0.99, 0.95, option_a())],
+            &config(),
+        );
+        let unchanged = proposal_of(assess(&unbounded, &in_force));
+        assert_eq!(unchanged.rule_pre_check, chosen(0.5, 40, 40));
+        assert!(unchanged.bounded_by.is_empty(), "{unchanged:?}");
+        assert_eq!(unchanged.proposed(), ProposedThresholds::EscalateAll);
     }
 }
