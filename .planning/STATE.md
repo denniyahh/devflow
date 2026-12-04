@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-14-PLAN.md
-last_updated: "2026-12-04T18:48:59.854Z"
+stopped_at: Completed 54.4-15-PLAN.md
+last_updated: "2026-12-04T19:04:39.459Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: e0f671be029561fc85d7e2a2999d03eb321d55ae
+state_head: 155c939336e8443ce1acd45a2e14ead3ad1fb0ef
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 167
-  completed_plans: 162
+  completed_plans: 163
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 15 of 19
+Plan: 16 of 19
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1183,6 +1183,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-11: an unmeasured model (any model other than DEFAULT_MODEL) gets no default thresholds; every question escalates with reason unmeasured_model while Jev scores it
 - [Phase 54.4]: 54.4-11: a model change starts a calibration epoch after the last question another model scored; window, proposals and approvals are epoch-scoped and approve refuses an earlier epoch's proposal under the lock
 - [Phase 54.4]: 54.4-14: a question's standing rules and auto-answer config come from one parse of devflow.toml (config::question_config)
+- [Phase 54.4]: 54.4-15: standing_answer_skipped docs follow match_rules: for recommendation_differs, rules lists only the rules whose recommended option differs
 
 ## Roadmap Evolution
 
@@ -1454,11 +1455,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P10 | 23min | 3 tasks | 10 files |
 | Phase 54.4 P11 | 37min | 3 tasks | 7 files |
 | Phase 54.4 P14 | 45min | 3 tasks | 5 files |
+| Phase 54.4 P15 | 13min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-04T18:48:55.727Z
-**Stopped at:** Completed 54.4-14-PLAN.md
+**Last session:** 2026-12-04T19:04:35.244Z
+**Stopped at:** Completed 54.4-15-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
