@@ -660,7 +660,7 @@ Plans:
 **Goal:** Decision triage is renamed auto-answer (#380), operator standing rules answer matching agent questions without a gate (#379), and auto-answer (Jev) thresholds stay calibrated to the operator's current decisions without a manual re-measure: they are recalibrated on a running window of the operator's answers, and an audit sample of questions Jev would answer is escalated anyway so its mistakes are measured.
 **Requirements**: in this order: #380 (rename triage to auto-answer, naming Jev without a version, operator 2026-11-30); #379 (standing answers, operator 2026-11-30); #386 (continual calibration with an audit sample, operator 2026-12-01). To settle in discuss (operator 2026-12-01): whether an answer given by a standing rule counts as an operator decision when Jev recalibrates. Before this phase starts (operator 2026-12-02): #305 and #292 land on a fix branch
 **Depends on:** Phase 54.3
-**Plans:** 10 plans
+**Plans:** 11 plans
 
 Plans:
 **Wave 1**
@@ -670,13 +670,13 @@ Plans:
 - [ ] 54.4-02-PLAN.md — #380: `--no-auto-answer`, `auto_answer_off`, the agent ask policy, and both docs in auto-answer terms
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 54.4-03-PLAN.md — #380: public core module, types and functions renamed; `not_auto_answered`; semver report read against the phase rename table
+- [ ] 54.4-03-PLAN.md — #380: public core module, types and functions renamed in one breaking commit with a CHANGELOG line; `not_auto_answered`; semver report read against the phase rename table
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 54.4-04-PLAN.md — #380: hidden `__auto-answer-score` command, source-scan test for the old name, CLI modules, private names and test files renamed
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 54.4-05-PLAN.md — #379: `[[standing_answer]]` rules answer matching questions before auto-answer, fail-safe matching, `rule:<name>` answerer, invalid rules warned on `devflow status`
+- [ ] 54.4-05-PLAN.md — #379: `[[standing_answer]]` rules answer matching questions before auto-answer, a differing recommendation goes to the operator, fail-safe matching, `rule:<name>` answerer, invalid rules warned on `devflow status`
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 54.4-06-PLAN.md — #379: standing answers in ledger/history, never labels, forged `rule:` refused, docs, this repo's research-first rule
@@ -685,13 +685,16 @@ Plans:
 - [ ] 54.4-07-PLAN.md — #386: audit sample (default 10%) with recorded draw, pick hidden until answered, `Audited` ledger section
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 54.4-08-PLAN.md — #386: calibration window and bounded proposals in `.devflow/calibration.jsonl` (three outcomes)
+- [ ] 54.4-08-PLAN.md — #386: calibration window and bounded proposals in `.devflow/calibration.jsonl` (three outcomes, rule re-checked at the capped pair, one writer under a lock)
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 54.4-09-PLAN.md — #386: proposals triggered by labels, D-17 precedence, escalate-all keeps scoring, status lines
+- [ ] 54.4-09-PLAN.md — #386: proposals triggered by labels, D-17 precedence, escalate-all keeps scoring, a config error stops calibration, status lines once per call
 
 **Wave 10** *(blocked on Wave 9 completion)*
 - [ ] 54.4-10-PLAN.md — #386: `devflow calibration approve`, refusals, discard survival, docs, help snapshot
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [ ] 54.4-11-PLAN.md — #386: defaults only for the measured model, other models escalate while scored, a model change starts a new calibration epoch
 
 ### Phase 55: Failover Generalized
 
