@@ -3726,18 +3726,22 @@ impl StatusAutoAnswer {
 /// nor a leftover `[triage]` table, so a project that never configured
 /// auto-answer gets no auto-answer line. Every form but `None` goes through
 /// the config reader, whose warning reaches stderr.
-fn status_auto_answer_config(project_root: &Path) -> Option<StatusAutoAnswer> {
+fn status_auto_answer_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Option<StatusAutoAnswer> {
     let contents = std::fs::read_to_string(project_root.join("devflow.toml")).ok()?;
     let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
-        config::auto_answer_config(project_root);
+        config::auto_answer_config_to(project_root, err);
         return Some(StatusAutoAnswer::Unparsable);
     };
     if table.contains_key("auto_answer") {
-        Some(StatusAutoAnswer::Configured(config::auto_answer_config(
+        Some(StatusAutoAnswer::Configured(config::auto_answer_config_to(
             project_root,
+            err,
         )))
     } else if table.contains_key(config::LEGACY_AUTO_ANSWER_TABLE) {
-        config::auto_answer_config(project_root);
+        config::auto_answer_config_to(project_root, err);
         Some(StatusAutoAnswer::RenamedTable)
     } else {
         None
@@ -4079,7 +4083,7 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
     let mut current_worktree: Option<PathBuf> = None;
     // devflow.toml is read once per call, not per phase; the project-level
     // auto-answer line is printed once, right after `project_root:`.
-    let auto_answer = status_auto_answer_config(project_root);
+    let auto_answer = status_auto_answer_config_to(project_root, &mut std::io::stderr());
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
     let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
     // The calibration lines belong to the project: computed and printed once
@@ -20268,7 +20272,50 @@ mod tests {
         if let Some(contents) = contents {
             std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
         }
-        project_auto_answer_line(status_auto_answer_config(dir.path()).as_ref(), None)
+        project_auto_answer_line(
+            status_auto_answer_config_to(dir.path(), &mut Vec::new()).as_ref(),
+            None,
+        )
+    }
+
+    /// The status line and the warnings for a project whose devflow.toml
+    /// holds `contents` (none when `None`).
+    fn status_line_and_warnings(contents: Option<&[u8]>) -> (Option<String>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        let mut sink = Vec::new();
+        let status = status_auto_answer_config_to(dir.path(), &mut sink);
+        let line = project_auto_answer_line(status.as_ref(), None);
+        (line, String::from_utf8(sink).expect("warnings are UTF-8"))
+    }
+
+    #[test]
+    fn status_says_auto_answer_is_off_when_devflow_toml_cannot_be_read() {
+        let (line, warnings) = status_line_and_warnings(Some(&[0xff, 0xfe, 0x00]));
+        assert_eq!(
+            line.as_deref(),
+            Some("  auto-answer: off (devflow.toml could not be read)"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("could not be read ("), "{warnings:?}");
+
+        // Control: no devflow.toml, no line and no warning.
+        let (line, warnings) = status_line_and_warnings(None);
+        assert_eq!(line, None);
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn status_says_a_non_table_auto_answer_is_off() {
+        let (line, warnings) = status_line_and_warnings(Some(b"auto_answer = 3\n"));
+        assert_eq!(
+            line.as_deref(),
+            Some("  auto-answer: off (devflow.toml [auto_answer] is not a table)"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("is not a table"), "{warnings:?}");
     }
 
     #[test]

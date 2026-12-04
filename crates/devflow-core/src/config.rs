@@ -2087,6 +2087,33 @@ recommended = "research"
     }
 
     #[test]
+    fn an_unreadable_devflow_toml_says_no_standing_answers_apply() {
+        let assert_unreadable_warning = |dir: &Path| {
+            let mut sink = Vec::new();
+            let rules = standing_answers_to(dir, &mut sink);
+            let warnings = written(sink);
+            assert!(rules.is_empty(), "{rules:?}");
+            assert!(
+                warnings.contains("warning: devflow.toml could not be read ("),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings.contains("; no standing answers apply"),
+                "{warnings:?}"
+            );
+        };
+        let non_utf8 = tempfile::tempdir().unwrap();
+        std::fs::write(non_utf8.path().join("devflow.toml"), [0xff, 0xfe, 0x00]).unwrap();
+        assert_unreadable_warning(non_utf8.path());
+        assert_unreadable_warning(project_with_unreadable_config().path());
+
+        // Control: no devflow.toml, no warning.
+        let (rules, warnings) = rules_for(None);
+        assert!(rules.is_empty(), "{rules:?}");
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
     fn standing_answers_are_read_in_file_order() {
         let (rules, warnings) = rules_for(Some(&format!(
             "{VALID_RULE}\n[[standing_answer]]\nname = \"always-skip\"\n\
