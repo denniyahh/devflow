@@ -1602,7 +1602,10 @@ fn emit_question_answered(args: &AskArgs, gate_id: &GateId, answer: &AskAnswer) 
 /// not labels, so `record_decision` and `record_rule_answer` never call it.
 fn record_calibration(args: &AskArgs) {
     let config = config::auto_answer_config(&args.project);
-    if !config.enabled {
+    if let Some(reason) = calibration::skip_reason(&config) {
+        if config.enabled {
+            eprintln!("devflow __ask: calibration skipped: {reason}");
+        }
         return;
     }
     if let Err(error) = calibration::record_if_due(&args.project, &config) {

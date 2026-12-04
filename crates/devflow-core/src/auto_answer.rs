@@ -675,12 +675,16 @@ fn bounded(value: &str) -> String {
 }
 
 /// Decide `scores` by D-24: decided only when `accept >= pre_check_threshold`
-/// and `top_probability >= threshold`.
+/// and `top_probability >= threshold`. Under shadow scoring nothing is
+/// decided: the question escalates with the shadow reason, scores kept.
 pub fn decide(scores: &JevScores, config: &AutoAnswerConfig) -> AutoAnswerOutcome {
     let escalate = |reason| AutoAnswerOutcome::Escalated {
         reason,
         scores: Some(scores.clone()),
     };
+    if let Some(reason) = config.shadow_scoring {
+        return escalate(reason);
+    }
     let (Some(threshold), Some(pre_check_threshold)) =
         (config.threshold, config.pre_check_threshold)
     else {
@@ -700,7 +704,7 @@ pub fn decide(scores: &JevScores, config: &AutoAnswerConfig) -> AutoAnswerOutcom
 
 /// The outcome of a question that is not sent to Jev at all: a
 /// `blocking-human` question (D-08), then any question while a threshold is
-/// unset (D-07), then a question with a single option, which Jev could only
+/// unset (D-07) unless shadow scoring keeps it scored, then a question with a single option, which Jev could only
 /// pick. `None` means the question is to be scored.
 pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<AutoAnswerOutcome> {
     let skip = |reason| {
@@ -712,7 +716,8 @@ pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<Auto
     if spec.kind == QuestionKind::BlockingHuman {
         return skip(EscalateReason::BlockingHuman);
     }
-    if config.threshold.is_none() || config.pre_check_threshold.is_none() {
+    let unset = config.threshold.is_none() || config.pre_check_threshold.is_none();
+    if unset && config.shadow_scoring.is_none() {
         return skip(EscalateReason::NoThreshold);
     }
     if spec.options.len() == 1 {

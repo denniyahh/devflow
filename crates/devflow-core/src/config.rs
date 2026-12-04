@@ -10,8 +10,10 @@ use std::path::Path;
 
 use crate::auto_answer::{
     AutoAnswerConfig, DEFAULT_AUDIT_RATE, DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD,
-    DEFAULT_TIMEOUT_SECS,
+    DEFAULT_TIMEOUT_SECS, EscalateReason, ThresholdSource, UNAVAILABLE_CONFIG_ERROR,
+    UNAVAILABLE_HISTORY,
 };
+use crate::calibration::{self, ProposedThresholds};
 use crate::phase_id::PhaseId;
 use crate::standing_answer::{RuleAnswer, StandingAnswer};
 use crate::state::AgentKind;
@@ -593,7 +595,22 @@ pub fn auto_answer_config_to(
     }
     match table.get("auto_answer") {
         None => AutoAnswerConfig::default(),
-        Some(toml::Value::Table(table)) => auto_answer_from_table(table, err),
+        Some(toml::Value::Table(table)) => {
+            let mut config = auto_answer_from_table(table, err);
+            // A config error leaves both sources `Unavailable`: return before
+            // a key the table holds is marked `Explicit` (R2-C5).
+            if config.config_error {
+                return config;
+            }
+            if table.contains_key("threshold") {
+                config.threshold_source = ThresholdSource::Explicit;
+            }
+            if table.contains_key("pre_check_threshold") {
+                config.pre_check_source = ThresholdSource::Explicit;
+            }
+            apply_calibration(project_root, &mut config, err);
+            config
+        }
         Some(other) => {
             config_warning(
                 err,
@@ -687,7 +704,109 @@ fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> 
         config.threshold = None;
         config.pre_check_threshold = None;
     }
+    let invalid_threshold = (table.contains_key("threshold") && config.threshold.is_none())
+        || (table.contains_key("pre_check_threshold") && config.pre_check_threshold.is_none());
+    // Only the errors whose warning ends `ESCALATE_ALL` stop calibration: an
+    // invalid `timeout_secs` keeps its default and an invalid `audit_rate`
+    // audits every question, so Jev keeps scoring (R1-C7).
+    if escalate_all || invalid_threshold {
+        config.config_error = true;
+        let unavailable = ThresholdSource::Unavailable {
+            reason: UNAVAILABLE_CONFIG_ERROR,
+        };
+        config.threshold_source = unavailable.clone();
+        config.pre_check_source = unavailable;
+    }
     config
+}
+
+/// Put the latest approved calibration for the configured model in force on
+/// each key `devflow.toml` does not set (D-17). Only an approved proposal
+/// applies; the floors bind only the values it sets, since a key explicit in
+/// `devflow.toml` keeps its own value (R3-C1). An approved escalate-all
+/// clears each free key and keeps Jev scoring every question so the window
+/// can refill (OQ1 outcome c). An unreadable history clears each free key
+/// with no scoring: which calibration was approved is unknown (R2-C5).
+fn apply_calibration(
+    project_root: &Path,
+    config: &mut AutoAnswerConfig,
+    err: &mut dyn std::io::Write,
+) {
+    let free_threshold = config.threshold_source != ThresholdSource::Explicit;
+    let free_pre_check = config.pre_check_source != ThresholdSource::Explicit;
+    let history = match calibration::read_history(project_root) {
+        Ok(history) => history,
+        Err(error) => {
+            calibration_warning(
+                err,
+                &format!("could not read .devflow/calibration.jsonl ({error}); {ESCALATE_ALL}"),
+            );
+            let unavailable = ThresholdSource::Unavailable {
+                reason: UNAVAILABLE_HISTORY,
+            };
+            if free_threshold {
+                config.threshold = None;
+                config.threshold_source = unavailable.clone();
+            }
+            if free_pre_check {
+                config.pre_check_threshold = None;
+                config.pre_check_source = unavailable;
+            }
+            return;
+        }
+    };
+    let Some(proposal) = calibration::approved(&history, &config.model) else {
+        return;
+    };
+    let source = ThresholdSource::Calibrated {
+        proposal_id: proposal.proposal_id.clone(),
+    };
+    match proposal.proposed() {
+        ProposedThresholds::Thresholds { pre_check, option } => {
+            let within =
+                |value: f64, floor: f64| value.is_finite() && (floor..=1.0).contains(&value);
+            let in_range = (!free_threshold || within(option, calibration::OPTION_THRESHOLD_FLOOR))
+                && (!free_pre_check || within(pre_check, calibration::PRE_CHECK_THRESHOLD_FLOOR));
+            if !in_range {
+                calibration_warning(
+                    err,
+                    &format!(
+                        "calibration proposal {} is outside its floor or [0, 1]; it is ignored",
+                        proposal.proposal_id
+                    ),
+                );
+                return;
+            }
+            if free_threshold {
+                config.threshold = Some(option);
+                config.threshold_source = source.clone();
+            }
+            if free_pre_check {
+                config.pre_check_threshold = Some(pre_check);
+                config.pre_check_source = source;
+            }
+        }
+        ProposedThresholds::EscalateAll => {
+            if free_threshold {
+                config.threshold = None;
+                config.threshold_source = source.clone();
+            }
+            if free_pre_check {
+                config.pre_check_threshold = None;
+                config.pre_check_source = source;
+            }
+            if free_threshold || free_pre_check {
+                config.shadow_scoring = Some(EscalateReason::CalibratedEscalateAll);
+            }
+        }
+    }
+}
+
+/// Write one `warning: …` line about the calibration history and its
+/// tracing event.
+fn calibration_warning(err: &mut dyn std::io::Write, message: &str) {
+    tracing::warn!(detail = message, "calibration not applied");
+    let _ = writeln!(err, "warning: {message}");
 }
 
 /// The end of a warning whose value makes triage escalate every question.
