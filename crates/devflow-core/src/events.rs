@@ -290,6 +290,14 @@ pub const ANSWERING_POLICY_OPERATOR_VIA_GATE: &str = "operator_via_gate";
 pub const ANSWERING_POLICY_AUTO_ANSWER: &str = "auto_answer";
 /// The `question_asked` key holding the object auto-answer scored.
 pub const AUTO_ANSWER_KEY: &str = "auto_answer";
+/// The `policy` value of a `question_answered` event: an operator standing
+/// answer (`[[standing_answer]]` in devflow.toml) answered the question, with
+/// `answered_by` `rule:<name>` and no `gate_id` (#379).
+pub const ANSWERING_POLICY_STANDING_ANSWER: &str = "standing_answer";
+/// The `question_asked` key of a question a standing answer answered:
+/// `{name, option_id}`, the rule's name and the option it chose. Such a
+/// `question_asked` has no `gate_id`.
+pub const STANDING_ANSWER_KEY: &str = "standing_answer";
 /// Auto-answer could not score a question, so it went to the operator. Fields:
 /// `question_id`, `run_started_at`, `reason`
 /// ([`crate::auto_answer::FallbackReason::as_str`]), `detail`. `detail` never

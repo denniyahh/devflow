@@ -77,6 +77,7 @@ pub mod question;
 pub mod registry;
 pub mod reset_time;
 pub mod stage;
+pub mod standing_answer;
 pub mod state;
 pub mod stop;
 /// Test-only helpers, also available to other crates' test targets via the

@@ -340,16 +340,22 @@ pub enum AnswererKind {
     /// Nobody recorded: `unknown`, which `devflow_ask` writes when a response
     /// names no answerer, or a blank string.
     Unknown,
+    /// An operator-written standing answer, `rule:<name>` (#379): never an
+    /// operator label (D-01).
+    Rule,
 }
 
 /// Classify `answered_by` by its prefix: `agent:` is an agent, `auto:` (and
-/// the recorded `triage:`) is auto-answer, `unknown` or blank is unknown, and every other name is the operator.
+/// the recorded `triage:`) is auto-answer, `rule:` is a standing answer,
+/// `unknown` or blank is unknown, and every other name is the operator.
 #[must_use]
 pub fn answerer_kind(answered_by: &str) -> AnswererKind {
     if answered_by.starts_with("agent:") {
         AnswererKind::Agent
     } else if answered_by.starts_with("auto:") || answered_by.starts_with(LEGACY_ANSWERER_PREFIX) {
         AnswererKind::AutoAnswer
+    } else if answered_by.starts_with(crate::standing_answer::RULE_ANSWERER_PREFIX) {
+        AnswererKind::Rule
     } else if answered_by.trim().is_empty() || answered_by == "unknown" {
         AnswererKind::Unknown
     } else {
@@ -395,6 +401,7 @@ mod tests {
             ("agent:claude", AnswererKind::Agent),
             ("triage:jev", AnswererKind::AutoAnswer),
             ("auto:jev", AnswererKind::AutoAnswer),
+            ("rule:research-first", AnswererKind::Rule),
             ("unknown", AnswererKind::Unknown),
             ("", AnswererKind::Unknown),
         ] {

@@ -36,6 +36,7 @@ use devflow_core::question::{
     AnswererKind, AskAnswer, QuestionChoice, QuestionSpec, answerer_kind, render_question_context,
 };
 use devflow_core::stage::Stage;
+use devflow_core::standing_answer::{self, RuleMatch, match_rules};
 use devflow_core::state::State;
 use devflow_core::{auto_answer, config, corpus, events, workflow};
 use serde_json::{Value, json};
@@ -643,6 +644,19 @@ enum AutoAnswered {
     ToGate,
 }
 
+/// What the operator's standing answers did with a question's first call.
+enum RuleStep {
+    /// A rule answered the question and both of its lines are on the log.
+    Answered(AskAnswer),
+    /// The call ended, or was refused, before the rule answer was recorded:
+    /// this is its reply, `None` for a call the client cancelled.
+    Ended(Option<Value>),
+    /// The question goes to the operator's gate, never on to auto-answer.
+    ToGate,
+    /// No rule answers; the question goes on to auto-answer.
+    Continue,
+}
+
 /// The `devflow_ask` worker: each call, and the questions left open between
 /// calls by a hold cap.
 struct AskServer {
@@ -684,10 +698,15 @@ impl Worker for AskServer {
                     auto_answer: None,
                     fallback: None,
                 };
-                let reply = match self.auto_answer(&mut question, &state, control) {
-                    AutoAnswered::ToGate => return self.hold(question, control),
-                    AutoAnswered::Answered(answer) => Some(answered_result(&answer)),
-                    AutoAnswered::Ended(reply) => reply,
+                let reply = match self.standing_answer(&question, control) {
+                    RuleStep::ToGate => return self.hold(question, control),
+                    RuleStep::Answered(answer) => Some(answered_result(&answer)),
+                    RuleStep::Ended(reply) => reply,
+                    RuleStep::Continue => match self.auto_answer(&mut question, &state, control) {
+                        AutoAnswered::ToGate => return self.hold(question, control),
+                        AutoAnswered::Answered(answer) => Some(answered_result(&answer)),
+                        AutoAnswered::Ended(reply) => reply,
+                    },
                 };
                 self.finished.insert(
                     question.spec.question_id,
@@ -753,6 +772,40 @@ impl AskServer {
             open: HashMap::new(),
             finished: HashMap::new(),
             last_run_check: None,
+        }
+    }
+
+    /// Answer a first-time question by the operator's standing answers (#379),
+    /// whether or not auto-answer is on (D-08). A rule answer is returned only
+    /// after the call is re-checked (ended, deadline, run binding) and both of
+    /// its event lines are appended; a rule answer that cannot be recorded
+    /// sends the question to the operator, never on to Jev.
+    fn standing_answer(&self, question: &OpenQuestion, control: &CallControl<'_>) -> RuleStep {
+        let rules = config::standing_answers(&self.args.project);
+        let RuleMatch::Answer { rule, option_id } = match_rules(&question.spec, &rules) else {
+            return RuleStep::Continue;
+        };
+        if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
+            return RuleStep::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
+        }
+        // Past the deadline the question goes to `hold`, which ends it as
+        // timed out before any gate opens.
+        if Instant::now() >= question.deadline {
+            return RuleStep::ToGate;
+        }
+        if let Err(why) = check_run_binding(&self.args) {
+            return RuleStep::Ended(Some(tool_error(&why)));
+        }
+        match record_rule_answer(&self.args, &question.spec, &rule, &option_id) {
+            Ok(answer) => RuleStep::Answered(answer),
+            Err(error) => {
+                eprintln!(
+                    "devflow __ask: could not record standing answer {rule} to question {} \
+                     ({error}); asking the operator",
+                    question.spec.question_id
+                );
+                RuleStep::ToGate
+            }
         }
     }
 
@@ -932,6 +985,14 @@ fn answered_result(answer: &AskAnswer) -> Value {
                 "DevFlow auto-answer (Jev) answered on the operator's auto-answer policy: {text}"
             )
         }
+        (AnswererKind::Rule, QuestionChoice::Option { option_id }) => format!(
+            "The operator's standing answer `{}` chose option `{option_id}`.",
+            rule_name(by)
+        ),
+        (AnswererKind::Rule, QuestionChoice::Text { text }) => format!(
+            "The operator's standing answer `{}` answered: {text}",
+            rule_name(by)
+        ),
         (AnswererKind::Agent, QuestionChoice::Option { option_id }) => {
             format!("An agent answering for the operator (`{by}`) chose option `{option_id}`.")
         }
@@ -947,6 +1008,13 @@ fn answered_result(answer: &AskAnswer) -> Value {
         "content": [{ "type": "text", "text": text }],
         "structuredContent": answer,
     })
+}
+
+/// The rule name in a `rule:<name>` answerer.
+fn rule_name(answered_by: &str) -> &str {
+    answered_by
+        .strip_prefix(standing_answer::RULE_ANSWERER_PREFIX)
+        .unwrap_or(answered_by)
 }
 
 /// Refuse a call unless this server is bound to the live run it names (D-03):
@@ -1297,6 +1365,42 @@ fn record_decision(
             "question_id": answer.question_id,
             "answer": answer.answer,
             "policy": events::ANSWERING_POLICY_AUTO_ANSWER,
+            "answered_by": answer.answered_by,
+        }),
+    )?;
+    Ok(answer)
+}
+
+/// Append the standing answer `rule` chose for `spec`, `question_asked` (no
+/// gate, with its `standing_answer` object) then `question_answered`, and
+/// return it; an append error means the answer must not be returned.
+fn record_rule_answer(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    rule: &str,
+    option_id: &str,
+) -> std::io::Result<AskAnswer> {
+    let (root, phase) = (args.project.as_path(), args.phase);
+    let mut asked = question_asked_fields(args, spec, None, None);
+    asked[events::STANDING_ANSWER_KEY] = json!({ "name": rule, "option_id": option_id });
+    events::try_emit(root, phase, events::QUESTION_ASKED, asked)?;
+    let answer = AskAnswer {
+        question_id: spec.question_id.clone(),
+        answer: QuestionChoice::Option {
+            option_id: option_id.to_string(),
+        },
+        answered_by: format!("{}{rule}", standing_answer::RULE_ANSWERER_PREFIX),
+        answered_at: unix_now(),
+    };
+    events::try_emit(
+        root,
+        phase,
+        events::QUESTION_ANSWERED,
+        json!({
+            "stage": args.stage.to_string(),
+            "question_id": answer.question_id,
+            "answer": answer.answer,
+            "policy": events::ANSWERING_POLICY_STANDING_ANSWER,
             "answered_by": answer.answered_by,
         }),
     )?;
