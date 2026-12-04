@@ -284,6 +284,9 @@ pub(crate) trait Worker {
     fn idle(&mut self) {}
     /// The loop is ending, at stdin's end or a caught signal.
     fn shut_down(&mut self, _ending: Ending) {}
+    /// Runs after the call's reply was written, or dropped for a cancelled
+    /// call or after stdin ended: work the reply must not wait for.
+    fn after_reply(&mut self) {}
 }
 
 /// A worker that only answers calls.
@@ -350,6 +353,7 @@ where
             write_message(&output, &response(&pending.id, result));
         }
         lock(&flags.cancelled).remove(&pending.id_text);
+        worker.after_reply();
     }
     let signal = caught_signal();
     worker.shut_down(if signal.is_some() {
@@ -672,6 +676,9 @@ struct AskServer {
     finished: HashMap<String, Value>,
     /// When the idle worker last read the run state and the runner lock.
     last_run_check: Option<Instant>,
+    /// An operator's gate answer was recorded by the call just handled, so
+    /// [`record_calibration`] runs once its reply is out (D-15, D-16).
+    calibration_due: bool,
 }
 
 /// What became of a call's hold on its question.
@@ -777,6 +784,12 @@ impl Worker for AskServer {
     fn shut_down(&mut self, ending: Ending) {
         self.close_all(ending);
     }
+
+    fn after_reply(&mut self) {
+        if std::mem::take(&mut self.calibration_due) {
+            record_calibration(&self.args);
+        }
+    }
 }
 
 impl AskServer {
@@ -786,6 +799,7 @@ impl AskServer {
             open: HashMap::new(),
             finished: HashMap::new(),
             last_run_check: None,
+            calibration_due: false,
         }
     }
 
@@ -942,7 +956,7 @@ impl AskServer {
             }
             CallOutcome::Ended(result) => {
                 if let Some(gate) = question.gate.take() {
-                    close_gate(&self.args, &question.spec, gate, &result);
+                    self.calibration_due |= close_gate(&self.args, &question.spec, gate, &result);
                 }
                 ended_reply(result)
             }
@@ -964,13 +978,16 @@ impl AskServer {
         let Some(mut question) = self.open.remove(id) else {
             return;
         };
+        // An unanswered question is no label, so its result is not kept.
         match question.gate.take() {
-            Some(gate) => close_gate(
-                &self.args,
-                &question.spec,
-                gate,
-                &Err(Unanswered::closed(ending)),
-            ),
+            Some(gate) => {
+                close_gate(
+                    &self.args,
+                    &question.spec,
+                    gate,
+                    &Err(Unanswered::closed(ending)),
+                );
+            }
             None => eprintln!(
                 "devflow __ask: question {id} ended ({}) before its gate opened",
                 ending.reason()
@@ -1181,13 +1198,15 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
 
 /// End a question's gate: finish the registration, close the question's own
 /// gate (identity checked, so a gate that replaced it survives), record how
-/// it ended, and release the stage's ask lock last.
+/// it ended, and release the stage's ask lock last. True when it recorded the
+/// operator's answer: the caller records a due calibration proposal after the
+/// reply is written, so the answer never waits on calibration I/O (WR-02).
 fn close_gate(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate: OpenGate,
     result: &Result<AskAnswer, Unanswered>,
-) {
+) -> bool {
     let (root, phase, stage) = (args.project.as_path(), args.phase, args.stage);
     let OpenGate {
         gate_id,
@@ -1200,17 +1219,21 @@ fn close_gate(
     {
         eprintln!("devflow __ask: could not close phase {phase} {stage}'s gate {gate_id}: {error}");
     }
-    match result {
+    let answered = match result {
         Ok(answer) => {
             emit_question_answered(args, &gate_id, answer);
-            record_calibration(args);
+            true
         }
         Err(Unanswered::Closed {
             ending, closed_by, ..
-        }) => emit_question_closed(args, spec, &gate_id, *ending, closed_by.as_deref()),
-        Err(Unanswered::NotAsked(_) | Unanswered::Failed(_) | Unanswered::AbortUnsaved(_)) => {}
-    }
+        }) => {
+            emit_question_closed(args, spec, &gate_id, *ending, closed_by.as_deref());
+            false
+        }
+        Err(Unanswered::NotAsked(_) | Unanswered::Failed(_) | Unanswered::AbortUnsaved(_)) => false,
+    };
     drop(ask_lock);
+    answered
 }
 
 /// Whether a question's end leaves its gate open: only an abort that could not
@@ -1611,8 +1634,10 @@ fn emit_question_answered(args: &AskArgs, gate_id: &GateId, answer: &AskAnswer) 
 }
 
 /// Append a calibration proposal when the operator's gate answer just
-/// recorded makes one due (D-15, D-16). It runs after `question_answered` is
-/// written, so the new label is counted; a failure is one stderr line and
+/// recorded makes one due (D-15, D-16). It runs from [`Worker::after_reply`],
+/// after `question_answered` is written, so the new label is counted, and
+/// after the answer's reply is sent and the stage's ask lock is released, so
+/// calibration never delays the answer (WR-02); a failure is one stderr line and
 /// never changes the answer. Auto-answer's own answers and rule answers are
 /// not labels, so `record_decision` and `record_rule_answer` never call it.
 fn record_calibration(args: &AskArgs) {
