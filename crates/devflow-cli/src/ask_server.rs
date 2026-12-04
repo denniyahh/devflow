@@ -36,7 +36,7 @@ use devflow_core::question::{
     AnswererKind, AskAnswer, QuestionChoice, QuestionSpec, answerer_kind, render_question_context,
 };
 use devflow_core::stage::Stage;
-use devflow_core::standing_answer::{self, RuleMatch, SkipReason, match_rules};
+use devflow_core::standing_answer::{self, RuleMatch, SkipReason, StandingAnswer, match_rules};
 use devflow_core::state::State;
 use devflow_core::{auto_answer, calibration, config, corpus, events, workflow};
 use serde_json::{Value, json};
@@ -703,16 +703,25 @@ impl Worker for AskServer {
                     fallback: None,
                     standing_skip: None,
                 };
-                let reply = match self.standing_answer(&mut question, control) {
-                    RuleStep::ToGate => return self.hold(question, control),
-                    RuleStep::Answered(answer) => Some(answered_result(&answer)),
-                    RuleStep::Ended(reply) => reply,
-                    RuleStep::Continue => match self.auto_answer(&mut question, &state, control) {
-                        AutoAnswered::ToGate => return self.hold(question, control),
-                        AutoAnswered::Answered(answer) => Some(answered_result(&answer)),
-                        AutoAnswered::Ended(reply) => reply,
-                    },
-                };
+                // One read routes the question: its rules and its auto-answer
+                // config always come from the same devflow.toml (DR-2).
+                let config = config::question_config(&self.args.project);
+                let reply =
+                    match self.standing_answer(&mut question, &config.standing_answers, control) {
+                        RuleStep::ToGate => return self.hold(question, control),
+                        RuleStep::Answered(answer) => Some(answered_result(&answer)),
+                        RuleStep::Ended(reply) => reply,
+                        RuleStep::Continue => match self.auto_answer(
+                            &mut question,
+                            &config.auto_answer,
+                            &state,
+                            control,
+                        ) {
+                            AutoAnswered::ToGate => return self.hold(question, control),
+                            AutoAnswered::Answered(answer) => Some(answered_result(&answer)),
+                            AutoAnswered::Ended(reply) => reply,
+                        },
+                    };
                 self.finished.insert(
                     question.spec.question_id,
                     reply.clone().unwrap_or_else(|| {
@@ -780,17 +789,22 @@ impl AskServer {
         }
     }
 
-    /// Answer a first-time question by the operator's standing answers (#379),
-    /// whether or not auto-answer is on (D-08). A rule answer is returned only
+    /// Answer a first-time question by `rules`, the operator's standing
+    /// answers (#379), whether or not auto-answer is on (D-08). `rules` come
+    /// from the same read of devflow.toml as the auto-answer config (DR-2). A rule answer is returned only
     /// after the call is re-checked (ended, deadline, run binding) and both of
     /// its event lines are appended; a rule answer that cannot be recorded
     /// sends the question to the operator, never on to Jev.
     /// Rules that step aside are stashed on `question` for its record; a
     /// `recommended` rule whose condition does not hold sends the question to
     /// the operator (#379).
-    fn standing_answer(&self, question: &mut OpenQuestion, control: &CallControl<'_>) -> RuleStep {
-        let rules = config::standing_answers(&self.args.project);
-        let (rule, option_id) = match match_rules(&question.spec, &rules) {
+    fn standing_answer(
+        &self,
+        question: &mut OpenQuestion,
+        rules: &[StandingAnswer],
+        control: &CallControl<'_>,
+    ) -> RuleStep {
+        let (rule, option_id) = match match_rules(&question.spec, rules) {
             RuleMatch::Answer { rule, option_id } => (rule, option_id),
             RuleMatch::ToOperator { rules } => {
                 question.standing_skip = Some((SkipReason::RecommendationDiffers, rules));
@@ -826,21 +840,22 @@ impl AskServer {
         }
     }
 
-    /// Score a first-time question with Jev, when auto-answer is on for this run.
+    /// Score a first-time question with Jev, when `config` (read with the
+    /// question's rules, DR-2) and this run have auto-answer on.
     /// A decision is returned only after the call is re-checked (ended,
     /// deadline, run binding) and both of its event lines are appended; every
     /// other outcome leaves the `auto_answer` object on `question` for its gate.
     fn auto_answer(
         &self,
         question: &mut OpenQuestion,
+        config: &AutoAnswerConfig,
         state: &State,
         control: &CallControl<'_>,
     ) -> AutoAnswered {
-        let config = config::auto_answer_config(&self.args.project);
         if !config.enabled || state.auto_answer_off {
             return AutoAnswered::ToGate;
         }
-        let mut outcome = score_question(&self.args, &config, &question.spec, question.deadline);
+        let mut outcome = score_question(&self.args, config, &question.spec, question.deadline);
         // A would-decide question draws once; the draw is recorded whether or
         // not it is audited (D-18).
         let draw = matches!(outcome, AutoAnswerOutcome::Decided { .. })
@@ -850,9 +865,9 @@ impl AskServer {
         }
         let fields_of = |outcome: &AutoAnswerOutcome| match (outcome, draw) {
             (AutoAnswerOutcome::Decided { .. }, Some(draw)) => {
-                outcome.event_fields_with_draw(&config, draw)
+                outcome.event_fields_with_draw(config, draw)
             }
-            _ => outcome.event_fields(&config),
+            _ => outcome.event_fields(config),
         };
         if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
             return AutoAnswered::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
