@@ -246,6 +246,61 @@ fn the_nineteenth_label_writes_nothing() {
     );
 }
 
+/// How long the test waits for a proposal once it releases the calibration
+/// lock, and how often it looks.
+const PROPOSAL_WAIT: Duration = Duration::from_secs(10);
+const PROPOSAL_POLL: Duration = Duration::from_millis(50);
+
+#[test]
+fn an_answer_is_sent_before_calibration_takes_its_lock() {
+    let fixture = fixture_with("", "");
+    let root = fixture.root();
+    seed_labels(root, 19);
+    let lock_path = devflow_core::calibration::calibration_lock_path(root);
+    std::fs::create_dir_all(lock_path.parent().expect("the lock has a directory"))
+        .expect("create .devflow");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .expect("open the calibration lock");
+    lock.lock().expect("hold the calibration lock");
+    let fake = FakeJev::serve(vec![scoring_a(0.99, 0.91)]);
+    let mut client = client_for(&fixture, &fake);
+
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+        &["a", "b"],
+    );
+    let gate_id = fixture.wait_for_gate_id();
+    answer_gate(&fixture, &gate_id, "a");
+    let reply = answered(&client, CALL_ID);
+    assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
+
+    drop(lock);
+    let started = std::time::Instant::now();
+    loop {
+        let lines = calibration_lines(root);
+        if lines
+            .iter()
+            .any(|line| line["record"] == "proposal" && line["labels_total"] == 20)
+        {
+            assert_eq!(lines.len(), 1, "{lines:#?}");
+            break;
+        }
+        assert!(
+            started.elapsed() < PROPOSAL_WAIT,
+            "no proposal was written after the lock was released: the calibration attempt ran \
+             before the answer was sent ({lines:#?})"
+        );
+        std::thread::sleep(PROPOSAL_POLL);
+    }
+}
+
 /// Run `devflow <args>` in `fixture` as the operator; it must succeed.
 fn devflow_as_operator(fixture: &AskFixture, args: &[&str]) {
     let output = fixture
