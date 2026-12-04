@@ -353,6 +353,46 @@ fn the_scan_skips_comments_tests_and_allowlisted_lines() {
     );
 }
 
+/// The `(path, substring, reason)` entries whose substring is on no line of the
+/// text `text_of(path)` returns, as `path: no scanned line contains ...`.
+fn stale_entries(entries: &[(&str, &str, &str)], text_of: impl Fn(&str) -> String) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(path, substring, _)| !text_of(path).lines().any(|line| line.contains(substring)))
+        .map(|(path, substring, _)| format!("{path}: no scanned line contains `{substring}`"))
+        .collect()
+}
+
+/// An entry whose substring sits only on a line the scan skips (a `//` comment,
+/// or a line inside a `.rs` file's test module) is stale; a scanned line, or any
+/// line of a non-`.rs` file, keeps it.
+#[test]
+fn an_allowlist_entry_on_a_skipped_line_is_stale() {
+    let entries = [
+        ("crates/x.rs", "triage_marker", "r"),
+        ("crates/y.rs", "triage_marker", "r"),
+        ("crates/z.rs", "triage_marker", "r"),
+        ("docs/x.md", "triage_marker", "r"),
+    ];
+    let text_of = |path: &str| -> String {
+        match path {
+            "crates/x.rs" => "// triage_marker\nfn f() {}\n",
+            "crates/y.rs" => "fn f() {}\nmod tests {\n    let triage_marker = 1;\n}\n",
+            "crates/z.rs" => "let triage_marker = 1;\n",
+            "docs/x.md" => "<!-- triage_marker -->\n",
+            other => panic!("unexpected path {other}"),
+        }
+        .to_string()
+    };
+    assert_eq!(
+        stale_entries(&entries, text_of),
+        vec![
+            "crates/x.rs: no scanned line contains `triage_marker`".to_string(),
+            "crates/y.rs: no scanned line contains `triage_marker`".to_string(),
+        ]
+    );
+}
+
 /// Every `ALLOWED` entry has a reason and matches a line of its file.
 #[test]
 fn every_allowlist_entry_matches_a_line() {
