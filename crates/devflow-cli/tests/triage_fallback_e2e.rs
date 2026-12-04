@@ -215,6 +215,25 @@ fn fall_back_on(reply: FakeReply, reason: &str) -> (AskFixture, FakeJev, Value) 
 }
 
 #[test]
+fn a_model_mismatch_fallback_names_no_model_in_status() {
+    let (fixture, _fake, fallback) = fall_back_on(answer_as("jev-0.0.1", 0.9), "model_mismatch");
+    let detail = fallback["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains(MODEL),
+        "the event keeps the configured model: {fallback}"
+    );
+
+    let status_out = fixture
+        .devflow()
+        .arg("status")
+        .output()
+        .expect("run devflow status");
+    let stdout = String::from_utf8_lossy(&status_out.stdout);
+    assert!(stdout.contains("model_mismatch"), "{stdout}");
+    assert!(!stdout.contains("jev-"), "status names a model: {stdout}");
+}
+
+#[test]
 fn a_missing_api_key_falls_back_to_the_operator() {
     let fixture = triage_fixture(2);
     let fake = FakeJev::serve(vec![answer_as(MODEL, 0.9)]);
@@ -327,7 +346,7 @@ fn no_fallback_event_carries_the_key() {
         let printed = String::from_utf8_lossy(&status_out.stdout).into_owned()
             + &String::from_utf8_lossy(&status_out.stderr);
         assert!(
-            printed.contains("triage: fell back to the operator 1 time(s)"),
+            printed.contains("auto-answer: fell back to the operator 1 time(s)"),
             "status shows the fallback: {printed}"
         );
         for (name, text) in [("events.jsonl", &log), ("status", &printed)] {
@@ -357,7 +376,7 @@ fn assert_log_and_status_hold_no_echo(fixture: &AskFixture, reason: &str) {
     let printed = String::from_utf8_lossy(&status_out.stdout).into_owned()
         + &String::from_utf8_lossy(&status_out.stderr);
     assert!(
-        printed.contains("triage: fell back to the operator 1 time(s)"),
+        printed.contains("auto-answer: fell back to the operator 1 time(s)"),
         "status shows the fallback: {printed}"
     );
     assert!(printed.contains(reason), "status names {reason}: {printed}");

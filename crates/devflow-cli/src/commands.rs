@@ -19647,7 +19647,7 @@ mod tests {
         let key = (state.phase, state.started_at.clone());
         let line =
             triage_line(&state, Some(&config), tallies.get(&key), None).expect("a triage line");
-        assert!(line.starts_with("  triage:"), "{line}");
+        assert!(line.starts_with("  auto-answer:"), "{line}");
         assert!(line.contains("fell back"), "{line}");
         assert!(line.contains("unreachable"), "{line}");
         assert!(
@@ -19656,54 +19656,120 @@ mod tests {
         );
         assert!(!line.contains("earlier run"), "{line}");
 
-        let quiet = triage_line(&state, Some(&config), None, None).expect("a triage line");
-        assert!(!quiet.contains("fell back"), "{quiet}");
+        assert_eq!(triage_line(&state, Some(&config), None, None), None);
         let only_earlier = fallback_tallies_from(&fallback_event("1699999999", "timeout", "x"));
         assert!(!only_earlier.contains_key(&key), "{only_earlier:?}");
     }
 
+    /// The project-level auto-answer line for `config`.
+    fn project_line_for(config: TriageConfig, base_url: Option<&str>) -> Option<String> {
+        project_auto_answer_line(Some(&StatusAutoAnswer::Configured(config)), base_url)
+    }
+
     #[test]
-    fn status_shows_triage_on_with_its_thresholds() {
-        let state = triage_state("1");
-        let config = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
-        assert_eq!(
-            triage_line(&state, Some(&config), None, None).as_deref(),
-            Some("  triage: on (threshold 0.9, pre-check 0.7, model jev-1.14.0)")
+    fn status_shows_auto_answer_on_with_its_thresholds() {
+        let config = TriageConfig::with_thresholds(
+            devflow_core::triage::DEFAULT_THRESHOLD,
+            devflow_core::triage::DEFAULT_PRE_CHECK_THRESHOLD,
         );
+        let line = project_line_for(config, None).expect("an auto-answer line");
+        assert_eq!(
+            line,
+            "  auto-answer: on (Jev, threshold 0.92, pre-check 0.37)"
+        );
+        assert!(!line.contains("jev-1.14.0"), "{line}");
     }
 
     #[test]
     fn status_shows_triage_off() {
         let mut state = triage_state("1");
         let enabled = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
+        assert_eq!(project_auto_answer_line(None, None), None);
         assert_eq!(triage_line(&state, None, None, None), None);
-        let off =
-            triage_line(&state, Some(&TriageConfig::default()), None, None).expect("a triage line");
-        assert!(off.contains("enabled = false in devflow.toml"), "{off}");
-        let on = triage_line(&state, Some(&enabled), None, None).expect("a triage line");
+        let off = project_line_for(TriageConfig::default(), None).expect("an auto-answer line");
+        assert_eq!(off, "  auto-answer: off (enabled = false in devflow.toml)");
+        let on = project_line_for(enabled.clone(), None).expect("an auto-answer line");
         assert!(!on.contains("off"), "{on}");
         state.triage_off = true;
-        let for_run = triage_line(&state, Some(&enabled), None, None).expect("a triage line");
-        assert!(for_run.contains("off for this run"), "{for_run}");
+        let for_run = triage_line(&state, Some(&enabled), None, None).expect("a run line");
+        assert_eq!(for_run, "  auto-answer: off for this run (--no-triage)");
     }
 
     #[test]
     fn status_shows_escalate_all() {
-        let state = triage_state("1");
         let config = TriageConfig::with_thresholds(None, None);
-        let line = triage_line(&state, Some(&config), None, None).expect("a triage line");
-        assert!(line.contains("escalating every question"), "{line}");
+        let line = project_line_for(config, None).expect("an auto-answer line");
+        assert_eq!(
+            line,
+            "  auto-answer: on (Jev), escalating every question (no threshold)"
+        );
     }
 
     #[test]
     fn status_names_a_non_default_endpoint() {
-        let state = triage_state("1");
         let config = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
-        let local = triage_line(&state, Some(&config), None, Some("http://127.0.0.1:9"))
-            .expect("a triage line");
+        let local = project_line_for(config.clone(), Some("http://127.0.0.1:9"))
+            .expect("an auto-answer line");
         assert!(local.contains("via 127.0.0.1"), "{local}");
-        let typesafe = triage_line(&state, Some(&config), None, Some("https://api.typesafe.ai"))
-            .expect("a triage line");
+        let typesafe =
+            project_line_for(config, Some("https://api.typesafe.ai")).expect("an auto-answer line");
         assert!(!typesafe.contains("via"), "{typesafe}");
+    }
+
+    /// The project-level auto-answer line `status` prints for a project
+    /// whose devflow.toml holds `contents` (none when `None`).
+    fn project_line_of(contents: Option<&str>) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        project_auto_answer_line(status_triage_config(dir.path()).as_ref(), None)
+    }
+
+    #[test]
+    fn status_names_a_leftover_triage_table() {
+        assert_eq!(
+            project_line_of(Some("[triage]\nenabled = true\n")).as_deref(),
+            Some("  auto-answer: off (devflow.toml [triage] was renamed to [auto_answer])")
+        );
+        // Control: neither table, no line.
+        assert_eq!(project_line_of(Some("capture_retention = 3\n")), None);
+    }
+
+    #[test]
+    fn status_says_an_unparsable_devflow_toml_turns_auto_answer_off() {
+        assert_eq!(
+            project_line_of(Some("[auto_answer\nenabled = true\n")).as_deref(),
+            Some("  auto-answer: off (devflow.toml does not parse)")
+        );
+        // Control: no devflow.toml, no line.
+        assert_eq!(project_line_of(None), None);
+    }
+
+    #[test]
+    fn a_model_mismatch_fallback_line_names_no_model() {
+        let state = triage_state("1700000000");
+        let config = TriageConfig::with_thresholds(Some(0.5), Some(0.5));
+        let key = (state.phase, state.started_at.clone());
+        let mismatch = fallback_tallies_from(&fallback_event(
+            "1700000000",
+            "model_mismatch",
+            "the response's `model` is not the configured jev-1.14.0",
+        ));
+        let line =
+            triage_line(&state, Some(&config), mismatch.get(&key), None).expect("a fallback line");
+        assert!(
+            line.contains(
+                "last: model_mismatch (Jev answered with a model other than the configured one)"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("jev-"), "{line}");
+        // Control: any other reason keeps its recorded detail.
+        let timeout =
+            fallback_tallies_from(&fallback_event("1700000000", "timeout", "no reply in 2 s"));
+        let line =
+            triage_line(&state, Some(&config), timeout.get(&key), None).expect("a fallback line");
+        assert!(line.contains("last: timeout (no reply in 2 s)"), "{line}");
     }
 }

@@ -790,3 +790,64 @@ fn the_request_carries_this_projects_precedents() {
         "another project's precedent: {text}"
     );
 }
+
+/// `devflow status ROOT` under `home`: its stdout.
+fn status_stdout(home: &common::HermeticHome, root: &std::path::Path) -> String {
+    let output = common::hermetic_devflow(home)
+        .arg("status")
+        .arg(root)
+        .current_dir(root)
+        .output()
+        .expect("run devflow status");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// How many lines of `text` are exactly `line`.
+fn lines_equal_to(text: &str, line: &str) -> usize {
+    text.lines().filter(|candidate| *candidate == line).count()
+}
+
+#[test]
+fn status_prints_the_project_auto_answer_line_once() {
+    let home = common::HermeticHome::new();
+    let dir = tempfile::tempdir().expect("a project dir");
+    let root = dir.path().canonicalize().expect("canonical project dir");
+    std::fs::write(root.join("devflow.toml"), "[triage]\nenabled = true\n")
+        .expect("write devflow.toml");
+
+    let idle = status_stdout(&home, &root);
+    assert!(idle.contains("stage: idle"), "{idle}");
+    assert_eq!(
+        lines_equal_to(
+            &idle,
+            "  auto-answer: off (devflow.toml [triage] was renamed to [auto_answer])"
+        ),
+        1,
+        "{idle}"
+    );
+
+    std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n")
+        .expect("write devflow.toml");
+    for phase in [1, 2] {
+        let mut state = devflow_core::state::State::new(
+            devflow_core::phase_id::PhaseId::new(phase),
+            devflow_core::state::AgentKind::Claude,
+            devflow_core::mode::Mode::Auto,
+            root.clone(),
+        );
+        state.stopped = true;
+        devflow_core::workflow::save_state(&state).expect("save a stopped run state");
+    }
+
+    let runs = status_stdout(&home, &root);
+    assert!(runs.contains("phase 1:"), "{runs}");
+    assert!(runs.contains("phase 2:"), "{runs}");
+    assert_eq!(
+        lines_equal_to(
+            &runs,
+            "  auto-answer: on (Jev, threshold 0.92, pre-check 0.37)"
+        ),
+        1,
+        "{runs}"
+    );
+}

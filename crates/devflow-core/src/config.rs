@@ -1446,12 +1446,41 @@ mod tests {
     }
 
     #[test]
-    fn triage_is_off_by_default() {
-        for contents in [None, Some("capture_retention = 3\n")] {
+    fn auto_answer_is_off_by_default() {
+        for contents in [
+            None,
+            Some("capture_retention = 3\n"),
+            Some("[auto_answer]\n"),
+        ] {
             let (config, warnings) = triage_for(contents);
-            assert!(!config.enabled, "{contents:?} must leave triage off");
+            assert!(!config.enabled, "{contents:?} must leave auto-answer off");
             assert_eq!(warnings, "", "{contents:?} must not warn");
         }
+    }
+
+    #[test]
+    fn a_leftover_triage_table_warns_and_stays_off() {
+        let (config, warnings) = triage_for(Some("[triage]\nenabled = true\n"));
+        assert!(!config.enabled, "a [triage] table turned auto-answer on");
+        assert_eq!(
+            warnings,
+            "warning: devflow.toml [triage] was renamed to [auto_answer]; the [triage] table \
+             is ignored and auto-answer is off\n"
+        );
+    }
+
+    #[test]
+    fn an_auto_answer_table_beside_a_leftover_triage_table_is_used() {
+        let (config, warnings) = triage_for(Some(
+            "[triage]\nthreshold = 0.1\n[auto_answer]\nenabled = true\nthreshold = 0.8\n",
+        ));
+        assert!(config.enabled);
+        assert_eq!(config.threshold, Some(0.8));
+        assert_eq!(
+            warnings,
+            "warning: devflow.toml [triage] was renamed to [auto_answer]; the [triage] table \
+             is ignored\n"
+        );
     }
 
     #[test]
@@ -1511,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_bool_enabled_turns_triage_off() {
+    fn a_non_bool_enabled_turns_auto_answer_off() {
         let (config, warnings) = triage_for(Some("[auto_answer]\nenabled = \"yes\"\n"));
         assert!(!config.enabled);
         assert!(
