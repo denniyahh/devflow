@@ -413,3 +413,21 @@ fn every_allowlist_entry_matches_a_line() {
     });
     assert!(stale.is_empty(), "remove the stale entries: {stale:#?}");
 }
+
+/// The `standing_answer_skipped` docs say what `match_rules` records in
+/// `rules`: for `recommendation_differs`, only the rules whose recommendation
+/// differs.
+#[test]
+fn the_standing_answer_skipped_docs_name_the_rules_the_code_lists() {
+    let root = workspace_root();
+    let phrase = "the rules whose recommended option differs";
+    let lacking: Vec<&str> = ["crates/devflow-core/src/events.rs", "OPERATIONS.md"]
+        .into_iter()
+        .filter(|path| {
+            !std::fs::read_to_string(root.join(path))
+                .unwrap_or_else(|err| panic!("read {path}: {err}"))
+                .contains(phrase)
+        })
+        .collect();
+    assert!(lacking.is_empty(), "{lacking:?} lack `{phrase}`");
+}
