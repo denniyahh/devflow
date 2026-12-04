@@ -19963,4 +19963,527 @@ mod tests {
             .expect("a fallback line");
         assert!(line.contains("last: timeout (no reply in 2 s)"), "{line}");
     }
+
+    /// The proposal id the calibration status fixtures use.
+    const CALIBRATION_ID: &str = "1a2b3c4d5e6f7a8b";
+
+    /// The model the calibration fixtures score with.
+    const CALIBRATION_MODEL: &str = devflow_core::auto_answer::DEFAULT_MODEL;
+
+    /// One label to seed: Jev's accept and top probability for `a`, and the
+    /// operator's answer.
+    struct Seed {
+        accept: f64,
+        top: f64,
+        answer: serde_json::Value,
+    }
+
+    /// A label answered `a` at `accept` / `top`.
+    fn answered_a(accept: f64, top: f64) -> Seed {
+        Seed {
+            accept,
+            top,
+            answer: serde_json::json!({"option_id": "a"}),
+        }
+    }
+
+    /// `count` default labels: accept 0.99 / top 0.99, answered `a`.
+    fn default_seeds(count: usize) -> Vec<Seed> {
+        (0..count).map(|_| answered_a(0.99, 0.99)).collect()
+    }
+
+    /// Append one `question_asked` / `question_answered` pair per seed to
+    /// `root`'s event log: phase-54 `decision` questions scored by
+    /// [`CALIBRATION_MODEL`] with `top_option` `a`, answered by `op`.
+    fn write_seeds(root: &Path, seeds: &[Seed]) {
+        let path = devflow_core::events::events_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let start = text.lines().count();
+        for (n, seed) in seeds.iter().enumerate() {
+            let qid = format!("{:016x}", 0x5eed_0000 + start + n);
+            let ts = 1_000 + 10 * (start + n) as u64;
+            let asked = serde_json::json!({
+                "v": 1, "ts": ts, "phase": 54, "event": "question_asked",
+                "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+                "kind": "decision", "question": "Pick a budget",
+                "options": [{"id": "a", "label": "Thirty seconds"},
+                            {"id": "b", "label": "Sixty seconds"}],
+                "context": null, "recommended": "a", "run_started_at": "100",
+                "auto_answer": {
+                    "outcome": "escalated", "reason": "top_probability_below_threshold",
+                    "pre_check": seed.accept, "top_option": "a",
+                    "top_probability": seed.top, "model": CALIBRATION_MODEL,
+                },
+            });
+            let answered = serde_json::json!({
+                "v": 1, "ts": ts + 1, "phase": 54, "event": "question_answered",
+                "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+                "answer": seed.answer, "policy": "operator_via_gate", "answered_by": "op",
+            });
+            text.push_str(&format!("{asked}\n{answered}\n"));
+        }
+        std::fs::write(&path, text).unwrap();
+    }
+
+    /// A project whose devflow.toml turns auto-answer on with `keys`.
+    fn calibration_project(keys: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("devflow.toml"),
+            format!("[auto_answer]\nenabled = true\naudit_rate = 0\n{keys}\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// A proposal line for [`CALIBRATION_MODEL`]: `thresholds` when both
+    /// `(threshold, answered, agreeing)` triples are given, else
+    /// `escalate_all`; recorded with no devflow.toml keys.
+    fn proposal_json(
+        id: &str,
+        labels_total: usize,
+        window_labels: usize,
+        pair: Option<((f64, usize, usize), (f64, usize, usize))>,
+    ) -> serde_json::Value {
+        let counts = |(threshold, answered, agreeing): (f64, usize, usize)| serde_json::json!({"threshold": threshold, "answered": answered, "agreeing": agreeing});
+        let rule = |(threshold, answered, agreeing): (f64, usize, usize)| {
+            serde_json::json!({"choice": "chosen", "threshold": threshold,
+                               "answered": answered, "agreeing": agreeing})
+        };
+        let mut line = serde_json::json!({
+            "v": 1, "record": "proposal", "proposal_id": id, "ts": 1,
+            "model": CALIBRATION_MODEL, "labels_total": labels_total,
+            "window_labels": window_labels, "last_label": "20:q20",
+            "bounded_by": [], "in_force_threshold": 0.92,
+            "in_force_pre_check_threshold": 0.37,
+            "explicit_threshold": null, "explicit_pre_check_threshold": null,
+        });
+        let fields = match pair {
+            Some((option, pre_check)) => serde_json::json!({
+                "outcome": "thresholds",
+                "pre_check_threshold": pre_check.0, "threshold": option.0,
+                "rule_pre_check": rule(pre_check), "rule_option": rule(option),
+                "proposed_pre_check": counts(pre_check), "proposed_option": counts(option),
+            }),
+            None => serde_json::json!({
+                "outcome": "escalate_all", "pre_check_threshold": null, "threshold": null,
+                "rule_pre_check": {"choice": "none_qualifies"},
+                "rule_option": {"choice": "not_computed"},
+                "proposed_pre_check": null, "proposed_option": null,
+            }),
+        };
+        for (key, value) in fields.as_object().unwrap() {
+            line[key] = value.clone();
+        }
+        line
+    }
+
+    /// The operator's approval of `id`.
+    fn approval_json(id: &str) -> serde_json::Value {
+        serde_json::json!({"v": 1, "record": "approval", "proposal_id": id,
+                           "ts": 2, "approved_by": "op"})
+    }
+
+    /// A 0.99 / 0.99 thresholds proposal at `labels_total`, 20 of 20 at each.
+    fn proposal_at_099(labels_total: usize) -> serde_json::Value {
+        proposal_json(
+            CALIBRATION_ID,
+            labels_total,
+            20,
+            Some(((0.99, 20, 20), (0.99, 20, 20))),
+        )
+    }
+
+    /// Write `lines` as `root`'s calibration history.
+    fn write_calibration_history(root: &Path, lines: &[serde_json::Value]) {
+        let path = devflow_core::calibration::calibration_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// `root`'s status lines about auto-answer: the project-level
+    /// auto-answer line, then the thresholds and calibration lines, as
+    /// `status` computes them from `root`'s files.
+    fn calibration_status_of(root: &Path) -> (String, String, String) {
+        let config = config::auto_answer_config(root);
+        let auto = project_line_for(config.clone(), None).expect("an auto-answer line");
+        let [thresholds, calibration]: [String; 2] = calibration_status_lines(root, &config)
+            .try_into()
+            .expect("two calibration status lines");
+        (auto, thresholds, calibration)
+    }
+
+    /// `root`'s calibration line.
+    fn calibration_line_of(root: &Path) -> String {
+        calibration_status_of(root).2
+    }
+
+    /// `root`'s thresholds line.
+    fn thresholds_line_of(root: &Path) -> String {
+        calibration_status_of(root).1
+    }
+
+    #[test]
+    fn status_names_each_thresholds_source() {
+        let mut config = AutoAnswerConfig::with_thresholds(Some(0.95), Some(0.4));
+        config.threshold_source = devflow_core::auto_answer::ThresholdSource::Explicit;
+        config.pre_check_source = devflow_core::auto_answer::ThresholdSource::Calibrated {
+            proposal_id: CALIBRATION_ID.to_string(),
+        };
+        assert_eq!(
+            thresholds_line(&config),
+            "  auto-answer thresholds: option from devflow.toml, pre-check from calibration \
+             1a2b3c4d5e6f7a8b"
+        );
+        let defaults = AutoAnswerConfig::with_thresholds(Some(0.92), Some(0.37));
+        assert_eq!(
+            thresholds_line(&defaults),
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+    }
+
+    #[test]
+    fn status_names_no_threshold_source_for_a_config_error() {
+        let broken = calibration_project("model = 3");
+        let (auto, thresholds, _) = calibration_status_of(broken.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (devflow.toml [auto_answer] has an error)"
+        );
+        assert!(
+            auto.contains("escalating every question (no threshold)"),
+            "{auto}"
+        );
+        let valid = calibration_project("");
+        assert_eq!(
+            thresholds_line_of(valid.path()),
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+    }
+
+    #[test]
+    fn status_names_an_unreadable_history_as_the_reason() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(dir.path())).unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the calibration history is unreadable)"
+        );
+        assert!(
+            calibration.starts_with("  calibration: history unreadable ("),
+            "{calibration}"
+        );
+
+        let explicit = calibration_project("threshold = 0.95");
+        std::fs::create_dir_all(devflow_core::calibration::calibration_path(explicit.path()))
+            .unwrap();
+        assert_eq!(
+            thresholds_line_of(explicit.path()),
+            "  auto-answer thresholds: option from devflow.toml, pre-check not in force (the \
+             calibration history is unreadable)"
+        );
+    }
+
+    #[test]
+    fn status_shows_escalate_all_that_keeps_scoring() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        let (auto, thresholds, _) = calibration_status_of(dir.path());
+        assert_eq!(
+            auto,
+            "  auto-answer: on (Jev), escalating every question and scoring each for calibration"
+        );
+        assert_eq!(
+            thresholds,
+            format!(
+                "  auto-answer thresholds: option from calibration {CALIBRATION_ID} (escalate \
+                 all), pre-check from calibration {CALIBRATION_ID} (escalate all)"
+            )
+        );
+    }
+
+    #[test]
+    fn status_counts_labels_toward_the_first_proposal() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(8));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: 8 of 20 labels"
+        );
+        let empty = calibration_project("");
+        assert_eq!(
+            calibration_line_of(empty.path()),
+            "  calibration: 0 of 20 labels"
+        );
+    }
+
+    #[test]
+    fn status_shows_a_pending_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(
+            dir.path(),
+            &[proposal_json(
+                CALIBRATION_ID,
+                40,
+                40,
+                Some(((0.91, 30, 29), (0.32, 40, 39))),
+            )],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!(
+                "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.91, \
+                 pre-check 0.32 (option 29 of 30 agree, pre-check 39 of 40 agree; window of 40 \
+                 labels)"
+            )
+        );
+        let escalate_all = calibration_project("");
+        write_calibration_history(
+            escalate_all.path(),
+            &[proposal_json(CALIBRATION_ID, 20, 20, None)],
+        );
+        assert_eq!(
+            calibration_line_of(escalate_all.path()),
+            format!(
+                "  calibration: proposal {CALIBRATION_ID} pending: send every question to you \
+                 while Jev keeps scoring (window of 20 labels)"
+            )
+        );
+    }
+
+    /// Plan 12's control window: 21 labels, held at the lowest allowed pair
+    /// with the option short of 20 answered.
+    fn held_window_seeds() -> Vec<Seed> {
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.99, 0.95)).collect();
+        seeds.push(answered_a(0.99, 0.50));
+        seeds.push(Seed {
+            accept: 0.20,
+            top: 0.50,
+            answer: serde_json::json!({"option_id": "b"}),
+        });
+        seeds
+    }
+
+    /// The held line of [`held_window_seeds`] under the default thresholds.
+    const HELD_LINE: &str = "  calibration: no proposal at 21 labels (failing: option): at the \
+         lowest allowed pair, option 0.9 has 19 answered and 19 agreeing, pre-check 0.32 has 20 \
+         answered and 20 agreeing; the rule needs 20 answered with 95% agreeing";
+
+    #[test]
+    fn status_shows_a_held_window() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &held_window_seeds());
+        assert_eq!(calibration_line_of(dir.path()), HELD_LINE);
+    }
+
+    #[test]
+    fn status_names_the_failing_keys_of_a_held_window() {
+        let mut seeds: Vec<Seed> = (0..19).map(|_| answered_a(0.99, 0.95)).collect();
+        let nineteen = calibration_project("");
+        write_seeds(nineteen.path(), &seeds);
+        seeds.push(answered_a(0.99, 0.50));
+        let twenty = calibration_project("");
+        write_seeds(twenty.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(twenty.path()),
+            "  calibration: no proposal at 20 labels (failing: option): at the lowest allowed \
+             pair, option 0.9 has 19 answered and 19 agreeing, pre-check 0.99 has 20 answered \
+             and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+        assert_eq!(
+            calibration_line_of(nineteen.path()),
+            "  calibration: 19 of 20 labels"
+        );
+
+        let both = calibration_project("pre_check_threshold = 0.4");
+        let mut seeds: Vec<Seed> = (0..20).map(|_| answered_a(0.95, 0.90)).collect();
+        seeds.extend((0..3).map(|_| Seed {
+            accept: 0.40,
+            top: 0.92,
+            answer: serde_json::json!({"text": "in my own words"}),
+        }));
+        write_seeds(both.path(), &seeds);
+        assert_eq!(
+            calibration_line_of(both.path()),
+            "  calibration: no proposal at 23 labels (failing: option, pre-check): at the lowest \
+             allowed pair, option 0.9 has 23 answered and 20 agreeing, pre-check 0.4 has 23 \
+             answered and 20 agreeing; the rule needs 20 answered with 95% agreeing"
+        );
+    }
+
+    #[test]
+    fn status_says_the_next_label_writes_a_proposal() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(20));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: 20 labels; the next label writes a proposal"
+        );
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 0 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    /// The pending form of [`proposal_at_099`].
+    fn pending_at_099_line() -> String {
+        format!(
+            "  calibration: proposal {CALIBRATION_ID} pending: option threshold 0.99, pre-check \
+             0.99 (option 20 of 20 agree, pre-check 20 of 20 agree; window of 20 labels)"
+        )
+    }
+
+    #[test]
+    fn status_shows_a_pending_proposal_before_the_count_since_it() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(25));
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        assert_eq!(calibration_line_of(dir.path()), pending_at_099_line());
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 5 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_shows_a_held_window_once_twenty_labels_follow_the_last_proposal() {
+        let at = |labels_total: usize| {
+            let dir = calibration_project("");
+            write_seeds(dir.path(), &held_window_seeds());
+            write_calibration_history(
+                dir.path(),
+                &[
+                    proposal_json(
+                        CALIBRATION_ID,
+                        labels_total,
+                        20,
+                        Some(((0.92, 20, 20), (0.37, 20, 20))),
+                    ),
+                    approval_json(CALIBRATION_ID),
+                ],
+            );
+            calibration_line_of(dir.path())
+        };
+        assert_eq!(at(1), HELD_LINE);
+        assert_eq!(
+            at(2),
+            format!("  calibration: 19 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_shows_an_unreadable_event_log_before_a_pending_proposal() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        let line = calibration_line_of(dir.path());
+        assert!(
+            line.starts_with("  calibration: event log unreadable ("),
+            "{line}"
+        );
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[proposal_at_099(20)]);
+        write_seeds(control.path(), &default_seeds(25));
+        assert_eq!(calibration_line_of(control.path()), pending_at_099_line());
+    }
+
+    #[test]
+    fn status_counts_never_underflow_after_the_total_shrinks() {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(30));
+        write_calibration_history(
+            dir.path(),
+            &[proposal_at_099(40), approval_json(CALIBRATION_ID)],
+        );
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            format!("  calibration: 0 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
+    }
+
+    #[test]
+    fn status_says_calibration_is_not_computed_on_a_config_error() {
+        let dir = calibration_project("model = 3");
+        write_calibration_history(dir.path(), &[proposal_at_099(20)]);
+        write_seeds(dir.path(), &default_seeds(25));
+        assert_eq!(
+            calibration_line_of(dir.path()),
+            "  calibration: not computed (devflow.toml [auto_answer] has an error)"
+        );
+    }
+
+    /// Every project the status tests above render, each with its status
+    /// lines' text.
+    fn every_calibration_status() -> Vec<String> {
+        let mut rendered = Vec::new();
+        let mut render = |keys: &str, seeds: Vec<Seed>, history: Vec<serde_json::Value>| {
+            let dir = calibration_project(keys);
+            write_seeds(dir.path(), &seeds);
+            if !history.is_empty() {
+                write_calibration_history(dir.path(), &history);
+            }
+            let (auto, thresholds, calibration) = calibration_status_of(dir.path());
+            rendered.extend([auto, thresholds, calibration]);
+        };
+        render("", default_seeds(8), Vec::new());
+        render("", default_seeds(20), Vec::new());
+        render("", held_window_seeds(), Vec::new());
+        render("", default_seeds(25), vec![proposal_at_099(20)]);
+        render(
+            "",
+            default_seeds(25),
+            vec![proposal_at_099(20), approval_json(CALIBRATION_ID)],
+        );
+        render(
+            "",
+            Vec::new(),
+            vec![
+                proposal_json(CALIBRATION_ID, 20, 20, None),
+                approval_json(CALIBRATION_ID),
+            ],
+        );
+        render("model = 3", default_seeds(25), vec![proposal_at_099(20)]);
+        rendered
+    }
+
+    #[test]
+    fn status_lines_never_name_the_model_version() {
+        let rendered = every_calibration_status();
+        assert_eq!(rendered.len(), 21, "{rendered:#?}");
+        for line in &rendered {
+            assert!(!line.contains(CALIBRATION_MODEL), "{line}");
+        }
+        // Control: the check sees a line that names the model.
+        let planted = format!("  calibration: scored by {CALIBRATION_MODEL}");
+        assert!(planted.contains(CALIBRATION_MODEL));
+    }
+
+    #[test]
+    fn status_does_not_create_the_calibration_file() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let (_, _, calibration) = calibration_status_of(dir.path());
+        assert_eq!(calibration, "  calibration: 0 of 20 labels");
+        assert!(
+            !devflow_core::calibration::calibration_path(dir.path()).exists(),
+            "status created the calibration history"
+        );
+    }
 }
