@@ -1249,11 +1249,11 @@ mod tests {
     }
 
     #[test]
-    fn a_question_without_a_triage_object_is_escalated_as_not_triaged() {
+    fn a_question_without_an_auto_answer_object_is_escalated_as_not_auto_answered() {
         let ledger = ledger_of(&[asked(10, "q-1", "Keep the cache?")]);
         assert!(ledger.decided.is_empty());
         assert_eq!(ids(&ledger.escalated), ["q-1"]);
-        assert_eq!(ledger.escalated[0].reason.as_deref(), Some("not_triaged"));
+        assert_eq!(ledger.escalated[0].reason.as_deref(), Some("not_auto_answered"));
     }
 
     #[test]
