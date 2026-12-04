@@ -1922,4 +1922,281 @@ recommended = "research"
             "{warnings}"
         );
     }
+
+    // --- The approved calibration in force (#386, D-16, D-17) ---
+
+    use crate::auto_answer::{EscalateReason, ThresholdSource, UNAVAILABLE_CONFIG_ERROR};
+    use serde_json::{Value, json};
+
+    const PROPOSAL_ID: &str = "a1b2c3d4e5f60718";
+
+    /// `[auto_answer] enabled = true` followed by `keys`.
+    fn enabled_with(keys: &str) -> String {
+        format!("[auto_answer]\nenabled = true\n{keys}")
+    }
+
+    /// A `thresholds` proposal line for `model`, recorded with no
+    /// `devflow.toml` keys; edit its `explicit_*` fields to pin one.
+    fn thresholds_line(model: &str, pre_check: f64, option: f64) -> Value {
+        json!({
+            "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
+            "model": model, "labels_total": 20, "window_labels": 20,
+            "last_label": "20:q20", "outcome": "thresholds",
+            "pre_check_threshold": pre_check, "threshold": option,
+            "rule_pre_check": {"choice": "chosen", "threshold": pre_check,
+                               "answered": 20, "agreeing": 20},
+            "rule_option": {"choice": "chosen", "threshold": option,
+                            "answered": 20, "agreeing": 20},
+            "proposed_pre_check": {"threshold": pre_check, "answered": 20, "agreeing": 20},
+            "proposed_option": {"threshold": option, "answered": 20, "agreeing": 20},
+            "bounded_by": [], "in_force_threshold": 0.92,
+            "in_force_pre_check_threshold": 0.37,
+            "explicit_threshold": null, "explicit_pre_check_threshold": null,
+        })
+    }
+
+    /// An `escalate_all` proposal line for the default model.
+    fn escalate_all_line() -> Value {
+        json!({
+            "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
+            "model": crate::auto_answer::DEFAULT_MODEL, "labels_total": 20,
+            "window_labels": 20, "last_label": "20:q20", "outcome": "escalate_all",
+            "pre_check_threshold": null, "threshold": null,
+            "rule_pre_check": {"choice": "none_qualifies"},
+            "rule_option": {"choice": "not_computed"},
+            "proposed_pre_check": null, "proposed_option": null,
+            "bounded_by": [], "in_force_threshold": 0.92,
+            "in_force_pre_check_threshold": 0.37,
+            "explicit_threshold": null, "explicit_pre_check_threshold": null,
+        })
+    }
+
+    /// The operator's approval of [`PROPOSAL_ID`].
+    fn approval_line() -> Value {
+        json!({"v": 1, "record": "approval", "proposal_id": PROPOSAL_ID,
+               "ts": 2, "approved_by": "op"})
+    }
+
+    /// A proposal line for the default model at `pre_check` / `option`.
+    fn default_model_line(pre_check: f64, option: f64) -> Value {
+        thresholds_line(crate::auto_answer::DEFAULT_MODEL, pre_check, option)
+    }
+
+    /// The config for a project whose `devflow.toml` is `toml` and whose
+    /// `.devflow/calibration.jsonl` holds `history`, and the warnings.
+    fn resolved_with(toml: &str, history: &[Value]) -> (AutoAnswerConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
+        if !history.is_empty() {
+            std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+            let text: String = history.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(crate::calibration::calibration_path(dir.path()), text).unwrap();
+        }
+        let mut sink = Vec::new();
+        let config = auto_answer_config_to(dir.path(), &mut sink);
+        (config, String::from_utf8(sink).unwrap())
+    }
+
+    fn calibrated() -> ThresholdSource {
+        ThresholdSource::Calibrated {
+            proposal_id: PROPOSAL_ID.to_string(),
+        }
+    }
+
+    fn unavailable_config_error() -> ThresholdSource {
+        ThresholdSource::Unavailable {
+            reason: UNAVAILABLE_CONFIG_ERROR,
+        }
+    }
+
+    #[test]
+    fn an_approved_calibration_replaces_the_default() {
+        let (config, warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.35, 0.90), approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.90));
+        assert_eq!(config.pre_check_threshold, Some(0.35));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn an_explicit_threshold_wins_over_an_approved_calibration() {
+        for pin in [0.95, 0.90] {
+            let mut line = default_model_line(0.35, pin);
+            line["explicit_threshold"] = json!(pin);
+            let (config, warnings) = resolved_with(
+                &enabled_with(&format!("threshold = {pin:?}\n")),
+                &[line, approval_line()],
+            );
+            assert_eq!(config.threshold, Some(pin), "pin {pin}");
+            assert_eq!(
+                config.threshold_source,
+                ThresholdSource::Explicit,
+                "pin {pin}"
+            );
+            assert_eq!(config.pre_check_threshold, Some(0.35), "pin {pin}");
+            assert_eq!(config.pre_check_source, calibrated(), "pin {pin}");
+            assert_eq!(warnings, "", "pin {pin}");
+        }
+    }
+
+    #[test]
+    fn a_pending_proposal_changes_nothing() {
+        let (config, _) = resolved_with(&enabled_with(""), &[default_model_line(0.35, 0.90)]);
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.pre_check_threshold, Some(0.37));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+    }
+
+    #[test]
+    fn a_calibration_for_another_model_does_not_apply() {
+        let (config, _) = resolved_with(
+            &enabled_with(""),
+            &[thresholds_line("jev-0.0.1", 0.35, 0.90), approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.pre_check_threshold, Some(0.37));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+    }
+
+    #[test]
+    fn an_approved_escalate_all_keeps_scoring() {
+        let (config, _) = resolved_with(&enabled_with(""), &[escalate_all_line(), approval_line()]);
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+        assert_eq!(
+            config.shadow_scoring,
+            Some(EscalateReason::CalibratedEscalateAll)
+        );
+        assert!(!config.config_error);
+    }
+
+    #[test]
+    fn an_approved_escalate_all_with_both_thresholds_explicit_changes_nothing() {
+        let mut line = escalate_all_line();
+        line["explicit_threshold"] = json!(0.95);
+        line["explicit_pre_check_threshold"] = json!(0.4);
+        let (config, _) = resolved_with(
+            &enabled_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[line, approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(config.shadow_scoring, None);
+    }
+
+    #[test]
+    fn a_config_error_does_not_score() {
+        let (config, _) = resolved_with(
+            &enabled_with("model = 3\n"),
+            &[default_model_line(0.35, 0.90), approval_line()],
+        );
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.shadow_scoring, None);
+        assert!(config.config_error);
+        assert_eq!(config.threshold_source, unavailable_config_error());
+        assert_eq!(config.pre_check_source, unavailable_config_error());
+    }
+
+    #[test]
+    fn a_config_error_is_flagged() {
+        for key in [
+            "model = \"\"",
+            "exclude_label_phases = \"53.1\"",
+            "threshold = 1.5",
+            "pre_check_threshold = \"x\"",
+        ] {
+            let (config, warnings) = resolved_with(&enabled_with(&format!("{key}\n")), &[]);
+            assert!(config.config_error, "{key} is not flagged");
+            assert_eq!(config.threshold_source, unavailable_config_error(), "{key}");
+            assert_eq!(config.pre_check_source, unavailable_config_error(), "{key}");
+            assert!(
+                warnings.trim_end().ends_with("escalating every question"),
+                "{key}: {warnings}"
+            );
+        }
+        for key in ["", "timeout_secs = 0", "audit_rate = 1.5"] {
+            let (config, _) = resolved_with(&enabled_with(&format!("{key}\n")), &[]);
+            assert!(!config.config_error, "{key:?} is flagged");
+        }
+    }
+
+    #[test]
+    fn an_approved_proposal_below_a_floor_is_ignored() {
+        let (config, warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.35, 0.50), approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.pre_check_threshold, Some(0.37));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
+        assert!(warnings.contains("outside its floor"), "{warnings}");
+    }
+
+    #[test]
+    fn an_explicit_key_below_its_floor_leaves_the_calibrated_key_in_force() {
+        let pinned_at = |option: f64| {
+            let mut line = default_model_line(0.2, option);
+            line["explicit_pre_check_threshold"] = json!(0.2);
+            resolved_with(
+                &enabled_with("pre_check_threshold = 0.2\n"),
+                &[line, approval_line()],
+            )
+        };
+
+        let (config, warnings) = pinned_at(0.97);
+        assert_eq!(config.threshold, Some(0.97));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_threshold, Some(0.2));
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(warnings, "");
+
+        let (below, warnings) = pinned_at(0.50);
+        assert_eq!(below.threshold, Some(0.92));
+        assert_eq!(below.threshold_source, ThresholdSource::Default);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
+        assert!(warnings.contains("outside its floor"), "{warnings}");
+    }
+
+    #[test]
+    fn a_config_error_leaves_present_keys_unavailable() {
+        let (both, _) = resolved_with(
+            &enabled_with("model = 3\nthreshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert_eq!(both.threshold, None);
+        assert_eq!(both.pre_check_threshold, None);
+        assert_eq!(both.threshold_source, unavailable_config_error());
+        assert_eq!(both.pre_check_source, unavailable_config_error());
+
+        let (one, _) = resolved_with(
+            &enabled_with("threshold = 1.5\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert!(one.config_error);
+        assert_eq!(one.threshold, None);
+        assert_eq!(one.threshold_source, unavailable_config_error());
+        assert_eq!(one.pre_check_source, unavailable_config_error());
+
+        let (valid, _) = resolved_with(
+            &enabled_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert_eq!(valid.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(valid.pre_check_source, ThresholdSource::Explicit);
+    }
 }

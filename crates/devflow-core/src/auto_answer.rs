@@ -88,6 +88,58 @@ pub struct AutoAnswerConfig {
     /// The share of questions auto-answer would decide that go to the
     /// operator anyway, so its accuracy keeps being measured (D-18).
     pub audit_rate: f64,
+    /// Where [`AutoAnswerConfig::threshold`] came from (D-17).
+    pub threshold_source: ThresholdSource,
+    /// Where [`AutoAnswerConfig::pre_check_threshold`] came from (D-17).
+    pub pre_check_source: ThresholdSource,
+    /// When set, score and record every question and decide none, escalating
+    /// with this reason, so the calibration window can refill (OQ1 outcome c).
+    pub shadow_scoring: Option<EscalateReason>,
+    /// A `devflow.toml` value was invalid and forced escalate-all; calibration
+    /// does not run while it is set (R1-C7).
+    pub config_error: bool,
+}
+
+/// Why a threshold key has no value: a `devflow.toml` value forced
+/// escalate-all. Status prints it.
+pub const UNAVAILABLE_CONFIG_ERROR: &str = "devflow.toml [auto_answer] has an error";
+
+/// Why a threshold key has no value: the calibration history could not be
+/// read, so which calibration was approved is unknown. Status prints it.
+pub const UNAVAILABLE_HISTORY: &str = "the calibration history is unreadable";
+
+/// Where a threshold in force came from (D-17): an explicit `devflow.toml`
+/// key wins, else the latest approved calibration for the model, else the
+/// code default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ThresholdSource {
+    /// The code default.
+    Default,
+    /// The key in `devflow.toml` `[auto_answer]`.
+    Explicit,
+    /// The approved calibration proposal `proposal_id`.
+    Calibrated {
+        /// The approved proposal's id.
+        proposal_id: String,
+    },
+    /// No value is in force, for `reason`.
+    Unavailable {
+        /// Why the key has no value.
+        reason: &'static str,
+    },
+}
+
+impl ThresholdSource {
+    /// The source as status prints it.
+    pub fn label(&self) -> String {
+        match self {
+            ThresholdSource::Default => "default".to_string(),
+            ThresholdSource::Explicit => "devflow.toml".to_string(),
+            ThresholdSource::Calibrated { proposal_id } => format!("calibration {proposal_id}"),
+            ThresholdSource::Unavailable { reason } => format!("not in force ({reason})"),
+        }
+    }
 }
 
 impl Default for AutoAnswerConfig {
@@ -112,6 +164,10 @@ impl AutoAnswerConfig {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             exclude_label_phases: Vec::new(),
             audit_rate: DEFAULT_AUDIT_RATE,
+            threshold_source: ThresholdSource::Default,
+            pre_check_source: ThresholdSource::Default,
+            shadow_scoring: None,
+            config_error: false,
         }
     }
 }
@@ -167,6 +223,9 @@ pub enum EscalateReason {
     /// The question has one option: the sum check forces its probability to
     /// at least 0.99, so only `accept` would decide it.
     SingleOption,
+    /// An approved calibration proposed escalate-all: every question is
+    /// scored and recorded, and none is decided (OQ1 outcome c).
+    CalibratedEscalateAll,
 }
 
 impl EscalateReason {
@@ -178,6 +237,7 @@ impl EscalateReason {
             EscalateReason::PreCheckBelowThreshold => "pre_check_below_threshold",
             EscalateReason::TopProbabilityBelowThreshold => "top_probability_below_threshold",
             EscalateReason::SingleOption => "single_option",
+            EscalateReason::CalibratedEscalateAll => "calibrated_escalate_all",
         }
     }
 }
@@ -863,6 +923,45 @@ mod tests {
         );
         assert_eq!(pre_decide(&of_kind(QuestionKind::Discuss), &config), None);
         assert_eq!(pre_decide(&of_kind(QuestionKind::Decision), &config), None);
+    }
+
+    #[test]
+    fn shadow_scoring_scores_and_escalates() {
+        let config = AutoAnswerConfig {
+            shadow_scoring: Some(EscalateReason::CalibratedEscalateAll),
+            ..AutoAnswerConfig::with_thresholds(None, None)
+        };
+        let decision = QuestionSpec {
+            kind: QuestionKind::Decision,
+            ..two_options()
+        };
+        assert_eq!(
+            pre_decide(&decision, &config),
+            None,
+            "the question is scored"
+        );
+        assert_eq!(
+            decide(&scores(0.99, 0.99), &config),
+            AutoAnswerOutcome::Escalated {
+                reason: EscalateReason::CalibratedEscalateAll,
+                scores: Some(scores(0.99, 0.99)),
+            }
+        );
+        assert_eq!(
+            EscalateReason::CalibratedEscalateAll.as_str(),
+            "calibrated_escalate_all"
+        );
+        let blocking = QuestionSpec {
+            kind: QuestionKind::BlockingHuman,
+            ..two_options()
+        };
+        assert_eq!(
+            pre_decide(&blocking, &config),
+            Some(AutoAnswerOutcome::Escalated {
+                reason: EscalateReason::BlockingHuman,
+                scores: None,
+            })
+        );
     }
 
     #[test]
