@@ -841,6 +841,19 @@ impl AskServer {
             return AutoAnswered::ToGate;
         }
         let mut outcome = score_question(&self.args, &config, &question.spec, question.deadline);
+        // A would-decide question draws once; the draw is recorded whether or
+        // not it is audited (D-18).
+        let draw = matches!(outcome, AutoAnswerOutcome::Decided { .. })
+            .then(|| audit_draw(&question.spec.question_id));
+        if let Some(draw) = draw {
+            outcome = auto_answer::apply_audit(outcome, draw, config.audit_rate);
+        }
+        let fields_of = |outcome: &AutoAnswerOutcome| match (outcome, draw) {
+            (AutoAnswerOutcome::Decided { .. }, Some(draw)) => {
+                outcome.event_fields_with_draw(&config, draw)
+            }
+            _ => outcome.event_fields(&config),
+        };
         if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
             return AutoAnswered::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
         }
@@ -849,7 +862,7 @@ impl AskServer {
                 return AutoAnswered::Ended(Some(tool_error(&why)));
             }
             if let AutoAnswerOutcome::Decided { option_id, .. } = &outcome {
-                let fields = outcome.event_fields(&config);
+                let fields = fields_of(&outcome);
                 match record_decision(&self.args, &question.spec, option_id, fields) {
                     Ok(answer) => {
                         // Both of the question's lines are on the log.
@@ -887,7 +900,7 @@ impl AskServer {
         }
         // Past the deadline the question goes to `hold`, which ends it as
         // timed out before any gate opens.
-        question.auto_answer = Some(outcome.event_fields(&config));
+        question.auto_answer = Some(fields_of(&outcome));
         if let AutoAnswerOutcome::Fallback { reason, detail } = outcome {
             question.fallback = Some((reason, detail));
         }
@@ -1500,6 +1513,16 @@ fn record_rule_answer(
         }),
     )?;
     Ok(answer)
+}
+
+/// A fresh audit draw in [0, 1) for `question_id`: its hash under this
+/// process's random keys, so an agent cannot predict which questions are
+/// audited (D-18).
+fn audit_draw(question_id: &str) -> f64 {
+    use std::hash::BuildHasher;
+    auto_answer::audit_draw_from(
+        std::collections::hash_map::RandomState::new().hash_one(question_id),
+    )
 }
 
 /// Score `spec` with Jev under `config`. A `blocking-human` question, an

@@ -604,13 +604,14 @@ pub fn auto_answer_config_to(
 }
 
 /// The `[auto_answer]` keys [`auto_answer_config`] reads.
-const AUTO_ANSWER_KEYS: [&str; 6] = [
+const AUTO_ANSWER_KEYS: [&str; 7] = [
     "enabled",
     "threshold",
     "pre_check_threshold",
     "model",
     "timeout_secs",
     "exclude_label_phases",
+    "audit_rate",
 ];
 
 /// Resolve each `[auto_answer]` key on its own, so one bad key cannot hide the
@@ -642,6 +643,11 @@ fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> 
         DEFAULT_PRE_CHECK_THRESHOLD,
         err,
     );
+    if let Some(toml::Value::Float(rate)) = table.get("audit_rate") {
+        config.audit_rate = *rate;
+    } else if let Some(toml::Value::Integer(rate @ (0 | 1))) = table.get("audit_rate") {
+        config.audit_rate = *rate as f64;
+    }
     let mut escalate_all = false;
     match table.get("model") {
         None => {}

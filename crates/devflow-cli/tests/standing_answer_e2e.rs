@@ -35,7 +35,7 @@ const RESEARCH_QUESTION: &str = "Research before planning? This phase has no res
 
 /// `[auto_answer]` on, both thresholds at their defaults' side of 0.99.
 const AUTO_ANSWER_ON: &str = "[auto_answer]\nenabled = true\nthreshold = 0.9\n\
-     pre_check_threshold = 0.9\nmodel = \"jev-1.14.0\"\ntimeout_secs = 2\n";
+     pre_check_threshold = 0.9\nmodel = \"jev-1.14.0\"\ntimeout_secs = 2\naudit_rate = 0\n";
 
 /// An ask fixture at Code whose `devflow.toml` is `toml`.
 fn rules_fixture(toml: &str) -> AskFixture {
