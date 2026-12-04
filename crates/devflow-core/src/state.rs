@@ -317,12 +317,14 @@ pub struct State {
     /// identically.
     #[serde(default)]
     pub rate_limit_auto_relaunch_used: bool,
-    /// Whether decision triage is turned off for this run (Phase 54).
+    /// Whether auto-answer (Jev) is turned off for this run (Phase 54,
+    /// `--no-auto-answer`), saved under the key `auto_answer_off`.
     ///
-    /// `false` means EITHER "triage was not turned off for this run" OR "the
-    /// state was written by a binary predating this field" — both behave
-    /// identically.
-    #[serde(default)]
+    /// `false` means EITHER "auto-answer was not turned off for this run" OR
+    /// "the state has no `auto_answer_off` key" (a binary predating the field,
+    /// or one that wrote the pre-rename key `triage_off`, which is ignored, not
+    /// migrated) — all behave identically.
+    #[serde(default, rename = "auto_answer_off")]
     pub triage_off: bool,
     /// The fix type of the Code pass in flight (Phase 51 D-09).
     ///

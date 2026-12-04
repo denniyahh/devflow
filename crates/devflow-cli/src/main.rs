@@ -101,10 +101,10 @@ enum Command {
         /// given. No environment variable selects it.
         #[arg(long)]
         fallback_agent: Option<AgentKind>,
-        /// Turn decision triage off for this run: every question goes to the
-        /// operator. Refused when devflow.toml does not enable triage.
+        /// Turn auto-answer off for this run: every question goes to the
+        /// operator. Refused when devflow.toml does not enable auto-answer.
         #[arg(long)]
-        no_triage: bool,
+        no_auto_answer: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -203,11 +203,12 @@ enum Command {
         /// NN-REVIEWS.md.
         #[arg(long)]
         reviews: bool,
-        /// Turn decision triage off for the resumed run: every question goes to
-        /// the operator. Refused when devflow.toml does not enable triage, and when
-        /// the run already has triage off; omit it to keep the run's setting.
+        /// Turn auto-answer off for this run: every question goes to the
+        /// operator. Refused when devflow.toml does not enable auto-answer, and
+        /// when the run already has auto-answer off; omit it to keep the run's
+        /// setting.
         #[arg(long)]
-        no_triage: bool,
+        no_auto_answer: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -639,7 +640,7 @@ fn run() -> Result<(), CliError> {
             until,
             reviews,
             fallback_agent,
-            no_triage,
+            no_auto_answer,
             project,
         } => {
             // Worktree is the default; `--no-worktree` is the only switch.
@@ -655,7 +656,7 @@ fn run() -> Result<(), CliError> {
                 until,
                 reviews,
                 commands::FallbackSource::FlagOrConfig(fallback_agent),
-                no_triage,
+                no_auto_answer,
             )?;
             follow_and_exit(&root, phase, follow)
         }
@@ -703,12 +704,12 @@ fn run() -> Result<(), CliError> {
             agent,
             fallback_agent,
             reviews,
-            no_triage,
+            no_auto_answer,
             project,
         } => {
             let root = project_root(project)?;
             let follow =
-                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_triage)?;
+                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_auto_answer)?;
             follow_and_exit(&root, phase, follow)
         }
         Command::Gate { action } => match action {

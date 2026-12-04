@@ -1,6 +1,6 @@
 //! D-09 (Phase 54), renamed by D-03 (Phase 54.4): `--no-auto-answer` turns
 //! auto-answer (Jev) off for one run, on `devflow start` and `devflow resume`,
-//! and is refused where it would change nothing. `--no-triage` is gone.
+//! and is refused where it would change nothing.
 //!
 //! The `start_*` launch cases read what `start` saved in `state-NN.json`; the
 //! refusal runs through `--dry-run`. The `resume_*` cases drive `devflow resume`
