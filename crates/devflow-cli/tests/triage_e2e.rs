@@ -26,7 +26,7 @@ const MODEL: &str = "jev-1.14.0";
 /// How long a reply that must come is waited for.
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 
-/// `[triage]` as a fixture's `devflow.toml` carries it.
+/// `[auto_answer]` as a fixture's `devflow.toml` carries it.
 struct TriageToml {
     threshold: f64,
     pre_check_threshold: f64,
@@ -45,7 +45,7 @@ impl TriageToml {
 
     fn text(&self) -> String {
         format!(
-            "[triage]\nenabled = true\nthreshold = {:?}\npre_check_threshold = {:?}\n\
+            "[auto_answer]\nenabled = true\nthreshold = {:?}\npre_check_threshold = {:?}\n\
              model = \"{MODEL}\"\ntimeout_secs = {}\n",
             self.threshold, self.pre_check_threshold, self.timeout_secs
         )
@@ -141,7 +141,7 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
     let result = &reply["result"];
     assert_ne!(result["isError"], true, "{reply}");
     assert_eq!(
-        result["structuredContent"]["answered_by"], "triage:jev",
+        result["structuredContent"]["answered_by"], "auto:jev",
         "{reply}"
     );
     assert_eq!(
@@ -150,8 +150,8 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
     );
     let text = result["content"][0]["text"].as_str().unwrap_or_default();
     assert!(
-        text.contains("DevFlow triage"),
-        "the reply names triage: {text}"
+        text.contains("DevFlow auto-answer (Jev)"),
+        "the reply names auto-answer: {text}"
     );
     assert!(
         !text.contains("The operator chose"),
@@ -159,7 +159,9 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
     );
     assert!(!fixture.gate_path().exists(), "a gate file was written");
     let asked = only_question_asked(&fixture);
-    assert_eq!(asked["triage"]["outcome"], "decided", "{asked}");
+    assert_eq!(asked["auto_answer"]["outcome"], "decided", "{asked}");
+    assert_eq!(asked["auto_answer"]["model"], MODEL, "{asked}");
+    assert!(asked.get("triage").is_none(), "a triage key: {asked}");
     assert!(
         asked.get("gate_id").is_none(),
         "a gate id was recorded: {asked}"
@@ -167,8 +169,8 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
     assert_eq!(asked["run_started_at"], fixture.started_at(), "{asked}");
     let answered = fixture.events_named("question_answered");
     assert_eq!(answered.len(), 1, "{answered:#?}");
-    assert_eq!(answered[0]["policy"], "triage", "{answered:#?}");
-    assert_eq!(answered[0]["answered_by"], "triage:jev", "{answered:#?}");
+    assert_eq!(answered[0]["policy"], "auto_answer", "{answered:#?}");
+    assert_eq!(answered[0]["answered_by"], "auto:jev", "{answered:#?}");
     assert_eq!(fake.request_count(), 1, "one Jev request");
 }
 
