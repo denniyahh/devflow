@@ -1728,6 +1728,31 @@ mod tests {
     const VALID_RULE: &str = "[[standing_answer]]\nname = \"research-first\"\n\
          question_prefix = \"Research before planning\"\nrecommended = \"research\"\n";
 
+    /// The `[[standing_answer]]` table this repository's devflow.toml carries,
+    /// line for line. No test reads that file: develop never carries it.
+    const RESEARCH_FIRST_RULE: &str = r#"[[standing_answer]]
+name = "research-first"
+question_prefix = "Research before planning"
+recommended = "research"
+"#;
+
+    #[test]
+    fn the_research_first_rule_loads_with_no_warning() {
+        let (rules, warnings) = rules_for(Some(RESEARCH_FIRST_RULE));
+        assert_eq!(warnings, "");
+        assert_eq!(rule_names(&rules), ["research-first"]);
+        assert_eq!(rules[0].question_prefix, "Research before planning");
+        assert_eq!(
+            rules[0].answer,
+            RuleAnswer::Recommended("research".to_string())
+        );
+
+        let misspelled = RESEARCH_FIRST_RULE.replace("recommended =", "recomended =");
+        let (rules, warnings) = rules_for(Some(&misspelled));
+        assert!(rules.is_empty(), "{warnings}");
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+    }
+
     #[test]
     fn standing_answers_are_read_in_file_order() {
         let (rules, warnings) = rules_for(Some(&format!(
