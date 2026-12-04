@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
-status: verifying
-stopped_at: Completed 54.4-11-PLAN.md
-last_updated: "2026-12-04T15:21:52.875Z"
+status: executing
+stopped_at: Completed 54.4-14-PLAN.md
+last_updated: "2026-12-04T18:48:59.854Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: 9c3ac7f303e67c6101b90eaa7cd0a1256336be6f
+state_head: e0f671be029561fc85d7e2a2999d03eb321d55ae
 progress:
   total_phases: 12
   completed_phases: 1
-  total_plans: 161
-  completed_plans: 161
+  total_plans: 167
+  completed_plans: 162
   percent: 8
 ---
 
@@ -179,8 +179,8 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 13 of 13
-Status: Phase complete — ready for verification
+Plan: 15 of 19
+Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
 
@@ -1182,6 +1182,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-10: one explicit key appends '. devflow.toml sets <key>, which still wins', naming the key as in devflow.toml
 - [Phase 54.4]: 54.4-11: an unmeasured model (any model other than DEFAULT_MODEL) gets no default thresholds; every question escalates with reason unmeasured_model while Jev scores it
 - [Phase 54.4]: 54.4-11: a model change starts a calibration epoch after the last question another model scored; window, proposals and approvals are epoch-scoped and approve refuses an earlier epoch's proposal under the lock
+- [Phase 54.4]: 54.4-14: a question's standing rules and auto-answer config come from one parse of devflow.toml (config::question_config)
 
 ## Roadmap Evolution
 
@@ -1452,11 +1453,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P13 | 29min | 3 tasks | 2 files |
 | Phase 54.4 P10 | 23min | 3 tasks | 10 files |
 | Phase 54.4 P11 | 37min | 3 tasks | 7 files |
+| Phase 54.4 P14 | 45min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-04T15:21:47.873Z
-**Stopped at:** Completed 54.4-11-PLAN.md
+**Last session:** 2026-12-04T18:48:55.727Z
+**Stopped at:** Completed 54.4-14-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
