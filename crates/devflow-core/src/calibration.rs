@@ -1685,4 +1685,164 @@ mod tests {
         assert!(unchanged.bounded_by.is_empty(), "{unchanged:?}");
         assert_eq!(unchanged.proposed(), ProposedThresholds::EscalateAll);
     }
+
+    fn in_force(threshold: Option<f64>, pre_check: Option<f64>) -> InForce {
+        InForce::of(&AutoAnswerConfig::with_thresholds(threshold, pre_check))
+    }
+
+    /// 25 labels reach pre-check 0.32 and 20 of them reach option 0.90; the
+    /// 5 at accept 0.20 and the 10 at top 0.80 put the rule at (option 0.80,
+    /// pre-check 0.20), below both bounds, so each bound is its key's first
+    /// candidate and meets the rule.
+    fn window_below_both_caps() -> Window {
+        window_with(
+            &[
+                (20, 0.99, 0.95, option_a()),
+                (5, 0.99, 0.8, option_a()),
+                (5, 0.2, 0.8, option_a()),
+            ],
+            &config(),
+        )
+    }
+
+    #[test]
+    fn a_capped_pair_that_fails_the_rule_is_held() {
+        let (_dir, root) = project();
+        write_events(&root, &window_20_of_21());
+
+        assert_eq!(prepare_proposal(&root, &config()).unwrap(), None);
+        let window = window(&root, &config()).unwrap();
+        assert_eq!(assess(&window, &InForce::of(&config())), held_20_of_21());
+        assert!(!calibration_path(&root).exists());
+    }
+
+    /// All 40 labels at accept 0.99: the rule chooses option 0.80 (38 of
+    /// 40); the cap from 0.96 is 0.91, where the 30 labels at top 0.95
+    /// count 29 agreeing.
+    #[test]
+    fn a_capped_pair_is_proposed_with_its_own_counts() {
+        let window = window_with(
+            &[
+                (29, 0.99, 0.95, option_a()),
+                (1, 0.99, 0.95, option_b()),
+                (9, 0.99, 0.8, option_a()),
+                (1, 0.99, 0.8, option_b()),
+            ],
+            &config(),
+        );
+
+        let proposal = proposal_of(assess(&window, &in_force(Some(0.96), Some(0.37))));
+
+        assert_eq!(proposal.threshold, Some(0.91), "{proposal:?}");
+        assert_eq!(proposal.proposed_option, counts(0.91, 30, 29));
+        assert_eq!(proposal.rule_option, chosen(0.8, 40, 38));
+        assert_eq!(proposal.bounded_by, vec!["option_cap"]);
+    }
+
+    /// In force (0.96, 0.37): the caps are 0.91 and 0.32, both above their
+    /// floors; [`window_below_both_caps`] meets the rule there. With no cap
+    /// the floors 0.90 and 0.30 would be the bounds.
+    #[test]
+    fn loosening_is_capped_at_one_step() {
+        let window = window_below_both_caps();
+
+        let proposal = proposal_of(assess(&window, &in_force(Some(0.96), Some(0.37))));
+
+        assert_eq!(proposal.rule_option, chosen(0.8, 30, 30));
+        assert_eq!(proposal.rule_pre_check, chosen(0.2, 30, 30));
+        assert_eq!(proposal.threshold, Some(0.91), "{proposal:?}");
+        assert_eq!(proposal.pre_check_threshold, Some(0.32), "{proposal:?}");
+        assert_eq!(proposal.bounded_by, vec!["pre_check_cap", "option_cap"]);
+    }
+
+    /// In force (0.97, 0.40): in f64 the caps subtract to
+    /// 0.9199999999999999 and 0.35000000000000003. The rule is (option 0.50,
+    /// pre-check 0.10); the 21 labels at accept 0.99 include one at top
+    /// exactly `0.97 - 0.05`, which a raw-subtraction bound would count.
+    #[test]
+    fn the_cap_bound_has_no_binary_error() {
+        let edge = 0.97 - 0.05;
+        let mut window = window_with(
+            &[
+                (20, 0.99, 0.95, option_a()),
+                (1, 0.99, 0.9199, option_a()),
+                (5, 0.1, 0.5, option_a()),
+            ],
+            &config(),
+        );
+        // Set in memory: a JSON round trip need not keep the last bit.
+        window.labels[20].top_probability = Some(edge);
+
+        let proposal = proposal_of(assess(&window, &in_force(Some(0.97), Some(0.40))));
+
+        assert_eq!(proposal.threshold, Some(0.92), "{proposal:?}");
+        assert_eq!(proposal.pre_check_threshold, Some(0.35), "{proposal:?}");
+        assert_eq!(proposal.bounded_by, vec!["pre_check_cap", "option_cap"]);
+        assert_eq!(proposal.proposed_option, counts(0.92, 20, 20));
+    }
+
+    #[test]
+    fn tightening_is_not_capped() {
+        let window = window_with(
+            &[(20, 0.99, 0.97, option_a()), (5, 0.99, 0.5, option_b())],
+            &config(),
+        );
+
+        let proposal = proposal_of(assess(&window, &InForce::of(&config())));
+
+        assert_eq!(proposal.threshold, Some(0.97), "{proposal:?}");
+        assert!(proposal.bounded_by.is_empty(), "{proposal:?}");
+    }
+
+    /// In force (0.91, 0.33): the caps 0.86 and 0.28 sit below the floors
+    /// 0.90 and 0.30. The rule is (option 0.50, pre-check 0.10).
+    #[test]
+    fn floors_bound_the_proposal() {
+        let window = window_with(
+            &[
+                (20, 0.99, 0.95, option_a()),
+                (5, 0.99, 0.5, option_a()),
+                (5, 0.1, 0.5, option_a()),
+            ],
+            &config(),
+        );
+        let near_floors = in_force(Some(0.91), Some(0.33));
+
+        let proposal = proposal_of(assess(&window, &near_floors));
+
+        assert_eq!(proposal.threshold, Some(0.9), "{proposal:?}");
+        assert_eq!(proposal.pre_check_threshold, Some(0.3), "{proposal:?}");
+        assert!(proposal.bounded_by.contains(&"option_floor".to_string()));
+        assert!(proposal.bounded_by.contains(&"pre_check_floor".to_string()));
+
+        // A rule value exactly at a floor is not bounded.
+        let at_floors = window_with(&[(20, 0.3, 0.9, option_a())], &config());
+        let proposal = proposal_of(assess(&at_floors, &near_floors));
+        assert_eq!(
+            proposal.proposed(),
+            ProposedThresholds::Thresholds {
+                pre_check: 0.3,
+                option: 0.9
+            }
+        );
+        assert!(proposal.bounded_by.is_empty(), "{proposal:?}");
+    }
+
+    /// Nothing in force for `DEFAULT_MODEL`: the caps count from 0.37 and
+    /// 0.92, giving pre-check 0.32 and option 0.87, the latter raised to
+    /// the 0.90 floor (cap first, then floor).
+    #[test]
+    fn with_no_threshold_in_force_the_cap_counts_from_the_default() {
+        let window = window_below_both_caps();
+        assert_eq!(window.model, auto_answer::DEFAULT_MODEL);
+
+        let proposal = proposal_of(assess(&window, &in_force(None, None)));
+
+        assert_eq!(proposal.threshold, Some(0.9), "{proposal:?}");
+        assert_eq!(proposal.pre_check_threshold, Some(0.32), "{proposal:?}");
+        assert_eq!(
+            proposal.bounded_by,
+            vec!["pre_check_cap", "option_cap", "option_floor"]
+        );
+    }
 }
