@@ -3885,6 +3885,10 @@ fn file_names(dir: &Path) -> Result<Vec<String>, CliError> {
 }
 
 pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
+    // Read the standing answers once, before any phase row, only so an invalid
+    // or duplicated rule's warning reaches the operator's terminal with or
+    // without a run (D-10); the ask server is the only reader that applies them.
+    let _ = config::standing_answers(project_root);
     // D-09: every phase found from its files, each with its liveness row. A phase found
     // only through a free runner lock is history and has no row.
     let rows: Vec<(PhaseId, workflow::Existing, RunStatus)> = status_phases(project_root)?
