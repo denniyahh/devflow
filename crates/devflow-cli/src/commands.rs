@@ -348,7 +348,7 @@ pub(crate) fn start(
     until: Option<Stage>,
     reviews: bool,
     fallback: FallbackSource,
-    no_triage: bool,
+    no_auto_answer: bool,
 ) -> Result<Option<crate::wait::WaitFrom>, CliError> {
     // 999.229: said first, before any other output, a refusal or the dry-run
     // return. The detached supervisor that reads the value has no foreground.
@@ -414,10 +414,12 @@ pub(crate) fn start(
 
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
     // D-09: judged with the other refusals before `dry_run`, so a dry run prints it too.
-    if no_triage && let Some(refusal) = no_triage_refusal(LaunchVerb::Start, project_root, false) {
+    if no_auto_answer
+        && let Some(refusal) = no_auto_answer_refusal(LaunchVerb::Start, project_root, false)
+    {
         return Err(refusal);
     }
-    state.triage_off = no_triage;
+    state.triage_off = no_auto_answer;
 
     if dry_run {
         return start_dry_run(project_root, &state).map(|()| None);
@@ -802,24 +804,24 @@ fn dry_run_not_checked_line(phase: PhaseId, base: &str, reviews: bool) -> String
     )
 }
 
-/// D-09, restrictive verbs: `--no-triage` has one job, turning decision triage off for
-/// this run, so it is refused where it would change nothing: on a project whose
-/// devflow.toml does not enable triage, and on a run that already has triage off.
-pub(crate) fn no_triage_refusal(
+/// D-09, restrictive verbs: `--no-auto-answer` has one job, turning auto-answer off
+/// for this run, so it is refused where it would change nothing: on a project whose
+/// devflow.toml does not enable auto-answer, and on a run that already has it off.
+pub(crate) fn no_auto_answer_refusal(
     verb: LaunchVerb,
     project_root: &Path,
     already_off: bool,
 ) -> Option<CliError> {
     let verb = verb.label();
     let reason = if !config::triage_config(project_root).enabled {
-        "devflow.toml's [triage] enabled is not true, so triage does not run for this project"
+        "devflow.toml's [auto_answer] enabled is not true, so auto-answer does not run for this project"
     } else if already_off {
-        "triage is already off for this run"
+        "auto-answer is already off for this run"
     } else {
         return None;
     };
     Some(CliError::Message(format!(
-        "{verb}: --no-triage is refused: {reason}; {verb} without --no-triage"
+        "{verb}: --no-auto-answer is refused: {reason}; {verb} without --no-auto-answer"
     )))
 }
 
@@ -3821,7 +3823,7 @@ fn triage_line(
             ))
         }
         None if config.enabled && state.triage_off => {
-            Some("  auto-answer: off for this run (--no-triage)".to_string())
+            Some("  auto-answer: off for this run (--no-auto-answer)".to_string())
         }
         None => None,
     }
@@ -19771,7 +19773,7 @@ mod tests {
     }
 
     #[test]
-    fn status_shows_triage_off() {
+    fn status_shows_auto_answer_off() {
         let mut state = triage_state("1");
         let enabled = TriageConfig::with_thresholds(Some(0.9), Some(0.7));
         assert_eq!(project_auto_answer_line(None, None), None);
@@ -19782,7 +19784,10 @@ mod tests {
         assert!(!on.contains("off"), "{on}");
         state.triage_off = true;
         let for_run = triage_line(&state, Some(&enabled), None, None).expect("a run line");
-        assert_eq!(for_run, "  auto-answer: off for this run (--no-triage)");
+        assert_eq!(
+            for_run,
+            "  auto-answer: off for this run (--no-auto-answer)"
+        );
     }
 
     #[test]
