@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-06-PLAN.md
-last_updated: "2026-12-04T12:12:52.039Z"
+stopped_at: Completed 54.4-07-PLAN.md
+last_updated: "2026-12-04T12:40:56.142Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: cd7262f2cdafc6add19e581ba8250005e0a6beff
+state_head: df7be8a6ee131dd7029b5328073601120afc9e3d
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 154
+  completed_plans: 155
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 7 of 13
+Plan: 8 of 13
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1169,6 +1169,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-05: standing answers run before auto-answer and independent of it; a recommended rule whose option is not the agent's recommendation sends the question to the operator, never to Jev (#379)
 - [Phase 54.4]: 54.4-06: Ledger sorts a standing_answer-policy answer into its own standing section; verbs look questions up through Ledger::entries
 - [Phase 54.4]: 54.4-06: DEVFLOW_ANSWERED_BY=rule:* is refused by name; rule answers stay non-operator in corpus mining, an operator override of one is a label
+- [Phase 54.4]: 54.4-07: an invalid audit_rate audits every would-decide question (rate 1.0) instead of escalating everything, so scoring continues
+- [Phase 54.4]: 54.4-07: jev_agreed is recorded only when the operator answered an audit first; agent-answered audits stay unscored even after an override (R3-M3)
 
 ## Roadmap Evolution
 
@@ -1432,11 +1434,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P04 | 18min | 3 tasks | 11 files |
 | Phase 54.4 P05 | 22min | 3 tasks | 16 files |
 | Phase 54.4 P06 | 26min | 3 tasks | 8 files |
+| Phase 54.4 P07 | 26min | 3 tasks | 9 files |
 
 ## Session
 
-**Last session:** 2026-12-04T12:12:48.592Z
-**Stopped at:** Completed 54.4-06-PLAN.md
+**Last session:** 2026-12-04T12:40:52.625Z
+**Stopped at:** Completed 54.4-07-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
