@@ -734,6 +734,11 @@ fn apply_calibration(
 ) {
     let free_threshold = config.threshold_source != ThresholdSource::Explicit;
     let free_pre_check = config.pre_check_source != ThresholdSource::Explicit;
+    // A disabled table or two explicit keys cannot be changed by a
+    // calibration, so no file is read (agy S1).
+    if !config.enabled || !(free_threshold || free_pre_check) {
+        return;
+    }
     let history = match calibration::read_history(project_root) {
         Ok(history) => history,
         Err(error) => {
@@ -758,6 +763,26 @@ fn apply_calibration(
     let Some(proposal) = calibration::approved(&history, &config.model) else {
         return;
     };
+    // An approval applies only beside the devflow.toml keys it was measured
+    // with, so an edited key never pairs with an unchecked value (R2-C3).
+    let explicit_now = |free: bool, value: Option<f64>| if free { None } else { value };
+    if (
+        proposal.explicit_threshold,
+        proposal.explicit_pre_check_threshold,
+    ) != (
+        explicit_now(free_threshold, config.threshold),
+        explicit_now(free_pre_check, config.pre_check_threshold),
+    ) {
+        calibration_warning(
+            err,
+            &format!(
+                "calibration proposal {} was measured with other devflow.toml thresholds \
+                 than those set now; it is not applied",
+                proposal.proposal_id
+            ),
+        );
+        return;
+    }
     let source = ThresholdSource::Calibrated {
         proposal_id: proposal.proposal_id.clone(),
     };
