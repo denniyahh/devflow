@@ -19,13 +19,13 @@
 //! question stays open at its gate, and a re-call carrying that id continues
 //! it. The timeout counts from the question's first call, held or not.
 //!
-//! With triage on (`[triage]` in `devflow.toml`, not turned off for the run),
+//! With auto-answer on (`[auto_answer]` in `devflow.toml`, not turned off for the run),
 //! a question's first call is first scored by Jev (Phase 54, TRIAGE-01). A
 //! score at or above both thresholds answers it at once, with no gate, once
 //! both of its event lines are on the log; anything else, including every
 //! failure, sends it down the gate path above unchanged (D-12, D-19).
 
-use crate::triage_client::{self, TransportFailure};
+use crate::auto_answer_client::{self, TransportFailure};
 use devflow_core::auto_answer::{AutoAnswerConfig, AutoAnswerOutcome, FallbackReason};
 use devflow_core::gates::{
     AwaitOutcome, Claim, GateAnswer, GateId, GateKind, Gates, WaiterRegistration,
@@ -62,12 +62,12 @@ const RUN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const ASK_LOCK_RETRY: Duration = Duration::from_millis(250);
 
 /// The time a question keeps, after its Jev call, to take the stage's ask
-/// lock and open its gate should triage not decide it.
-const TRIAGE_GATE_RESERVE: Duration = Duration::from_secs(5);
+/// lock and open its gate should auto-answer not decide it.
+const AUTO_ANSWER_GATE_RESERVE: Duration = Duration::from_secs(5);
 
 /// The least time a Jev call is given; with less left before the question's
 /// deadline the model is not asked.
-const MIN_TRIAGE_BUDGET: Duration = Duration::from_secs(1);
+const MIN_AUTO_ANSWER_BUDGET: Duration = Duration::from_secs(1);
 
 /// The MCP protocol versions this server speaks, newest first. A client asking
 /// for another gets the first (the spec's rule for an unsupported request).
@@ -624,17 +624,17 @@ struct OpenQuestion {
     deadline: Instant,
     /// `None` while the question waits for the stage's ask lock.
     gate: Option<OpenGate>,
-    /// The `triage` object of `question_asked`, set once on the first call
-    /// and recorded when the gate opens; `None` when triage did not run.
-    triage: Option<Value>,
-    /// Why triage could not score the question, and its detail, recorded as
-    /// `triage_fallback` when the gate opens; `None` for any other outcome.
+    /// The `auto_answer` object of `question_asked`, set once on the first call
+    /// and recorded when the gate opens; `None` when auto-answer did not run.
+    auto_answer: Option<Value>,
+    /// Why auto-answer could not score the question, and its detail, recorded as
+    /// `auto_answer_fallback` when the gate opens; `None` for any other outcome.
     fallback: Option<(FallbackReason, String)>,
 }
 
-/// What triage did with a question's first call.
-enum Triaged {
-    /// Triage answered the question and both of its lines are on the log.
+/// What auto-answer did with a question's first call.
+enum AutoAnswered {
+    /// Auto-answer answered the question and both of its lines are on the log.
     Answered(AskAnswer),
     /// The call ended, or was refused, while the model was asked: this is its
     /// reply, `None` for a call the client cancelled.
@@ -681,13 +681,13 @@ impl Worker for AskServer {
                     spec,
                     deadline: control.arrived + Duration::from_secs(self.args.timeout_secs),
                     gate: None,
-                    triage: None,
+                    auto_answer: None,
                     fallback: None,
                 };
-                let reply = match self.triage(&mut question, &state, control) {
-                    Triaged::ToGate => return self.hold(question, control),
-                    Triaged::Answered(answer) => Some(answered_result(&answer)),
-                    Triaged::Ended(reply) => reply,
+                let reply = match self.auto_answer(&mut question, &state, control) {
+                    AutoAnswered::ToGate => return self.hold(question, control),
+                    AutoAnswered::Answered(answer) => Some(answered_result(&answer)),
+                    AutoAnswered::Ended(reply) => reply,
                 };
                 self.finished.insert(
                     question.spec.question_id,
@@ -756,35 +756,35 @@ impl AskServer {
         }
     }
 
-    /// Score a first-time question with Jev, when triage is on for this run.
+    /// Score a first-time question with Jev, when auto-answer is on for this run.
     /// A decision is returned only after the call is re-checked (ended,
     /// deadline, run binding) and both of its event lines are appended; every
-    /// other outcome leaves the `triage` object on `question` for its gate.
-    fn triage(
+    /// other outcome leaves the `auto_answer` object on `question` for its gate.
+    fn auto_answer(
         &self,
         question: &mut OpenQuestion,
         state: &State,
         control: &CallControl<'_>,
-    ) -> Triaged {
+    ) -> AutoAnswered {
         let config = config::auto_answer_config(&self.args.project);
         if !config.enabled || state.auto_answer_off {
-            return Triaged::ToGate;
+            return AutoAnswered::ToGate;
         }
         let mut outcome = score_question(&self.args, &config, &question.spec, question.deadline);
         if let Some(ending) = control.ending().or_else(|| run_ending(&self.args)) {
-            return Triaged::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
+            return AutoAnswered::Ended(ended_reply(Err(Unanswered::NotAsked(ending))));
         }
         if Instant::now() < question.deadline {
             if let Err(why) = check_run_binding(&self.args) {
-                return Triaged::Ended(Some(tool_error(&why)));
+                return AutoAnswered::Ended(Some(tool_error(&why)));
             }
             if let AutoAnswerOutcome::Decided { option_id, .. } = &outcome {
                 let fields = outcome.event_fields(&config);
                 match record_decision(&self.args, &question.spec, option_id, fields) {
-                    Ok(answer) => return Triaged::Answered(answer),
+                    Ok(answer) => return AutoAnswered::Answered(answer),
                     Err(error) => {
                         eprintln!(
-                            "devflow __ask: could not record triage's answer to question {} \
+                            "devflow __ask: could not record the auto-answer to question {} \
                              ({error}); asking the operator",
                             question.spec.question_id
                         );
@@ -798,11 +798,11 @@ impl AskServer {
         }
         // Past the deadline the question goes to `hold`, which ends it as
         // timed out before any gate opens.
-        question.triage = Some(outcome.event_fields(&config));
+        question.auto_answer = Some(outcome.event_fields(&config));
         if let AutoAnswerOutcome::Fallback { reason, detail } = outcome {
             question.fallback = Some((reason, detail));
         }
-        Triaged::ToGate
+        AutoAnswered::ToGate
     }
 
     /// Hold `question` for this call: open its gate if it has none, wait for
@@ -1014,9 +1014,9 @@ fn hold_question(args: &AskArgs, question: &mut OpenQuestion, watch: &RunWatch<'
             phase.padded()
         );
         emit_question_gate_fired(args, spec, &gate_id);
-        emit_question_asked(args, spec, &gate_id, question.triage.as_ref());
+        emit_question_asked(args, spec, &gate_id, question.auto_answer.as_ref());
         if let Some((reason, detail)) = &question.fallback {
-            emit_triage_fallback(args, spec, *reason, detail);
+            emit_auto_answer_fallback(args, spec, *reason, detail);
         }
         question.gate = Some(OpenGate {
             gate_id,
@@ -1197,19 +1197,19 @@ fn emit_question_gate_fired(args: &AskArgs, spec: &QuestionSpec, gate_id: &GateI
     );
 }
 
-/// Record `question_asked` for `spec`'s open gate (D-15), with its `triage`
-/// object when triage ran.
+/// Record `question_asked` for `spec`'s open gate (D-15), with its `auto_answer`
+/// object when auto-answer ran.
 fn emit_question_asked(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate_id: &GateId,
-    triage: Option<&Value>,
+    auto_answer: Option<&Value>,
 ) {
     events::emit(
         &args.project,
         args.phase,
         events::QUESTION_ASKED,
-        question_asked_fields(args, spec, Some(gate_id), triage),
+        question_asked_fields(args, spec, Some(gate_id), auto_answer),
     );
 }
 
@@ -1217,7 +1217,12 @@ fn emit_question_asked(
 /// once its gate is open, so a question that never got the ask lock has
 /// neither. `detail` is a failure name or `HTTP <code> <reason>`, never
 /// response-body text or the key.
-fn emit_triage_fallback(args: &AskArgs, spec: &QuestionSpec, reason: FallbackReason, detail: &str) {
+fn emit_auto_answer_fallback(
+    args: &AskArgs,
+    spec: &QuestionSpec,
+    reason: FallbackReason,
+    detail: &str,
+) {
     events::emit(
         &args.project,
         args.phase,
@@ -1232,13 +1237,13 @@ fn emit_triage_fallback(args: &AskArgs, spec: &QuestionSpec, reason: FallbackRea
     );
 }
 
-/// The fields of `question_asked`; `gate_id` is absent for a question triage
+/// The fields of `question_asked`; `gate_id` is absent for a question auto-answer
 /// decided, which has no gate.
 fn question_asked_fields(
     args: &AskArgs,
     spec: &QuestionSpec,
     gate_id: Option<&GateId>,
-    triage: Option<&Value>,
+    auto_answer: Option<&Value>,
 ) -> Value {
     let mut fields = json!({
         "stage": args.stage.to_string(),
@@ -1253,27 +1258,27 @@ fn question_asked_fields(
     if let Some(gate_id) = gate_id {
         fields["gate_id"] = json!(gate_id.as_str());
     }
-    if let Some(triage) = triage {
-        fields[events::AUTO_ANSWER_KEY] = triage.clone();
+    if let Some(auto_answer) = auto_answer {
+        fields[events::AUTO_ANSWER_KEY] = auto_answer.clone();
     }
     fields
 }
 
-/// Append triage's answer to `spec`, `question_asked` (no gate) then
+/// Append the auto-answer to `spec`, `question_asked` (no gate) then
 /// `question_answered`, and return it; an append error means the decision
 /// must not be returned (D-14: the log is the only ledger).
 fn record_decision(
     args: &AskArgs,
     spec: &QuestionSpec,
     option_id: &str,
-    triage_fields: Value,
+    auto_answer_fields: Value,
 ) -> std::io::Result<AskAnswer> {
     let (root, phase) = (args.project.as_path(), args.phase);
     events::try_emit(
         root,
         phase,
         events::QUESTION_ASKED,
-        question_asked_fields(args, spec, None, Some(&triage_fields)),
+        question_asked_fields(args, spec, None, Some(&auto_answer_fields)),
     )?;
     let answer = AskAnswer {
         question_id: spec.question_id.clone(),
@@ -1301,7 +1306,7 @@ fn record_decision(
 /// Score `spec` with Jev under `config`. A `blocking-human` question, an
 /// unset threshold or too little time left sends no request; every failure
 /// is a fallback, which escalates (D-08, D-07, D-19). The call is given at
-/// most the question's time left less [`TRIAGE_GATE_RESERVE`].
+/// most the question's time left less [`AUTO_ANSWER_GATE_RESERVE`].
 fn score_question(
     args: &AskArgs,
     config: &AutoAnswerConfig,
@@ -1315,20 +1320,20 @@ fn score_question(
     let request = auto_answer::jev_request(spec, &precedents, &config.model);
     let left = deadline
         .saturating_duration_since(Instant::now())
-        .saturating_sub(TRIAGE_GATE_RESERVE);
+        .saturating_sub(AUTO_ANSWER_GATE_RESERVE);
     let budget = config.timeout.min(left);
-    if budget < MIN_TRIAGE_BUDGET {
+    if budget < MIN_AUTO_ANSWER_BUDGET {
         return AutoAnswerOutcome::Fallback {
             reason: FallbackReason::AskBudgetSpent,
             detail: format!(
                 "{} ms left for the model call, under the {} s minimum",
                 budget.as_millis(),
-                MIN_TRIAGE_BUDGET.as_secs()
+                MIN_AUTO_ANSWER_BUDGET.as_secs()
             ),
         };
     }
-    let body = match triage_client::endpoint_from_env(budget)
-        .and_then(|endpoint| triage_client::post_systemone(&endpoint, &request))
+    let body = match auto_answer_client::endpoint_from_env(budget)
+        .and_then(|endpoint| auto_answer_client::post_systemone(&endpoint, &request))
     {
         Ok(body) => body,
         Err(failure) => return transport_fallback(&failure),

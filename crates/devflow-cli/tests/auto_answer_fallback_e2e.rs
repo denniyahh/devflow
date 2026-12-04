@@ -1,4 +1,4 @@
-//! End-to-end tests of triage's fallback in `devflow __ask` (Phase 54,
+//! End-to-end tests of auto-answer's fallback in `devflow __ask` (Phase 54,
 //! TRIAGE-04, D-19): a model that is missing or fails sends the question to
 //! the operator's gate and appends an `auto_answer_fallback` event naming why, and
 //! an answering model decides the same fixture.
@@ -27,9 +27,9 @@ const MODEL: &str = "jev-1.14.0";
 /// How long an event or reply that must come is waited for.
 const EVENT_WAIT: Duration = Duration::from_secs(30);
 
-/// An ask fixture at Code whose `devflow.toml` turns triage on with both
+/// An ask fixture at Code whose `devflow.toml` turns auto-answer on with both
 /// thresholds at 0.5 and a model timeout of `timeout_secs`.
-fn triage_fixture(timeout_secs: u64) -> AskFixture {
+fn auto_answer_fixture(timeout_secs: u64) -> AskFixture {
     let fixture = AskFixture::new(Stage::Code);
     let toml = format!(
         "[auto_answer]\nenabled = true\nthreshold = 0.5\npre_check_threshold = 0.5\n\
@@ -57,7 +57,7 @@ fn client_with(fixture: &AskFixture, overrides: AskOverrides) -> AskClient {
 }
 
 /// A handshaken `devflow __ask` for `fixture` whose Jev is `base_url`.
-fn triage_client(fixture: &AskFixture, base_url: &str) -> AskClient {
+fn auto_answer_client(fixture: &AskFixture, base_url: &str) -> AskClient {
     client_with(
         fixture,
         AskOverrides {
@@ -93,7 +93,7 @@ fn wait_for_fallbacks(fixture: &AskFixture, count: usize) -> Vec<Value> {
 }
 
 /// `question_answered` lines whose policy is `auto_answer`.
-fn triage_answers(fixture: &AskFixture) -> Vec<Value> {
+fn auto_answers(fixture: &AskFixture) -> Vec<Value> {
     fixture
         .events_named("question_answered")
         .into_iter()
@@ -102,9 +102,9 @@ fn triage_answers(fixture: &AskFixture) -> Vec<Value> {
 }
 
 /// Assert the fixture's one question went to the operator's gate because
-/// triage fell back with `reason`, and return its `auto_answer_fallback` line:
+/// auto-answer fell back with `reason`, and return its `auto_answer_fallback` line:
 /// the gate opened, its `question_asked` names the gate, one fallback names
-/// that question and this run, and triage answered nothing.
+/// that question and this run, and auto-answer answered nothing.
 fn assert_fell_back(fixture: &AskFixture, reason: &str) -> Value {
     let gate_id = fixture.wait_for_gate_id();
     let fallbacks = wait_for_fallbacks(fixture, 1);
@@ -129,14 +129,14 @@ fn assert_fell_back(fixture: &AskFixture, reason: &str) -> Value {
         fixture.started_at(),
         "{fallback}"
     );
-    assert!(triage_answers(fixture).is_empty(), "triage answered");
+    assert!(auto_answers(fixture).is_empty(), "auto-answer answered");
     fallback
 }
 
 #[test]
 fn an_unreachable_endpoint_falls_back_to_the_operator() {
-    let fixture = triage_fixture(2);
-    let mut client = triage_client(&fixture, &refused_url());
+    let fixture = auto_answer_fixture(2);
+    let mut client = auto_answer_client(&fixture, &refused_url());
     ask(&mut client, "How long should the budget be?");
 
     let fallback = assert_fell_back(&fixture, "unreachable");
@@ -148,8 +148,8 @@ fn an_unreachable_endpoint_falls_back_to_the_operator() {
 
 #[test]
 fn a_question_that_never_got_the_ask_lock_writes_no_fallback() {
-    let fixture = triage_fixture(2);
-    let mut first = triage_client(&fixture, &refused_url());
+    let fixture = auto_answer_fixture(2);
+    let mut first = auto_answer_client(&fixture, &refused_url());
     ask(&mut first, "First question");
     fixture.wait_for_gate_id();
     let first_fallbacks = wait_for_fallbacks(&fixture, 1);
@@ -206,9 +206,9 @@ fn answer_as(model: &str, score: f64) -> FakeReply {
 /// Ask one question of a server whose Jev is a fake serving `reply`, and
 /// return the fake once the question's fallback is on the log.
 fn fall_back_on(reply: FakeReply, reason: &str) -> (AskFixture, FakeJev, Value) {
-    let fixture = triage_fixture(1);
+    let fixture = auto_answer_fixture(1);
     let fake = FakeJev::serve(vec![reply]);
-    let mut client = triage_client(&fixture, &fake.url());
+    let mut client = auto_answer_client(&fixture, &fake.url());
     ask(&mut client, "How long should the budget be?");
     let fallback = assert_fell_back(&fixture, reason);
     (fixture, fake, fallback)
@@ -235,7 +235,7 @@ fn a_model_mismatch_fallback_names_no_model_in_status() {
 
 #[test]
 fn a_missing_api_key_falls_back_to_the_operator() {
-    let fixture = triage_fixture(2);
+    let fixture = auto_answer_fixture(2);
     let fake = FakeJev::serve(vec![answer_as(MODEL, 0.9)]);
     let mut client = client_with(
         &fixture,
@@ -301,14 +301,14 @@ fn a_model_mismatch_falls_back_to_the_operator() {
 
 #[test]
 fn an_answering_model_decides_the_same_fixture() {
-    let fixture = triage_fixture(1);
+    let fixture = auto_answer_fixture(1);
     let fake = FakeJev::serve(vec![answer_as(MODEL, 0.9)]);
-    let mut client = triage_client(&fixture, &fake.url());
+    let mut client = auto_answer_client(&fixture, &fake.url());
     ask(&mut client, "How long should the budget be?");
 
     let reply = client.reply(CALL_ID, EVENT_WAIT).expect("the call replies");
     assert_ne!(reply["result"]["isError"], true, "{reply}");
-    assert_eq!(triage_answers(&fixture).len(), 1, "triage answered once");
+    assert_eq!(auto_answers(&fixture).len(), 1, "auto-answer answered once");
     assert!(!fixture.gate_path().exists(), "a gate opened");
     assert!(
         fixture.events_named("auto_answer_fallback").is_empty(),

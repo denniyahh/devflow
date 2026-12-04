@@ -1,4 +1,4 @@
-//! End-to-end tests of decision triage in `devflow __ask` (Phase 54,
+//! End-to-end tests of auto-answer in `devflow __ask` (Phase 54,
 //! TRIAGE-01): a question is scored by a loopback Jev fake and either answered
 //! at once, with no gate, or sent to the operator's question gate.
 //!
@@ -27,13 +27,13 @@ const MODEL: &str = "jev-1.14.0";
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 
 /// `[auto_answer]` as a fixture's `devflow.toml` carries it.
-struct TriageToml {
+struct AutoAnswerToml {
     threshold: f64,
     pre_check_threshold: f64,
     timeout_secs: u64,
 }
 
-impl TriageToml {
+impl AutoAnswerToml {
     /// Both thresholds at `threshold`, a 2 s model timeout.
     fn at(threshold: f64) -> Self {
         Self {
@@ -52,10 +52,10 @@ impl TriageToml {
     }
 }
 
-/// An ask fixture at Code whose `devflow.toml` turns triage on with `triage`.
-fn triage_fixture(triage: &TriageToml) -> AskFixture {
+/// An ask fixture at Code whose `devflow.toml` turns auto-answer on with `auto_answer`.
+fn auto_answer_fixture(auto_answer: &AutoAnswerToml) -> AskFixture {
     let fixture = AskFixture::new(Stage::Code);
-    std::fs::write(fixture.root().join("devflow.toml"), triage.text())
+    std::fs::write(fixture.root().join("devflow.toml"), auto_answer.text())
         .expect("write the fixture's devflow.toml");
     fixture
 }
@@ -69,7 +69,7 @@ fn jev_env(base_url: &str) -> Vec<(String, String)> {
 }
 
 /// A handshaken `devflow __ask` for `fixture` whose Jev is `base_url`.
-fn triage_client(fixture: &AskFixture, base_url: &str, overrides: AskOverrides) -> AskClient {
+fn auto_answer_client(fixture: &AskFixture, base_url: &str, overrides: AskOverrides) -> AskClient {
     let mut client = AskClient::spawn_with(
         fixture,
         AskOverrides {
@@ -119,14 +119,14 @@ fn only_question_asked(fixture: &AskFixture) -> Value {
 
 #[test]
 fn an_above_threshold_question_is_answered_without_a_gate() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
         MODEL,
         0.93,
         "a",
         &[("a", 0.9), ("b", 0.1)],
     ))]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
 
     ask(
         &mut client,
@@ -137,7 +137,7 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
 
     let reply = client
         .reply(CALL_ID, REPLY_WAIT)
-        .expect("triage answers the call");
+        .expect("auto-answer answers the call");
     let result = &reply["result"];
     assert_ne!(result["isError"], true, "{reply}");
     assert_eq!(
@@ -176,7 +176,7 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
 
 #[test]
 fn an_environment_proxy_never_carries_the_jev_call() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     let target = FakeJev::serve(vec![scoring_a(0.9)]);
     let proxy = FakeJev::serve(vec![FakeReply::json("{}")]);
     let mut env = jev_env(&target.url());
@@ -208,7 +208,7 @@ fn an_environment_proxy_never_carries_the_jev_call() {
     assert_eq!(target.request_count(), 1, "one Jev request at the target");
     let reply = client
         .reply(CALL_ID, REPLY_WAIT)
-        .expect("triage answers the call");
+        .expect("auto-answer answers the call");
     let result = &reply["result"];
     assert_ne!(result["isError"], true, "{reply}");
     assert_eq!(
@@ -251,7 +251,7 @@ fn wait_for_questions_asked(fixture: &AskFixture, count: usize) -> Vec<Value> {
 
 /// The `auto_answer` object of the fixture's only `question_asked`, once its gate
 /// has opened, asserting the line names the gate.
-fn gated_triage(fixture: &AskFixture) -> Value {
+fn gated_auto_answer(fixture: &AskFixture) -> Value {
     let gate_id = fixture.wait_for_gate_id();
     let asked = wait_for_questions_asked(fixture, 1);
     assert_eq!(asked.len(), 1, "one question_asked: {asked:#?}");
@@ -260,7 +260,7 @@ fn gated_triage(fixture: &AskFixture) -> Value {
 }
 
 /// `question_answered` lines whose policy is `auto_answer`.
-fn triage_answers(fixture: &AskFixture) -> Vec<Value> {
+fn auto_answers(fixture: &AskFixture) -> Vec<Value> {
     fixture
         .events_named("question_answered")
         .into_iter()
@@ -302,9 +302,9 @@ fn answered(client: &AskClient, id: u64) -> Value {
 
 #[test]
 fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
-    let fixture = triage_fixture(&TriageToml::at(1.0));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(1.0));
     let fake = FakeJev::serve(vec![scoring_a(0.99)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -312,9 +312,12 @@ fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
         "How long should the budget be?",
     );
 
-    let triage = gated_triage(&fixture);
-    assert_eq!(triage["outcome"], "escalated", "{triage}");
-    assert_eq!(triage["reason"], "pre_check_below_threshold", "{triage}");
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(
+        auto_answer["reason"], "pre_check_below_threshold",
+        "{auto_answer}"
+    );
     answer_gate(&fixture, &fixture.wait_for_gate_id(), "b");
     let answer = answered(&client, CALL_ID);
     assert_eq!(answer["answer"]["option_id"], "b", "{answer}");
@@ -322,9 +325,9 @@ fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
     assert_eq!(fake.request_count(), 1);
 
     // Control: a threshold at the scores decides (D-24's `>=`).
-    let control = triage_fixture(&TriageToml::at(0.99));
+    let control = auto_answer_fixture(&AutoAnswerToml::at(0.99));
     let fake = FakeJev::serve(vec![scoring_a(0.99)]);
-    let mut client = triage_client(&control, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&control, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -341,9 +344,9 @@ fn a_threshold_above_the_models_scores_sends_the_question_to_a_gate() {
 
 #[test]
 fn a_zero_threshold_never_opens_a_gate() {
-    let fixture = triage_fixture(&TriageToml::at(0.0));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.0));
     let fake = FakeJev::serve(vec![scoring_a(0.3), scoring_a(0.3)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
 
     for (id, kind) in [(CALL_ID, "discuss"), (SECOND_ID, "decision")] {
         ask(&mut client, id, kind, &format!("A {kind} question"));
@@ -366,10 +369,10 @@ fn a_zero_threshold_never_opens_a_gate() {
 }
 
 #[test]
-fn a_blocking_human_question_is_never_triaged() {
-    let fixture = triage_fixture(&TriageToml::at(0.0));
+fn a_blocking_human_question_is_never_auto_answered() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.0));
     let fake = FakeJev::serve(vec![scoring_a(1.0)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -377,9 +380,9 @@ fn a_blocking_human_question_is_never_triaged() {
         "May I delete the release tag?",
     );
 
-    let triage = gated_triage(&fixture);
-    assert_eq!(triage["outcome"], "escalated", "{triage}");
-    assert_eq!(triage["reason"], "blocking_human", "{triage}");
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "blocking_human", "{auto_answer}");
     assert!(
         client.reply(CALL_ID, NO_REPLY_WATCH).is_none(),
         "the call was answered"
@@ -388,15 +391,15 @@ fn a_blocking_human_question_is_never_triaged() {
 }
 
 #[test]
-fn a_single_option_question_is_never_triaged() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+fn a_single_option_question_is_never_auto_answered() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
         MODEL,
         0.5,
         "a",
         &[("a", 1.0)],
     ))]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     client.request(
         CALL_ID,
         "tools/call",
@@ -408,9 +411,9 @@ fn a_single_option_question_is_never_triaged() {
 
     let asked = wait_for_questions_asked(&fixture, 1);
     assert_eq!(asked.len(), 1, "one question_asked: {asked:#?}");
-    let triage = &asked[0]["auto_answer"];
-    assert_eq!(triage["outcome"], "escalated", "{triage}");
-    assert_eq!(triage["reason"], "single_option", "{triage}");
+    let auto_answer = &asked[0]["auto_answer"];
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "single_option", "{auto_answer}");
     assert!(asked[0]["gate_id"].is_string(), "{asked:#?}");
     assert!(
         client.reply(CALL_ID, NO_REPLY_WATCH).is_none(),
@@ -432,9 +435,9 @@ fn has_key(value: &Value, key: &str) -> bool {
 
 #[test]
 fn jev_never_sees_the_recommended_option() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     let fake = FakeJev::serve(vec![scoring_a(0.93)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     client.request(
         CALL_ID,
         "tools/call",
@@ -467,7 +470,7 @@ fn jev_never_sees_the_recommended_option() {
 fn auto_answer_off_by_default_sends_no_request() {
     let fixture = AskFixture::new(Stage::Code);
     let fake = FakeJev::serve(vec![scoring_a(0.93)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -475,17 +478,20 @@ fn auto_answer_off_by_default_sends_no_request() {
         "How long should the budget be?",
     );
 
-    let triage = gated_triage(&fixture);
-    assert!(triage.is_null(), "a triage object: {triage}");
+    let auto_answer = gated_auto_answer(&fixture);
+    assert!(
+        auto_answer.is_null(),
+        "an auto-answer object: {auto_answer}"
+    );
     assert_eq!(fake.request_count(), 0, "Jev was asked");
 }
 
 #[test]
 fn auto_answer_off_for_the_run_sends_no_request() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     fixture.edit_state(|state| state.auto_answer_off = true);
     let fake = FakeJev::serve(vec![scoring_a(0.93)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -493,16 +499,19 @@ fn auto_answer_off_for_the_run_sends_no_request() {
         "How long should the budget be?",
     );
 
-    let triage = gated_triage(&fixture);
-    assert!(triage.is_null(), "a triage object: {triage}");
+    let auto_answer = gated_auto_answer(&fixture);
+    assert!(
+        auto_answer.is_null(),
+        "an auto-answer object: {auto_answer}"
+    );
     assert_eq!(fake.request_count(), 0, "Jev was asked");
 }
 
 #[test]
 fn an_escalated_question_opens_its_gate_with_the_question() {
-    let fixture = triage_fixture(&TriageToml::at(1.0));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(1.0));
     let fake = FakeJev::serve(vec![scoring_a(0.5)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -510,7 +519,7 @@ fn an_escalated_question_opens_its_gate_with_the_question() {
         "How long should the budget be?",
     );
 
-    assert_eq!(gated_triage(&fixture)["outcome"], "escalated");
+    assert_eq!(gated_auto_answer(&fixture)["outcome"], "escalated");
     let gate_id = fixture.wait_for_gate_id();
     common::wait_for(
         || !fixture.events_named("gate_fired").is_empty(),
@@ -531,8 +540,8 @@ fn an_escalated_question_opens_its_gate_with_the_question() {
 
 #[test]
 fn a_failing_model_escalates_the_question() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
-    let mut client = triage_client(&fixture, &refused_url(), AskOverrides::default());
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
+    let mut client = auto_answer_client(&fixture, &refused_url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -540,24 +549,24 @@ fn a_failing_model_escalates_the_question() {
         "How long should the budget be?",
     );
 
-    let triage = gated_triage(&fixture);
-    assert_eq!(triage["outcome"], "fallback", "{triage}");
-    assert_eq!(triage["reason"], "unreachable", "{triage}");
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(auto_answer["outcome"], "fallback", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "unreachable", "{auto_answer}");
     assert!(
         client.reply(CALL_ID, NO_REPLY_WATCH).is_none(),
         "the call was answered"
     );
-    assert!(triage_answers(&fixture).is_empty(), "triage answered");
+    assert!(auto_answers(&fixture).is_empty(), "auto_answer answered");
 }
 
 #[test]
 fn a_slow_model_cannot_overrun_the_ask_budget() {
-    let fixture = triage_fixture(&TriageToml {
+    let fixture = auto_answer_fixture(&AutoAnswerToml {
         timeout_secs: 10,
-        ..TriageToml::at(0.5)
+        ..AutoAnswerToml::at(0.5)
     });
     let fake = FakeJev::serve(vec![scoring_a(0.93).delayed(Duration::from_secs(6))]);
-    let mut client = triage_client(
+    let mut client = auto_answer_client(
         &fixture,
         &fake.url(),
         AskOverrides {
@@ -573,23 +582,23 @@ fn a_slow_model_cannot_overrun_the_ask_budget() {
         "How long should the budget be?",
     );
 
-    let triage = gated_triage(&fixture);
+    let auto_answer = gated_auto_answer(&fixture);
     let opened = sent.elapsed();
     assert!(
         opened < Duration::from_secs(8),
         "the gate opened at {opened:?}"
     );
-    assert_eq!(triage["outcome"], "fallback", "{triage}");
-    assert_eq!(triage["reason"], "timeout", "{triage}");
-    assert!(triage_answers(&fixture).is_empty(), "triage answered");
+    assert_eq!(auto_answer["outcome"], "fallback", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "timeout", "{auto_answer}");
+    assert!(auto_answers(&fixture).is_empty(), "auto_answer answered");
     assert_eq!(fake.request_count(), 1);
 }
 
 #[test]
 fn a_question_with_no_budget_left_is_not_sent_to_the_model() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     let fake = FakeJev::serve(vec![scoring_a(0.93)]);
-    let mut client = triage_client(
+    let mut client = auto_answer_client(
         &fixture,
         &fake.url(),
         AskOverrides {
@@ -604,20 +613,20 @@ fn a_question_with_no_budget_left_is_not_sent_to_the_model() {
         "How long should the budget be?",
     );
 
-    let triage = gated_triage(&fixture);
-    assert_eq!(triage["outcome"], "fallback", "{triage}");
-    assert_eq!(triage["reason"], "ask_budget_spent", "{triage}");
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(auto_answer["outcome"], "fallback", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "ask_budget_spent", "{auto_answer}");
     assert_eq!(fake.request_count(), 0, "Jev was asked");
 }
 
 #[test]
 fn a_question_cancelled_during_the_model_call_is_not_decided() {
-    let fixture = triage_fixture(&TriageToml {
+    let fixture = auto_answer_fixture(&AutoAnswerToml {
         timeout_secs: 10,
-        ..TriageToml::at(0.5)
+        ..AutoAnswerToml::at(0.5)
     });
     let fake = FakeJev::serve(vec![scoring_a(0.93).delayed(Duration::from_secs(3))]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -649,11 +658,11 @@ fn a_question_cancelled_during_the_model_call_is_not_decided() {
 
 #[test]
 fn a_decision_that_cannot_be_recorded_is_not_returned() {
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     std::fs::create_dir_all(devflow_core::events::events_path(fixture.root()))
         .expect("make events.jsonl a directory");
     let fake = FakeJev::serve(vec![scoring_a(0.93)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,
@@ -672,15 +681,15 @@ fn a_decision_that_cannot_be_recorded_is_not_returned() {
 }
 
 #[test]
-fn a_capped_call_keeps_the_triage_result_for_the_recall() {
-    let fixture = triage_fixture(&TriageToml::at(1.0));
+fn a_capped_call_keeps_the_auto_answer_result_for_the_recall() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(1.0));
     let first_fake = FakeJev::serve(vec![scoring_a(0.5)]);
-    let mut first_client = triage_client(&fixture, &first_fake.url(), AskOverrides::default());
+    let mut first_client = auto_answer_client(&fixture, &first_fake.url(), AskOverrides::default());
     ask(&mut first_client, CALL_ID, "decision", "First question");
     let first_gate = fixture.wait_for_gate_id();
 
     let second_fake = FakeJev::serve(vec![scoring_a(0.5), scoring_a(0.5)]);
-    let mut second_client = triage_client(
+    let mut second_client = auto_answer_client(
         &fixture,
         &second_fake.url(),
         AskOverrides {
@@ -751,7 +760,7 @@ fn write_answered_question(root: &std::path::Path, question_id: &str, question: 
 #[test]
 fn the_request_carries_this_projects_precedents() {
     const SIBLING_TOKEN: &str = "SIBLING-PRECEDENT-9c2e";
-    let fixture = triage_fixture(&TriageToml::at(0.5));
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
     write_answered_question(
         fixture.root(),
         "q-here",
@@ -764,7 +773,7 @@ fn the_request_carries_this_projects_precedents() {
         &format!("How long should the budget be {SIBLING_TOKEN}?"),
     );
     let fake = FakeJev::serve(vec![scoring_a(0.93)]);
-    let mut client = triage_client(&fixture, &fake.url(), AskOverrides::default());
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
     ask(
         &mut client,
         CALL_ID,

@@ -24,7 +24,7 @@ use devflow_core::question::{QuestionKind, QuestionSpec};
 use serde_json::Value;
 
 use crate::CliError;
-use crate::triage_client::{self, JevEndpoint};
+use crate::auto_answer_client::{self, JevEndpoint};
 
 /// The subdirectory of the data dir the tool writes. It keeps its pre-4.0
 /// name: data scored before the rename to auto-answer lives there, so a later
@@ -120,7 +120,7 @@ pub(crate) fn run_score(args: &ScoreArgs) -> Result<(), CliError> {
         })
         .collect();
     let timeout = Duration::from_secs(auto_answer::DEFAULT_TIMEOUT_SECS);
-    let endpoint = triage_client::endpoint_from_env(timeout)
+    let endpoint = auto_answer_client::endpoint_from_env(timeout)
         .map_err(|failure| CliError::Message(format!("refusing to score: {failure}")))?;
     let data = data_dir_from(
         std::env::var_os("DEVFLOW_DATA_DIR"),
@@ -308,7 +308,7 @@ fn score_entry(
     let precedent_ids: Vec<String> = chosen.iter().map(|chosen| chosen.id.clone()).collect();
     let precedents: Vec<Precedent> = chosen.iter().map(|chosen| chosen.precedent()).collect();
     let request = auto_answer::jev_request(&spec, &precedents, model);
-    let body = match triage_client::post_systemone(endpoint, &request) {
+    let body = match auto_answer_client::post_systemone(endpoint, &request) {
         Ok(body) => body,
         Err(failure) => {
             return ScoredEntry::failed(entry, precedent_ids, failure.fallback_reason().as_str());
