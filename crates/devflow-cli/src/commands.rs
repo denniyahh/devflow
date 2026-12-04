@@ -10690,14 +10690,23 @@ mod tests {
         registration.finish();
     }
 
-    /// #343: no shell verb may record an answer as triage's, and a refused
-    /// answerer writes no answer.
+    /// #343: no shell verb may record an answer as auto-answer's, under its
+    /// current or its recorded name, and a refused answerer writes no answer.
     #[test]
-    fn the_cli_cannot_claim_triage() {
-        let refused = answerer_from(Some("triage:jev".into()), Some("op".into()))
-            .expect_err("a triage marker is refused")
-            .to_string();
-        assert!(refused.contains("only DevFlow's triage"), "{refused}");
+    fn the_cli_cannot_claim_an_auto_answer() {
+        for marker in ["auto:jev", "triage:jev"] {
+            let refused = answerer_from(Some(marker.into()), Some("op".into()))
+                .expect_err("an auto-answer marker is refused")
+                .to_string();
+            assert!(
+                refused.contains("only DevFlow's auto-answer records an auto-answer"),
+                "{marker}: {refused}"
+            );
+            assert!(
+                refused.contains("nothing was written"),
+                "{marker}: {refused}"
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -10711,12 +10720,12 @@ mod tests {
             &QuestionChoice::Option {
                 option_id: "budget-30".into(),
             },
-            answerer_from(Some("triage:jev".into()), Some("op".into())),
+            answerer_from(Some("auto:jev".into()), Some("op".into())),
         )
-        .expect_err("an answer given as triage is refused")
+        .expect_err("an answer given as auto-answer is refused")
         .to_string();
 
-        assert!(err.contains("only DevFlow's triage"), "{err}");
+        assert!(err.contains("only DevFlow's auto-answer"), "{err}");
         assert_eq!(
             Gates::read_answer(root, phase, stage, &opened.gate_id),
             AnswerRead::None
@@ -19596,6 +19605,30 @@ mod tests {
             "reason": reason, "detail": detail,
         })
         .to_string()
+    }
+
+    #[test]
+    fn status_counts_fallbacks_under_either_name() {
+        let line = |event: &str, reason: &str| {
+            serde_json::json!({
+                "v": 1, "ts": 1_700_000_000u64, "phase": 54, "event": event,
+                "question_id": "q-1", "run_started_at": "100",
+                "reason": reason, "detail": "d",
+            })
+            .to_string()
+        };
+        let log = [
+            line("triage_fallback", "timeout"),
+            line("auto_answer_fallback", "unreachable"),
+            // Control: a question line of the same run is not a fallback.
+            line(events::QUESTION_ASKED, "none"),
+        ]
+        .join("\n");
+
+        let tallies = fallback_tallies_from(&log);
+        let tally = &tallies[&(PhaseId::new(54), "100".to_string())];
+        assert_eq!(tally.count, 2);
+        assert_eq!(tally.last_reason, "unreachable");
     }
 
     #[test]

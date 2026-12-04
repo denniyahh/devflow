@@ -982,6 +982,153 @@ mod tests {
             .collect()
     }
 
+    /// Three questions written with the record names of one binary: `q-1`
+    /// auto-answer decided, `q-2` fell back and the operator answered it,
+    /// `q-3` was never scored. `old` writes the names a binary before the
+    /// auto-answer rename wrote.
+    fn three_question_log(old: bool) -> Vec<serde_json::Value> {
+        let (key, policy, answerer, fallback_event) = if old {
+            ("triage", "triage", "triage:jev", "triage_fallback")
+        } else {
+            (
+                "auto_answer",
+                "auto_answer",
+                "auto:jev",
+                "auto_answer_fallback",
+            )
+        };
+        let scored = |outcome: &str, reason: Option<&str>| {
+            let mut object = serde_json::json!({
+                "outcome": outcome, "pre_check": 0.93, "top_option": "keep",
+                "top_probability": 0.91, "threshold": 0.85,
+                "pre_check_threshold": 0.8, "model": "jev-1.14.0",
+            });
+            if let Some(reason) = reason {
+                object["reason"] = serde_json::json!(reason);
+            }
+            object
+        };
+        let mut decided = asked(10, "q-1", "Keep the cache?");
+        decided[key] = scored("decided", None);
+        decided.as_object_mut().unwrap().remove("gate_id");
+        let mut decided_answer = answered(11, "q-1", serde_json::json!({"option_id": "keep"}));
+        decided_answer["policy"] = serde_json::json!(policy);
+        decided_answer["answered_by"] = serde_json::json!(answerer);
+        decided_answer.as_object_mut().unwrap().remove("gate_id");
+        let mut fell_back = asked(20, "q-2", "Drop the cache?");
+        fell_back[key] = scored("fallback", Some("timeout"));
+        let fallback = serde_json::json!({
+            "v": 1, "ts": 21, "phase": 53, "event": fallback_event,
+            "question_id": "q-2", "run_started_at": "100",
+            "reason": "timeout", "detail": "no reply in 5 s",
+        });
+        vec![
+            decided,
+            decided_answer,
+            fell_back,
+            fallback,
+            answered(22, "q-2", serde_json::json!({"option_id": "drop"})),
+            asked(30, "q-3", "Rename the cache?"),
+            answered(31, "q-3", serde_json::json!({"option_id": "keep"})),
+        ]
+    }
+
+    /// The auto-answer rows of a rendered history.
+    fn auto_answer_rows(rendered: &str) -> Vec<String> {
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("  auto-answer"))
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn an_old_name_log_folds_like_a_new_name_log() {
+        let (old, new) = (three_question_log(true), three_question_log(false));
+        let (old_ledger, new_ledger) = (ledger_of(&old), ledger_of(&new));
+
+        assert_eq!(ids(&new_ledger.decided), ["q-1"]);
+        assert_eq!(ids(&new_ledger.escalated), ["q-2", "q-3"]);
+        assert_eq!(ids(&old_ledger.decided), ids(&new_ledger.decided));
+        assert_eq!(ids(&old_ledger.escalated), ids(&new_ledger.escalated));
+        let reasons = |ledger: &Ledger| -> Vec<Option<String>> {
+            ledger.escalated.iter().map(|e| e.reason.clone()).collect()
+        };
+        assert_eq!(
+            reasons(&new_ledger),
+            [Some("timeout".to_string()), Some(NOT_TRIAGED.to_string())]
+        );
+        assert_eq!(reasons(&old_ledger), reasons(&new_ledger));
+        let fallbacks = |ledger: &Ledger| -> Vec<Option<String>> {
+            ledger
+                .escalated
+                .iter()
+                .map(|e| e.fallback.as_ref().map(|f| f.reason.clone()))
+                .collect()
+        };
+        assert_eq!(fallbacks(&new_ledger), [Some("timeout".to_string()), None]);
+        assert_eq!(fallbacks(&old_ledger), fallbacks(&new_ledger));
+        let scored = |ledger: &Ledger| -> Vec<Option<serde_json::Value>> {
+            ledger
+                .decided
+                .iter()
+                .chain(&ledger.escalated)
+                .map(|e| e.triage.clone())
+                .collect()
+        };
+        assert!(scored(&new_ledger)[0].is_some(), "{new_ledger:?}");
+        assert_eq!(scored(&old_ledger), scored(&new_ledger));
+
+        let json = serde_json::to_value(&new_ledger).unwrap();
+        assert_eq!(
+            json["decided"][0]["auto_answer"]["outcome"], "decided",
+            "{json}"
+        );
+        assert!(json["decided"][0].get("triage").is_none(), "{json}");
+
+        let (old_rows, new_rows) = (
+            auto_answer_rows(&render_events(&old)),
+            auto_answer_rows(&render_events(&new)),
+        );
+        assert!(
+            new_rows
+                .iter()
+                .any(|row| row.starts_with("  auto-answer: decided keep")),
+            "{new_rows:#?}"
+        );
+        assert!(
+            new_rows.contains(&"  auto-answer fell back for q-2: timeout".to_string()),
+            "{new_rows:#?}"
+        );
+        assert_eq!(old_rows, new_rows);
+    }
+
+    #[test]
+    fn history_output_names_auto_answer_and_no_model_in_either_log_format() {
+        let (old, new) = (three_question_log(true), three_question_log(false));
+        let (old_history, new_history) = (render_events(&old), render_events(&new));
+
+        assert_eq!(old_history, new_history);
+        for history in [&old_history, &new_history] {
+            assert!(!history.contains("triage"), "{history}");
+            assert!(!history.contains("jev-"), "{history}");
+            assert!(history.contains("by auto:jev via auto_answer"), "{history}");
+        }
+
+        // Control: the ledger keeps the pinned model and shows the old
+        // answerer by its current name, while its JSON keeps what was recorded.
+        let old_ledger = ledger_of(&old);
+        let ledger_text = render_ledger(&old_ledger);
+        assert!(ledger_text.contains("jev-1.14.0"), "{ledger_text}");
+        assert!(
+            ledger_text.contains("by auto:jev via auto_answer"),
+            "{ledger_text}"
+        );
+        let json = serde_json::to_value(&old_ledger).unwrap();
+        assert_eq!(json["decided"][0]["answered_by"], "triage:jev", "{json}");
+        assert_eq!(json["decided"][0]["policy"], "triage", "{json}");
+    }
+
     #[test]
     fn an_escalated_entry_has_no_answer_field() {
         let mut events = vec![

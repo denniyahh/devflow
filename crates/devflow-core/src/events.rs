@@ -676,6 +676,48 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_answer_object_is_read_under_either_name() {
+        use serde_json::json;
+        let decided = json!({"outcome": "decided"});
+        let escalated = json!({"outcome": "escalated"});
+        let new_name = json!({"event": QUESTION_ASKED, "auto_answer": decided});
+        assert_eq!(auto_answer_object(&new_name), Some(&decided));
+        let old_name = json!({"event": QUESTION_ASKED, "triage": escalated});
+        assert_eq!(auto_answer_object(&old_name), Some(&escalated));
+        let both = json!({"auto_answer": decided, "triage": escalated});
+        assert_eq!(auto_answer_object(&both), Some(&decided));
+        assert_eq!(auto_answer_object(&json!({"event": QUESTION_ASKED})), None);
+        assert_eq!(auto_answer_object(&json!({"auto_answer": "x"})), None);
+        assert_eq!(auto_answer_object(&json!({"triage": "x"})), None);
+    }
+
+    #[test]
+    fn both_fallback_names_are_auto_answer_fallbacks() {
+        use serde_json::json;
+        assert!(is_auto_answer_fallback(
+            &json!({"event": "auto_answer_fallback"})
+        ));
+        assert!(is_auto_answer_fallback(
+            &json!({"event": "triage_fallback"})
+        ));
+        // Control: another question event is not a fallback.
+        assert!(!is_auto_answer_fallback(&json!({"event": QUESTION_ASKED})));
+    }
+
+    #[test]
+    fn describe_names_a_legacy_fallback_by_its_current_name() {
+        assert_eq!(
+            describe(&serde_json::json!({"event": "triage_fallback", "reason": "timeout"})),
+            "auto_answer_fallback (timeout)"
+        );
+        // Control: any other event keeps its recorded name.
+        assert_eq!(
+            describe(&serde_json::json!({"event": "gate_fired", "stage": "ship"})),
+            "gate_fired (ship)"
+        );
+    }
+
+    #[test]
     fn describe_names_a_question_event_by_its_stage() {
         assert_eq!(
             describe(&serde_json::json!({
