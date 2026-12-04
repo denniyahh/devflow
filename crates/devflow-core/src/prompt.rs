@@ -47,7 +47,7 @@ DevFlow reads this line to decide whether the stage succeeded. Output nothing af
 
 /// The question policy every stage prompt carries (ASK-03, 53-CONTEXT.md D-12):
 /// every question an agent meets goes through the `devflow_ask` tool and is
-/// answered by the operator or by triage on the operator's policy (TRIAGE-01),
+/// answered by the operator or by auto-answer (Jev) on the operator's policy (TRIAGE-01),
 /// and the agent never answers one itself. A macro for the same `concat!`
 /// reason as [`checkpoint_declaration`]; [`ASK_POLICY`] is its one expansion,
 /// and each stage builder places it just before the completion contract.
@@ -69,8 +69,8 @@ of server `devflow`; call the name your tool list shows for that server's `devfl
 Pass the question, every option as `{id, label, description}`, the context the operator \
 needs, `kind` (`decision`, `blocking-human` or `discuss`), and `recommended` if one option \
 is recommended. Wait for the answer and apply exactly that answer. The operator answers, \
-or DevFlow triage answers on the operator's triage policy; the result's `answered_by` says \
-which, and your final message records it with the answer. Do not choose an option \
+or DevFlow's auto-answer (Jev) answers on the operator's auto-answer policy; the result's \
+`answered_by` says which, and your final message records it with the answer. Do not choose an option \
 yourself, do not choose by position, and do not stop with a report instead of asking. When \
 a GSD subagent you ran stops at such a point, you ask and pass the answer on. Record the \
 question and the answer you received in your final message.\n\
@@ -1829,7 +1829,7 @@ mod tests {
         .collect()
     }
 
-    /// TRIAGE-01: with triage on, DevFlow answers some questions, so the policy
+    /// TRIAGE-01: with auto-answer on, DevFlow answers some questions, so the policy
     /// says who may answer and that the result's `answered_by` names which.
     #[test]
     fn the_ask_policy_says_who_may_answer() {
