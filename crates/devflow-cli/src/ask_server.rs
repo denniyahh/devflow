@@ -38,7 +38,7 @@ use devflow_core::question::{
 use devflow_core::stage::Stage;
 use devflow_core::standing_answer::{self, RuleMatch, SkipReason, match_rules};
 use devflow_core::state::State;
-use devflow_core::{auto_answer, config, corpus, events, workflow};
+use devflow_core::{auto_answer, calibration, config, corpus, events, workflow};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1186,7 +1186,10 @@ fn close_gate(
         eprintln!("devflow __ask: could not close phase {phase} {stage}'s gate {gate_id}: {error}");
     }
     match result {
-        Ok(answer) => emit_question_answered(args, &gate_id, answer),
+        Ok(answer) => {
+            emit_question_answered(args, &gate_id, answer);
+            record_calibration(args);
+        }
         Err(Unanswered::Closed {
             ending, closed_by, ..
         }) => emit_question_closed(args, spec, &gate_id, *ending, closed_by.as_deref()),
@@ -1590,6 +1593,23 @@ fn emit_question_answered(args: &AskArgs, gate_id: &GateId, answer: &AskAnswer) 
             "answered_by": answer.answered_by,
         }),
     );
+}
+
+/// Append a calibration proposal when the operator's gate answer just
+/// recorded makes one due (D-15, D-16). It runs after `question_answered` is
+/// written, so the new label is counted; a failure is one stderr line and
+/// never changes the answer. Auto-answer's own answers and rule answers are
+/// not labels, so `record_decision` and `record_rule_answer` never call it.
+fn record_calibration(args: &AskArgs) {
+    let config = config::auto_answer_config(&args.project);
+    if !config.enabled {
+        return;
+    }
+    if let Err(error) = calibration::record_if_due(&args.project, &config) {
+        eprintln!(
+            "devflow __ask: could not record a calibration proposal ({error}); the next label retries it"
+        );
+    }
 }
 
 /// Record `question_closed` for a question that ended without an answer (D-15).
