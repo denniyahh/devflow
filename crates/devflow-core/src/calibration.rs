@@ -458,26 +458,31 @@ pub const OPTION_THRESHOLD_FLOOR: f64 = 0.90;
 /// reason [`OPTION_THRESHOLD_FLOOR`] gives, from the measured 0.37.
 pub const PRE_CHECK_THRESHOLD_FLOOR: f64 = 0.30;
 
-/// One key's guardrails: the move cap below its reference and its floor.
+/// One key's guardrails: the move cap below its reference and its floor,
+/// or the `devflow.toml` value that pins it.
 #[derive(Debug, Clone, Copy)]
 struct KeyBound {
     /// `pre_check` or `option`, as `bounded_by` names it.
     name: &'static str,
+    /// The explicit value: the key's only candidate, with no cap or floor.
+    explicit: Option<f64>,
     cap: Option<f64>,
     floor: f64,
 }
 
 impl KeyBound {
-    /// Where the key's allowed region starts: `max(cap, floor)` (R3-M1).
+    /// Where the key's allowed region starts: the explicit value, else
+    /// `max(cap, floor)` (R3-M1).
     fn lo(self) -> f64 {
-        self.cap.map_or(self.floor, |cap| cap.max(self.floor))
+        self.explicit
+            .unwrap_or_else(|| self.cap.map_or(self.floor, |cap| cap.max(self.floor)))
     }
 
     /// Push the guardrails the rule's own value sits below: the cap, then
     /// the floor under `max(rule, cap)`. A value exactly at a bound is not
     /// bounded.
     fn bounding(self, rule: Option<f64>, bounded_by: &mut Vec<String>) {
-        let Some(rule) = rule else {
+        let (Some(rule), None) = (rule, self.explicit) else {
             return;
         };
         if self.cap.is_some_and(|cap| rule < cap) {
@@ -493,6 +498,9 @@ impl KeyBound {
     /// observed score at or above the bound, ascending. No candidate lies
     /// in a score range the points hold no evidence for.
     fn candidates(self, points: &[(f64, bool)]) -> Vec<f64> {
+        if let Some(explicit) = self.explicit {
+            return vec![explicit];
+        }
         let lo = self.lo();
         let mut candidates = Vec::new();
         if corpus::threshold_rule(points)
@@ -519,13 +527,60 @@ fn ceil4(value: f64) -> f64 {
     ((value * 10000.0) - 1e-6).ceil() / 10000.0
 }
 
-/// The key's bound counted from `reference` (the value in force, else the
-/// code default): the cap is one [`MAX_LOOSENING_STEP`] below it, rounded
-/// up to 4 decimals. Values above the reference are not bounded.
-fn key_bound(name: &'static str, reference: Option<f64>, floor: f64) -> KeyBound {
+/// A threshold key, as the cap counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapKey {
+    /// The pre-check threshold.
+    PreCheck,
+    /// The option threshold.
+    Option,
+}
+
+impl CapKey {
+    /// The key's value in force, its explicit value and its code default.
+    fn values(self, in_force: &InForce) -> (Option<f64>, Option<f64>, Option<f64>) {
+        match self {
+            CapKey::PreCheck => (
+                in_force.pre_check_threshold,
+                in_force.explicit_pre_check_threshold,
+                auto_answer::DEFAULT_PRE_CHECK_THRESHOLD,
+            ),
+            CapKey::Option => (
+                in_force.threshold,
+                in_force.explicit_threshold,
+                auto_answer::DEFAULT_THRESHOLD,
+            ),
+        }
+    }
+}
+
+/// The move cap of `key`: one [`MAX_LOOSENING_STEP`] below its reference,
+/// rounded up to 4 decimals; values above it are not bounded. `None` for a
+/// key explicit in `in_force` (its value is pinned) or with no reference.
+/// The reference is the value in force; with none, the code default only
+/// when `model` is [`auto_answer::DEFAULT_MODEL`], because the defaults
+/// were measured for that one model (54-BAKEOFF.md) and another model's
+/// keys stay unset until a calibration is approved (R2-C4). The cap's one
+/// home: [`assess`] and [`exceeds_cap`] both count it here (R3-C2).
+pub(crate) fn cap_of(key: CapKey, in_force: &InForce, model: &str) -> Option<f64> {
+    let (in_force_value, explicit, default) = key.values(in_force);
+    if explicit.is_some() {
+        return None;
+    }
+    let reference = in_force_value.or(default.filter(|_| model == auto_answer::DEFAULT_MODEL))?;
+    Some(ceil4(reference - MAX_LOOSENING_STEP))
+}
+
+/// The guardrails of `key` for a window of `model`.
+fn key_bound(key: CapKey, in_force: &InForce, model: &str) -> KeyBound {
+    let (name, floor) = match key {
+        CapKey::PreCheck => ("pre_check", PRE_CHECK_THRESHOLD_FLOOR),
+        CapKey::Option => ("option", OPTION_THRESHOLD_FLOOR),
+    };
     KeyBound {
         name,
-        cap: reference.map(|reference| ceil4(reference - MAX_LOOSENING_STEP)),
+        explicit: key.values(in_force).1,
+        cap: cap_of(key, in_force, model),
         floor,
     }
 }
@@ -594,9 +649,11 @@ fn held((pre_check, option, counts): CountedPair) -> Assessment {
 }
 
 /// Run the Phase 54 rule (`corpus::choose_thresholds`) on the window and
-/// bound it (D-13, D-16). First match wins: (1) the rule's pre-check
-/// qualifies nowhere → escalate-all; (2) no guardrail binds → the rule's
-/// pair with its counts, or escalate-all when its option qualifies nowhere
+/// bound it (D-13, D-16). A `devflow.toml` key pins its half: its explicit
+/// value is its only candidate, with no cap or floor, so the other half is
+/// measured on the entries it admits (R2-C3, D-17). First match wins:
+/// (1) the rule's pre-check qualifies nowhere → escalate-all; (2) no
+/// guardrail binds and no key is pinned → the rule's pair with its counts, or escalate-all when its option qualifies nowhere
 /// (the Phase 54 rule unchanged); (3) otherwise the lowest allowed pair
 /// that meets the rule, with the counts at that pair; with none,
 /// escalate-all when the rule's option qualified nowhere, else [`Held`].
@@ -609,24 +666,15 @@ pub fn assess(window: &Window, in_force: &InForce) -> Assessment {
         };
     }
     let chosen = corpus::choose_thresholds(&window.labels);
-    let pre_bound = key_bound(
-        "pre_check",
-        in_force
-            .pre_check_threshold
-            .or(auto_answer::DEFAULT_PRE_CHECK_THRESHOLD),
-        PRE_CHECK_THRESHOLD_FLOOR,
-    );
-    let option_bound = key_bound(
-        "option",
-        in_force.threshold.or(auto_answer::DEFAULT_THRESHOLD),
-        OPTION_THRESHOLD_FLOOR,
-    );
+    let pre_bound = key_bound(CapKey::PreCheck, in_force, &window.model);
+    let option_bound = key_bound(CapKey::Option, in_force, &window.model);
+    let pinned = pre_bound.explicit.is_some() || option_bound.explicit.is_some();
     let mut bounded_by = Vec::new();
     pre_bound.bounding(chosen.pre_check.threshold(), &mut bounded_by);
     option_bound.bounding(chosen.option.threshold(), &mut bounded_by);
     let pair = if chosen.pre_check.threshold().is_none() {
         None
-    } else if bounded_by.is_empty() {
+    } else if bounded_by.is_empty() && !pinned {
         ThresholdCounts::of(chosen.pre_check).zip(ThresholdCounts::of(chosen.option))
     } else {
         match search(&window.labels, pre_bound, option_bound) {
@@ -673,9 +721,26 @@ fn build_proposal(
     }
 }
 
-/// Stand-in until GREEN: never reports a cap.
-pub fn exceeds_cap(_proposal: &Proposal, _in_force: &InForce) -> Option<&'static str> {
-    None
+/// The first key (`pre-check`, then `option`) of a thresholds proposal
+/// that sits below the cap counted from `in_force` by [`cap_of`], the rule
+/// [`assess`] uses; an escalate-all proposal loosens nothing and never
+/// exceeds a cap. A proposal is prepared before the calibration lock is
+/// taken and an approval can land in between, so Plans 09 and 10 call this
+/// under the lock against the thresholds in force at that moment (R3-C2).
+/// It checks the move cap only; the floors stay with config (Plan 09).
+pub fn exceeds_cap(proposal: &Proposal, in_force: &InForce) -> Option<&'static str> {
+    let ProposedThresholds::Thresholds { pre_check, option } = proposal.proposed() else {
+        return None;
+    };
+    let below =
+        |key, value: f64| cap_of(key, in_force, &proposal.model).is_some_and(|cap| value < cap);
+    if below(CapKey::PreCheck, pre_check) {
+        Some("pre-check")
+    } else if below(CapKey::Option, option) {
+        Some("option")
+    } else {
+        None
+    }
 }
 
 /// [`assess`] narrowed to the proposal.
@@ -735,12 +800,27 @@ pub fn read_history(project_root: &Path) -> std::io::Result<CalibrationHistory> 
 
 /// Whether a proposal read from the file agrees with itself: a valid id,
 /// both thresholds for a `thresholds` outcome and neither for
-/// `escalate_all` (R1 minor). An unknown outcome never deserializes.
+/// `escalate_all` (R1 minor), and a `thresholds` pair equal to every
+/// non-null pin it records (R2-C3). The pin comparison is exact: [`assess`]
+/// copies the explicit value into the pair, so the line carries the same
+/// number twice. An unknown outcome never deserializes.
 fn consistent(proposal: &Proposal) -> bool {
     let values = [proposal.pre_check_threshold, proposal.threshold];
+    let pins = [
+        (
+            proposal.pre_check_threshold,
+            proposal.explicit_pre_check_threshold,
+        ),
+        (proposal.threshold, proposal.explicit_threshold),
+    ];
     is_proposal_id(&proposal.proposal_id)
         && match proposal.outcome {
-            ProposalOutcome::Thresholds => values.iter().all(Option::is_some),
+            ProposalOutcome::Thresholds => {
+                values.iter().all(Option::is_some)
+                    && pins
+                        .iter()
+                        .all(|(value, pin)| pin.is_none_or(|pin| *value == Some(pin)))
+            }
             ProposalOutcome::EscalateAll => values.iter().all(Option::is_none),
         }
 }
