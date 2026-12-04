@@ -1969,4 +1969,68 @@ mod tests {
             }
         }
     }
+
+    /// A skip is appended only after its question's `question_asked` append
+    /// returned `Ok`. Control: when every append succeeds, `question_asked`
+    /// then the skip are appended.
+    #[test]
+    fn a_failed_question_append_writes_no_skip_event() {
+        use devflow_core::standing_answer::SkipReason;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phase, stage) = (PhaseId::new(1312), Stage::Plan);
+        let spec = QuestionSpec::from_arguments(&json!({
+            "question": "Research before planning?",
+            "options": [{ "id": "research", "label": "R" }, { "id": "skip", "label": "S" }],
+            "kind": "decision",
+        }))
+        .unwrap();
+        let (opened, _registration) =
+            Gates::open_question_registered(root, phase, stage, &spec).unwrap();
+        let args = AskArgs {
+            project: root.to_path_buf(),
+            phase,
+            stage,
+            timeout_secs: 60,
+            run_started_at: String::new(),
+            hold_cap_secs: None,
+        };
+        let skip = (SkipReason::Conflict, vec!["a".to_string(), "b".to_string()]);
+        for asked_fails in [true, false] {
+            let mut appended: Vec<(String, Value)> = Vec::new();
+            let mut append = |event: &str, fields: Value| {
+                appended.push((event.to_string(), fields));
+                if asked_fails && event == events::QUESTION_ASKED {
+                    Err(std::io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            };
+
+            let result = record_opened_question(
+                &args,
+                &spec,
+                &opened.gate_id,
+                None,
+                Some(&skip),
+                &mut append,
+            );
+
+            let names: Vec<&str> = appended.iter().map(|(name, _)| name.as_str()).collect();
+            if asked_fails {
+                assert!(result.is_err(), "a failed question_asked returned Ok");
+                assert_eq!(
+                    names,
+                    ["question_asked"],
+                    "a skip after a failed question_asked"
+                );
+            } else {
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(names, ["question_asked", "standing_answer_skipped"]);
+                let fields = &appended[1].1;
+                assert_eq!(fields["reason"], "conflict", "{fields}");
+                assert_eq!(fields["rules"], json!(["a", "b"]), "{fields}");
+            }
+        }
+    }
 }
