@@ -20607,4 +20607,92 @@ mod tests {
             "status created the calibration history"
         );
     }
+
+    /// The question Jev answered on its own in the override fixtures.
+    const AUTO_ANSWERED_QUESTION: &str = "q-auto-answered";
+
+    /// A project with `labels` default labels, then one question scored the
+    /// same and answered `a` by `auto:jev`, which is no label.
+    fn override_project(labels: usize) -> tempfile::TempDir {
+        let dir = calibration_project("");
+        write_seeds(dir.path(), &default_seeds(labels));
+        let asked = serde_json::json!({
+            "v": 1, "ts": 5_000, "phase": 54, "event": "question_asked",
+            "stage": "plan", "question_id": AUTO_ANSWERED_QUESTION,
+            "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "Thirty seconds"},
+                        {"id": "b", "label": "Sixty seconds"}],
+            "context": null, "recommended": "a", "run_started_at": "100",
+            "auto_answer": {
+                "outcome": "decided", "pre_check": 0.99, "top_option": "a",
+                "top_probability": 0.99, "model": CALIBRATION_MODEL,
+            },
+        });
+        let answered = serde_json::json!({
+            "v": 1, "ts": 5_001, "phase": 54, "event": "question_answered",
+            "stage": "plan", "question_id": AUTO_ANSWERED_QUESTION,
+            "answer": {"option_id": "a"}, "policy": "auto_answer", "answered_by": "auto:jev",
+        });
+        let path = devflow_core::events::events_path(dir.path());
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("{asked}\n{answered}\n"));
+        std::fs::write(&path, text).unwrap();
+        dir
+    }
+
+    /// Every proposal line of `root`'s calibration history.
+    fn proposal_lines(root: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(devflow_core::calibration::calibration_path(root))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["record"] == "proposal")
+            .collect()
+    }
+
+    #[test]
+    fn an_operator_override_can_write_a_proposal() {
+        let dir = override_project(19);
+        override_as_op(dir.path(), AUTO_ANSWERED_QUESTION, &option("b"))
+            .unwrap_or_else(|error| panic!("the override was refused: {error}"));
+        let proposals = proposal_lines(dir.path());
+        assert_eq!(proposals.len(), 1, "{proposals:#?}");
+        let proposal = &proposals[0];
+        assert_eq!(proposal["labels_total"], 20, "{proposal}");
+        assert_eq!(proposal["threshold"], 0.99, "{proposal}");
+        assert_eq!(proposal["pre_check_threshold"], 0.99, "{proposal}");
+        assert_eq!(proposal["bounded_by"], serde_json::json!([]), "{proposal}");
+        assert_eq!(proposal["rule_option"]["answered"], 20, "{proposal}");
+        assert_eq!(proposal["rule_option"]["agreeing"], 19, "{proposal}");
+    }
+
+    #[test]
+    fn a_failed_override_writes_no_proposal() {
+        let dir = override_project(20);
+        let error = ledger_override_report_by(
+            dir.path(),
+            PhaseId::new(54),
+            AUTO_ANSWERED_QUESTION,
+            &option("b"),
+            Ok("op".into()),
+            |_, _, _| Err(std::io::Error::other("the log refused the append")),
+        )
+        .expect_err("an override that was not appended was acknowledged");
+        assert!(
+            error.to_string().contains("the override was not recorded"),
+            "{error}"
+        );
+        assert!(
+            !devflow_core::calibration::calibration_path(dir.path()).exists(),
+            "a refused override wrote {:#?}",
+            proposal_lines(dir.path())
+        );
+
+        let control = override_project(20);
+        override_as_op(control.path(), AUTO_ANSWERED_QUESTION, &option("b"))
+            .unwrap_or_else(|error| panic!("control: the override was refused: {error}"));
+        let proposals = proposal_lines(control.path());
+        assert_eq!(proposals.len(), 1, "{proposals:#?}");
+        assert_eq!(proposals[0]["labels_total"], 21, "{proposals:#?}");
+    }
 }
