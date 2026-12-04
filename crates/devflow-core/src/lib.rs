@@ -54,6 +54,7 @@
 pub mod agent;
 pub mod agent_result;
 pub mod agents;
+pub mod auto_answer;
 pub mod canary;
 pub mod config;
 pub mod corpus;
@@ -82,7 +83,6 @@ pub mod stop;
 /// `test-support` feature. Never compiled into a normal build.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
-pub mod triage;
 pub mod verify;
 pub mod workflow;
 pub mod worktree;

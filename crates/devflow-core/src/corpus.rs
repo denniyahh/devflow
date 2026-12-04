@@ -16,13 +16,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::auto_answer::{
+    self, AutoAnswerConfig, JevScores, Precedent, PrecedentAnswer, precedent_state,
+    strip_recommended_marker,
+};
 use crate::events;
 use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, QuestionKind, QuestionOption, QuestionSpec, answerer_kind};
-use crate::triage::{
-    self, JevScores, Precedent, PrecedentAnswer, TriageConfig, precedent_state,
-    strip_recommended_marker,
-};
 
 /// The most precedents one question is sent with (Pitfall 9).
 pub const MAX_PRECEDENTS: usize = 8;
@@ -859,7 +859,7 @@ fn jaccard(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
 /// with `config`'s excluded phases left out.
 pub fn precedents_for(
     project_root: &Path,
-    config: &TriageConfig,
+    config: &AutoAnswerConfig,
     spec: &QuestionSpec,
 ) -> Vec<Precedent> {
     let report = mine_project(project_root, "", &config.exclude_label_phases);
@@ -997,7 +997,7 @@ impl ScoredEntry {
     /// Whether both thresholds would answer this entry (D-24's `>=`).
     fn answered_at(&self, pre_check: f64, option: f64) -> bool {
         self.scores().is_some_and(|(accept, top)| {
-            triage::reaches(accept, pre_check) && triage::reaches(top, option)
+            auto_answer::reaches(accept, pre_check) && auto_answer::reaches(top, option)
         })
     }
 }
@@ -1059,7 +1059,7 @@ fn threshold_rule(points: &[(f64, bool)]) -> ThresholdChoice {
     for threshold in threshold_candidates(points) {
         let answered: Vec<bool> = points
             .iter()
-            .filter(|(score, _)| triage::reaches(*score, threshold))
+            .filter(|(score, _)| auto_answer::reaches(*score, threshold))
             .map(|(_, agrees)| *agrees)
             .collect();
         let n = answered.len();
@@ -1131,7 +1131,7 @@ pub fn choose_thresholds(scores: &[ScoredEntry]) -> ChosenThresholds {
         Some(pre_threshold) => {
             let option_points: Vec<(f64, bool)> = eligible
                 .iter()
-                .filter(|(accept, _, _)| triage::reaches(*accept, pre_threshold))
+                .filter(|(accept, _, _)| auto_answer::reaches(*accept, pre_threshold))
                 .map(|(_, top, entry)| (*top, entry.option_hit()))
                 .collect();
             threshold_rule(&option_points)
@@ -1520,7 +1520,7 @@ mod tests {
                 ),
             ]),
         );
-        let config = TriageConfig::default();
+        let config = AutoAnswerConfig::default();
         let new_question = spec(
             "Which retry budget should the deploy step use",
             &[("a", "Thirty seconds"), ("b", "Sixty seconds")],
@@ -1610,7 +1610,7 @@ mod tests {
     /// The characters `precedents` take in the Jev request, measured from
     /// the request itself.
     fn wire_chars(spec: &QuestionSpec, precedents: &[Precedent]) -> usize {
-        let request = crate::triage::jev_request(spec, precedents, "m");
+        let request = crate::auto_answer::jev_request(spec, precedents, "m");
         request["state"]["precedents"]
             .as_array()
             .unwrap()
@@ -1845,7 +1845,7 @@ mod tests {
             ]),
         );
         let target = spec("Pick a budget", &[("a", "Thirty seconds")]);
-        let config = TriageConfig::default();
+        let config = AutoAnswerConfig::default();
 
         assert_eq!(precedents_for(&sibling, &config, &target).len(), 1);
         assert!(precedents_for(&this, &config, &target).is_empty());
@@ -1856,7 +1856,7 @@ mod tests {
         let (_dir, root) = project();
         let target = spec("Pick a budget", &[("a", "Thirty seconds")]);
 
-        assert!(precedents_for(&root, &TriageConfig::default(), &target).is_empty());
+        assert!(precedents_for(&root, &AutoAnswerConfig::default(), &target).is_empty());
         assert_eq!(mine_project(&root, "p", &[]), MiningReport::default());
     }
 

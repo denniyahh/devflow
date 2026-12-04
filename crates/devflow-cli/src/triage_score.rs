@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use devflow_core::auto_answer::{self, Precedent};
 use devflow_core::corpus::ScoredEntry;
 use devflow_core::corpus::{self, CorpusEntry, MeasurementReport, MiningReport, ProjectCounts};
 use devflow_core::phase_id::PhaseId;
 use devflow_core::question::{QuestionKind, QuestionSpec};
-use devflow_core::triage::{self, Precedent};
 use serde_json::Value;
 
 use crate::CliError;
@@ -117,7 +117,7 @@ pub(crate) fn run_score(args: &ScoreArgs) -> Result<(), CliError> {
             (project.name.as_str(), report)
         })
         .collect();
-    let timeout = Duration::from_secs(triage::DEFAULT_TIMEOUT_SECS);
+    let timeout = Duration::from_secs(auto_answer::DEFAULT_TIMEOUT_SECS);
     let endpoint = triage_client::endpoint_from_env(timeout)
         .map_err(|failure| CliError::Message(format!("refusing to score: {failure}")))?;
     let data = data_dir_from(
@@ -305,14 +305,14 @@ fn score_entry(
     let chosen = corpus::select_precedent_entries(project_entries, &spec, Some(&entry.id));
     let precedent_ids: Vec<String> = chosen.iter().map(|chosen| chosen.id.clone()).collect();
     let precedents: Vec<Precedent> = chosen.iter().map(|chosen| chosen.precedent()).collect();
-    let request = triage::jev_request(&spec, &precedents, model);
+    let request = auto_answer::jev_request(&spec, &precedents, model);
     let body = match triage_client::post_systemone(endpoint, &request) {
         Ok(body) => body,
         Err(failure) => {
             return ScoredEntry::failed(entry, precedent_ids, failure.fallback_reason().as_str());
         }
     };
-    match triage::parse_jev_response(&body, &spec, model) {
+    match auto_answer::parse_jev_response(&body, &spec, model) {
         Ok(scores) => ScoredEntry::scored(entry, precedent_ids, &scores, input_tokens(&body)),
         Err((reason, _)) => ScoredEntry::failed(entry, precedent_ids, reason.as_str()),
     }
@@ -356,7 +356,7 @@ mod tests {
         let args = |projects: Vec<ProjectArg>, excludes: Vec<ExcludeArg>| ScoreArgs {
             projects,
             excludes,
-            model: triage::DEFAULT_MODEL.to_string(),
+            model: auto_answer::DEFAULT_MODEL.to_string(),
         };
         let message = |result: Result<(), CliError>| match result {
             Err(CliError::Message(message)) => message,

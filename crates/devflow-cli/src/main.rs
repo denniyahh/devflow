@@ -164,7 +164,7 @@ enum Command {
         #[arg(long = "exclude", value_name = "NAME:PHASE")]
         excludes: Vec<triage_score::ExcludeArg>,
         /// The Jev model to score with.
-        #[arg(long, default_value = devflow_core::triage::DEFAULT_MODEL)]
+        #[arg(long, default_value = devflow_core::auto_answer::DEFAULT_MODEL)]
         model: String,
     },
     /// Resume a phase from its saved stage after a rate limit or infrastructure pause.

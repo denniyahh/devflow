@@ -306,8 +306,8 @@ pub struct LedgerEntry {
     pub run_started_at: Option<String>,
     /// The object auto-answer scored for the question: scores and
     /// thresholds in force. Serialized as `auto_answer`.
-    #[serde(rename = "auto_answer", skip_serializing_if = "Option::is_none")]
-    pub triage: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_answer: Option<serde_json::Value>,
     /// Why the question went to the operator; absent for a decided one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -403,7 +403,7 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
             .last()
             .map(|last| last.answer.clone())
             .or_else(|| entry.answer.clone());
-        entry.reason = escalation_reason(entry.triage.as_ref());
+        entry.reason = escalation_reason(entry.auto_answer.as_ref());
         if entry.reason.is_none() {
             decided.push(entry);
         } else {
@@ -430,7 +430,7 @@ fn asked_entry(question_id: String, asked_at: u64, event: &serde_json::Value) ->
         context: string_field(event, "context"),
         gate_id: string_field(event, "gate_id"),
         run_started_at: string_field(event, "run_started_at"),
-        triage: events::auto_answer_object(event).cloned(),
+        auto_answer: events::auto_answer_object(event).cloned(),
         reason: None,
         fallback: None,
         answer: None,
@@ -633,7 +633,7 @@ fn ledger_entry_block(entry: &LedgerEntry) -> String {
     if let Some(reason) = &entry.reason {
         block.push_str(&format!("    reason: {}\n", safe_text(Some(reason))));
     }
-    if let Some(triage) = &entry.triage {
+    if let Some(triage) = &entry.auto_answer {
         block.push_str(&format!("    {}\n", triage_line(triage, true)));
     }
     if let Some(fallback) = &entry.fallback {
@@ -705,7 +705,7 @@ fn current_answerer(answered_by: &str) -> String {
 /// reads by its current one.
 fn current_policy(policy: &str) -> String {
     if policy == events::LEGACY_ANSWERING_POLICY {
-        events::ANSWERING_POLICY_TRIAGE.to_string()
+        events::ANSWERING_POLICY_AUTO_ANSWER.to_string()
     } else {
         policy.to_string()
     }
@@ -981,8 +981,8 @@ mod tests {
 
     fn triage_answered(ts: u64, question_id: &str) -> serde_json::Value {
         let mut event = answered(ts, question_id, serde_json::json!({"option_id": "keep"}));
-        event["policy"] = serde_json::json!(events::ANSWERING_POLICY_TRIAGE);
-        event["answered_by"] = serde_json::json!(crate::triage::TRIAGE_ANSWERER);
+        event["policy"] = serde_json::json!(events::ANSWERING_POLICY_AUTO_ANSWER);
+        event["answered_by"] = serde_json::json!(crate::auto_answer::AUTO_ANSWERER);
         event.as_object_mut().unwrap().remove("gate_id");
         event
     }
@@ -1104,7 +1104,7 @@ mod tests {
                 .decided
                 .iter()
                 .chain(&ledger.escalated)
-                .map(|e| e.triage.clone())
+                .map(|e| e.auto_answer.clone())
                 .collect()
         };
         assert!(scored(&new_ledger)[0].is_some(), "{new_ledger:?}");
@@ -1291,7 +1291,7 @@ mod tests {
     fn history_shows_an_override_a_fallback_and_a_discard() {
         let rendered = render_events(&[
             serde_json::json!({
-                "v": 1, "ts": 9, "phase": 53, "event": events::TRIAGE_FALLBACK,
+                "v": 1, "ts": 9, "phase": 53, "event": events::AUTO_ANSWER_FALLBACK,
                 "question_id": "q-1", "run_started_at": "100",
                 "reason": "timeout", "detail": "no answer in 5s",
             }),

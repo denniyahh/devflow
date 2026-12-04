@@ -1,4 +1,4 @@
-//! Decision triage (TRIAGE-01): whether a question an agent asks can be
+//! Auto-answer (Jev, TRIAGE-01): whether a question an agent asks can be
 //! answered from how the operator answered earlier ones.
 //!
 //! One Jev request per question carries two questions (D-24): `accept`, a
@@ -19,8 +19,8 @@ use serde_json::{Map, Value, json};
 use crate::phase_id::PhaseId;
 use crate::question::{QuestionKind, QuestionOption, QuestionSpec};
 
-/// The `answered_by` value of a question triage decided (D-12).
-pub const TRIAGE_ANSWERER: &str = "auto:jev";
+/// The `answered_by` value of a question auto-answer decided (D-12).
+pub const AUTO_ANSWERER: &str = "auto:jev";
 
 /// The Jev model asked when `[auto_answer] model` is absent. A versioned id, not
 /// the moving `jev-latest` alias, so a threshold measured against one model
@@ -57,13 +57,13 @@ pub const PROBABILITY_SUM_TOLERANCE: f64 = 0.01;
 /// repeats. A detail repeats no value the response supplied.
 const DETAIL_VALUE_MAX_CHARS: usize = 64;
 
-/// How triage is configured for a project (`devflow.toml` `[auto_answer]`).
+/// How auto-answer is configured for a project (`devflow.toml` `[auto_answer]`).
 ///
 /// A threshold of `None` means escalate every question.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub struct TriageConfig {
-    /// Whether triage runs at all.
+pub struct AutoAnswerConfig {
+    /// Whether auto-answer runs at all.
     pub enabled: bool,
     /// The least `probabilities[choice]` that decides.
     pub threshold: Option<f64>,
@@ -77,21 +77,21 @@ pub struct TriageConfig {
     pub exclude_label_phases: Vec<PhaseId>,
 }
 
-impl Default for TriageConfig {
-    /// Triage off, every value at its default (D-09).
+impl Default for AutoAnswerConfig {
+    /// Auto-answer off, every value at its default (D-09).
     fn default() -> Self {
-        TriageConfig {
+        AutoAnswerConfig {
             enabled: false,
-            ..TriageConfig::with_thresholds(DEFAULT_THRESHOLD, DEFAULT_PRE_CHECK_THRESHOLD)
+            ..AutoAnswerConfig::with_thresholds(DEFAULT_THRESHOLD, DEFAULT_PRE_CHECK_THRESHOLD)
         }
     }
 }
 
-impl TriageConfig {
+impl AutoAnswerConfig {
     /// An enabled configuration with the given thresholds and every other
     /// value at its default.
     pub fn with_thresholds(threshold: Option<f64>, pre_check_threshold: Option<f64>) -> Self {
-        TriageConfig {
+        AutoAnswerConfig {
             enabled: true,
             threshold,
             pre_check_threshold,
@@ -168,7 +168,7 @@ impl EscalateReason {
     }
 }
 
-/// Why triage could not score a question; the question goes to the operator.
+/// Why auto-answer could not score a question; the question goes to the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FallbackReason {
@@ -186,7 +186,7 @@ pub enum FallbackReason {
     Unparsable,
     /// The response names a model other than the configured one.
     ModelMismatch,
-    /// The ask's time budget was spent before triage could answer.
+    /// The ask's time budget was spent before auto-answer could answer.
     AskBudgetSpent,
     /// The decision could not be recorded in the event log.
     LedgerUnwritable,
@@ -209,11 +209,11 @@ impl FallbackReason {
     }
 }
 
-/// What triage did with a question.
+/// What auto-answer did with a question.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub enum TriageOutcome {
-    /// Triage answered the question with `option_id`.
+pub enum AutoAnswerOutcome {
+    /// Auto-answer answered the question with `option_id`.
     Decided {
         option_id: String,
         scores: JevScores,
@@ -224,22 +224,22 @@ pub enum TriageOutcome {
         reason: EscalateReason,
         scores: Option<JevScores>,
     },
-    /// Triage could not score the question; it goes to the operator.
+    /// Auto-answer could not score the question; it goes to the operator.
     Fallback {
         reason: FallbackReason,
         detail: String,
     },
 }
 
-impl TriageOutcome {
-    /// The `triage` object recorded on `question_asked`.
-    pub fn event_fields(&self, config: &TriageConfig) -> Value {
+impl AutoAnswerOutcome {
+    /// The `auto_answer` object recorded on `question_asked`.
+    pub fn event_fields(&self, config: &AutoAnswerConfig) -> Value {
         let (outcome, reason, scores) = match self {
-            TriageOutcome::Decided { scores, .. } => ("decided", None, Some(scores)),
-            TriageOutcome::Escalated { reason, scores } => {
+            AutoAnswerOutcome::Decided { scores, .. } => ("decided", None, Some(scores)),
+            AutoAnswerOutcome::Escalated { reason, scores } => {
                 ("escalated", Some(reason.as_str()), scores.as_ref())
             }
-            TriageOutcome::Fallback { reason, .. } => ("fallback", Some(reason.as_str()), None),
+            AutoAnswerOutcome::Fallback { reason, .. } => ("fallback", Some(reason.as_str()), None),
         };
         let mut fields = Map::new();
         fields.insert("outcome".into(), json!(outcome));
@@ -564,8 +564,8 @@ fn bounded(value: &str) -> String {
 
 /// Decide `scores` by D-24: decided only when `accept >= pre_check_threshold`
 /// and `top_probability >= threshold`.
-pub fn decide(scores: &JevScores, config: &TriageConfig) -> TriageOutcome {
-    let escalate = |reason| TriageOutcome::Escalated {
+pub fn decide(scores: &JevScores, config: &AutoAnswerConfig) -> AutoAnswerOutcome {
+    let escalate = |reason| AutoAnswerOutcome::Escalated {
         reason,
         scores: Some(scores.clone()),
     };
@@ -580,7 +580,7 @@ pub fn decide(scores: &JevScores, config: &TriageConfig) -> TriageOutcome {
     if !reaches(scores.top_probability, threshold) {
         return escalate(EscalateReason::TopProbabilityBelowThreshold);
     }
-    TriageOutcome::Decided {
+    AutoAnswerOutcome::Decided {
         option_id: scores.top_option.clone(),
         scores: scores.clone(),
     }
@@ -590,9 +590,9 @@ pub fn decide(scores: &JevScores, config: &TriageConfig) -> TriageOutcome {
 /// `blocking-human` question (D-08), then any question while a threshold is
 /// unset (D-07), then a question with a single option, which Jev could only
 /// pick. `None` means the question is to be scored.
-pub fn pre_decide(spec: &QuestionSpec, config: &TriageConfig) -> Option<TriageOutcome> {
+pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<AutoAnswerOutcome> {
     let skip = |reason| {
-        Some(TriageOutcome::Escalated {
+        Some(AutoAnswerOutcome::Escalated {
             reason,
             scores: None,
         })
@@ -685,9 +685,9 @@ mod tests {
             JevScores { accept, top_option, top_probability, .. }
                 if *accept == 0.93 && top_option == "a" && *top_probability == 0.9
         ));
-        let config = TriageConfig::with_thresholds(Some(0.5), Some(0.5));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         match decide(&scores, &config) {
-            TriageOutcome::Decided { option_id, .. } => assert_eq!(option_id, "a"),
+            AutoAnswerOutcome::Decided { option_id, .. } => assert_eq!(option_id, "a"),
             other => panic!("expected a decision, got {other:?}"),
         }
     }
@@ -701,26 +701,26 @@ mod tests {
         }
     }
 
-    fn escalation(outcome: TriageOutcome) -> EscalateReason {
+    fn escalation(outcome: AutoAnswerOutcome) -> EscalateReason {
         match outcome {
-            TriageOutcome::Escalated { reason, .. } => reason,
+            AutoAnswerOutcome::Escalated { reason, .. } => reason,
             other => panic!("expected an escalation, got {other:?}"),
         }
     }
 
     #[test]
     fn a_score_equal_to_the_threshold_decides() {
-        let config = TriageConfig::with_thresholds(Some(0.8), Some(0.9));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.8), Some(0.9));
         let outcome = decide(&scores(0.9, 0.8), &config);
         assert!(
-            matches!(outcome, TriageOutcome::Decided { ref option_id, .. } if option_id == "a"),
+            matches!(outcome, AutoAnswerOutcome::Decided { ref option_id, .. } if option_id == "a"),
             "a score equal to its threshold decides (D-24): {outcome:?}"
         );
     }
 
     #[test]
     fn a_score_one_step_below_the_threshold_escalates() {
-        let config = TriageConfig::with_thresholds(Some(0.8), Some(0.9));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.8), Some(0.9));
         let below_pre_check = f64::from_bits(0.9f64.to_bits() - 1);
         assert_eq!(
             escalation(decide(&scores(below_pre_check, 0.8), &config)),
@@ -736,7 +736,7 @@ mod tests {
     #[test]
     fn a_threshold_above_any_probability_never_decides() {
         let above_one = f64::from_bits(1.0f64.to_bits() + 1);
-        let config = TriageConfig::with_thresholds(Some(above_one), Some(above_one));
+        let config = AutoAnswerConfig::with_thresholds(Some(above_one), Some(above_one));
         assert_eq!(
             escalation(decide(&scores(1.0, 1.0), &config)),
             EscalateReason::PreCheckBelowThreshold
@@ -745,24 +745,24 @@ mod tests {
 
     #[test]
     fn a_threshold_of_zero_decides_any_score() {
-        let config = TriageConfig::with_thresholds(Some(0.0), Some(0.0));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.0), Some(0.0));
         let outcome = decide(&scores(0.0, 0.5), &config);
         assert!(
-            matches!(outcome, TriageOutcome::Decided { .. }),
+            matches!(outcome, AutoAnswerOutcome::Decided { .. }),
             "threshold 0.0 decides every score (D-22): {outcome:?}"
         );
     }
 
     #[test]
     fn a_blocking_human_question_is_never_scored() {
-        let config = TriageConfig::with_thresholds(Some(0.0), Some(0.0));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.0), Some(0.0));
         let of_kind = |kind| QuestionSpec {
             kind,
             ..two_options()
         };
         assert_eq!(
             pre_decide(&of_kind(QuestionKind::BlockingHuman), &config),
-            Some(TriageOutcome::Escalated {
+            Some(AutoAnswerOutcome::Escalated {
                 reason: EscalateReason::BlockingHuman,
                 scores: None,
             })
@@ -773,7 +773,7 @@ mod tests {
 
     #[test]
     fn no_threshold_escalates_without_a_request() {
-        let no_threshold = Some(TriageOutcome::Escalated {
+        let no_threshold = Some(AutoAnswerOutcome::Escalated {
             reason: EscalateReason::NoThreshold,
             scores: None,
         });
@@ -781,23 +781,23 @@ mod tests {
             kind: QuestionKind::Decision,
             ..two_options()
         };
-        let without_option_threshold = TriageConfig::with_thresholds(None, Some(0.5));
+        let without_option_threshold = AutoAnswerConfig::with_thresholds(None, Some(0.5));
         assert_eq!(
             pre_decide(&decision, &without_option_threshold),
             no_threshold
         );
-        let without_pre_check = TriageConfig::with_thresholds(Some(0.5), None);
+        let without_pre_check = AutoAnswerConfig::with_thresholds(Some(0.5), None);
         assert_eq!(pre_decide(&decision, &without_pre_check), no_threshold);
     }
 
     #[test]
     fn a_single_option_question_escalates_whatever_it_scores() {
         let spec = spec(vec![option("a", "Flat", None)], None);
-        let config = TriageConfig::with_thresholds(Some(0.9), Some(0.5));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.9), Some(0.5));
         let body = response(MODEL, 0.5, "a", json!({"a": 1.0}));
         let scores = parse_jev_response(&body, &spec, MODEL).expect("the fixture parses");
         assert!(
-            matches!(decide(&scores, &config), TriageOutcome::Decided { .. }),
+            matches!(decide(&scores, &config), AutoAnswerOutcome::Decided { .. }),
             "the scores alone clear both thresholds"
         );
         let outcome = pre_decide(&spec, &config).unwrap_or_else(|| decide(&scores, &config));
@@ -1041,9 +1041,9 @@ mod tests {
     fn two_equal_probabilities_use_the_named_choice() {
         let body = response(MODEL, 0.9, "b", json!({"a": 0.5, "b": 0.5}));
         let scores = parse_jev_response(&body, &two_options(), MODEL).expect("parses");
-        let config = TriageConfig::with_thresholds(Some(0.4), Some(0.4));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.4), Some(0.4));
         match decide(&scores, &config) {
-            TriageOutcome::Decided { option_id, .. } => assert_eq!(option_id, "b"),
+            AutoAnswerOutcome::Decided { option_id, .. } => assert_eq!(option_id, "b"),
             other => panic!("expected b to be decided, got {other:?}"),
         }
     }
@@ -1053,10 +1053,10 @@ mod tests {
         let mut body = response(MODEL, 0.9, "a", json!({"a": 0.9, "b": 0.1}));
         body["answers"]["pick"]["confidence"] = json!(0.2);
         let scores = parse_jev_response(&body, &two_options(), MODEL).expect("parses");
-        let config = TriageConfig::with_thresholds(Some(0.5), Some(0.5));
+        let config = AutoAnswerConfig::with_thresholds(Some(0.5), Some(0.5));
         assert!(matches!(
             decide(&scores, &config),
-            TriageOutcome::Decided { ref option_id, .. } if option_id == "a"
+            AutoAnswerOutcome::Decided { ref option_id, .. } if option_id == "a"
         ));
     }
 

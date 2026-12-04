@@ -282,7 +282,7 @@ fn resumed_stage_state(
     state.verification_baseline_captured = true;
     state.stage = devflow_core::stage::Stage::Code;
     state.stopped = true;
-    state.triage_off = auto_answer_off;
+    state.auto_answer_off = auto_answer_off;
     devflow_core::workflow::save_state(&state).unwrap();
     let state_path = devflow_core::workflow::state_path(&root, phase);
     let saved: serde_json::Value =

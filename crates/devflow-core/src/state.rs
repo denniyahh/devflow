@@ -324,8 +324,8 @@ pub struct State {
     /// "the state has no `auto_answer_off` key" (a binary predating the field,
     /// or one that wrote the pre-rename key `triage_off`, which is ignored, not
     /// migrated) — all behave identically.
-    #[serde(default, rename = "auto_answer_off")]
-    pub triage_off: bool,
+    #[serde(default)]
+    pub auto_answer_off: bool,
     /// The fix type of the Code pass in flight (Phase 51 D-09).
     ///
     /// Set by a loop-back to Code in the same write that enters Code, and
@@ -552,7 +552,7 @@ impl State {
             fallback_agent: None,
             fallback_consumed: false,
             rate_limit_auto_relaunch_used: false,
-            triage_off: false,
+            auto_answer_off: false,
             code_fix: None,
             code_fix_note: None,
             code_fix_report: None,
@@ -1612,7 +1612,7 @@ mod tests {
             "project_root": "/repo"
         }"#;
         let loaded: State = serde_json::from_str(predating).unwrap();
-        assert!(!loaded.triage_off, "no key loads as on");
+        assert!(!loaded.auto_answer_off, "no key loads as on");
         let old_key = predating.replace(
             "\"project_root\": \"/repo\"",
             "\"project_root\": \"/repo\", \"triage_off\": true",
@@ -1620,15 +1620,18 @@ mod tests {
         assert!(old_key.contains("\"triage_off\": true"), "{old_key}");
         let from_old_key: State = serde_json::from_str(&old_key).unwrap();
         assert!(
-            !from_old_key.triage_off,
+            !from_old_key.auto_answer_off,
             "the pre-rename key is ignored: {old_key}"
         );
         let mut off = loaded;
-        off.triage_off = true;
+        off.auto_answer_off = true;
         let json = serde_json::to_string(&off).unwrap();
         assert!(json.contains("\"auto_answer_off\":true"), "{json}");
         assert!(!json.contains("triage_off"), "{json}");
         let reloaded: State = serde_json::from_str(&json).unwrap();
-        assert!(reloaded.triage_off, "a set flag survives a save: {json}");
+        assert!(
+            reloaded.auto_answer_off,
+            "a set flag survives a save: {json}"
+        );
     }
 }
