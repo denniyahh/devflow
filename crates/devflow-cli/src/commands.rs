@@ -3865,7 +3865,7 @@ fn thresholds_line(config: &AutoAnswerConfig) -> String {
 /// One key's source as the thresholds line names it, given its value.
 fn threshold_source_text(source: &ThresholdSource, value: Option<f64>) -> String {
     match source {
-        ThresholdSource::Unavailable { .. } => source.label(),
+        ThresholdSource::Unavailable { .. } | ThresholdSource::Unmeasured => source.label(),
         ThresholdSource::Calibrated { .. } if value.is_none() => {
             format!("from {} (escalate all)", source.label())
         }
@@ -3876,19 +3876,24 @@ fn threshold_source_text(source: &ThresholdSource, value: Option<f64>) -> String
 /// `status`'s project-level calibration line (D-16, R2-M5), the first form
 /// that applies: an error (a config error, an unreadable history or event
 /// log; the log is read strictly, so it is never shown as zero labels), a
-/// pending proposal, the count since the latest proposal for the model
-/// while under [`TRIGGER_LABELS`], else what [`calibration::assess`] makes
-/// of the window. `window` is `None` when it was not computed.
+/// pending proposal, the count since the latest proposal for the model in
+/// the window's epoch while under [`TRIGGER_LABELS`], else what
+/// [`calibration::assess`] makes of the window. `window` is `None` when it
+/// was not computed; it carries the epoch, so an earlier epoch's proposal
+/// is never pending here (R1-C2).
 fn calibration_line(
     config: &AutoAnswerConfig,
     window: Option<Result<&Window, &std::io::Error>>,
     history: Result<&CalibrationHistory, &std::io::Error>,
 ) -> String {
+    let epoch = window
+        .and_then(Result::ok)
+        .and_then(|window| window.epoch.as_deref());
     let text = match (config.config_error, history, window) {
         (true, _, _) => format!("not computed ({UNAVAILABLE_CONFIG_ERROR})"),
         (_, Err(error), _) => format!("history unreadable ({error})"),
         (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
-        (_, Ok(history), window) => match calibration::pending(history, &config.model, None) {
+        (_, Ok(history), window) => match calibration::pending(history, &config.model, epoch) {
             Some(proposal) => format!(
                 "{}; approve with devflow calibration approve {}",
                 pending_proposal_text(proposal),
@@ -3925,18 +3930,17 @@ fn pending_proposal_text(proposal: &Proposal) -> String {
 }
 
 /// With no proposal pending: the count since the latest proposal for the
-/// model while under [`TRIGGER_LABELS`] (never negative when the total
-/// shrank, R1-M4), else what the rule makes of the window.
+/// model in the window's epoch while under [`TRIGGER_LABELS`] (never
+/// negative when the total shrank, R1-M4), else what the rule makes of the
+/// window. The lookup is [`calibration::latest_proposal`], the one
+/// [`calibration::due`] uses, so an earlier epoch's proposal is never
+/// counted from (R3-M2).
 fn window_progress_text(
     config: &AutoAnswerConfig,
     window: &Window,
     history: &CalibrationHistory,
 ) -> String {
-    let latest = history
-        .proposals
-        .iter()
-        .rev()
-        .find(|proposal| proposal.model == config.model);
+    let latest = calibration::latest_proposal(history, &config.model, window.epoch.as_deref());
     if let Some(latest) = latest {
         let since = window.labels_total.saturating_sub(latest.labels_total);
         if since < TRIGGER_LABELS {
@@ -6411,7 +6415,9 @@ fn calibration_approve_report_by(
 }
 
 /// The proposal `proposal_id` names, when an approval of it may be written
-/// now: it is the pending proposal for the configured model, measured with
+/// now: it is the pending proposal for the configured model in its current
+/// calibration epoch (read under the lock, R2-C2, so no proposal or approval
+/// lands between the check and the append), measured with
 /// the devflow.toml thresholds set now (R2-C3), and within the move cap of
 /// the thresholds in force now (R3-C2). Runs under the calibration lock.
 fn approvable_proposal(
@@ -6441,14 +6447,26 @@ fn approvable_proposal(
              nothing was written"
         ));
     }
-    let approved = calibration::approved(&history, &config.model, None);
+    let epoch = calibration::current_epoch(project_root, &config.model).map_err(|error| {
+        CliError::Message(format!(
+            "could not read .devflow/events.jsonl ({error}); nothing was written"
+        ))
+    })?;
+    if proposal.epoch != epoch {
+        return refused(format!(
+            "proposal {proposal_id} was made before the model last changed; nothing was \
+             written. devflow status shows the current calibration"
+        ));
+    }
+    let epoch = epoch.as_deref();
+    let approved = calibration::approved(&history, &config.model, epoch);
     if approved.is_some_and(|approved| approved.proposal_id == proposal_id) {
         return refused(format!(
             "proposal {proposal_id} is already approved; nothing was written"
         ));
     }
     match (
-        calibration::pending(&history, &config.model, None),
+        calibration::pending(&history, &config.model, epoch),
         approved,
     ) {
         (Some(pending), _) if pending.proposal_id == proposal_id => {}
