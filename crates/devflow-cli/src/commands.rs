@@ -4322,7 +4322,8 @@ fn answerer() -> Result<String, CliError> {
 /// 1-32 of `[a-z0-9_-]`, starting alphanumeric) and is returned unchanged;
 /// every other marker is refused, before anything is written. `auto:*` (and
 /// the recorded `triage:*`) is refused on its own terms: only DevFlow's
-/// auto-answer records an auto-answer.
+/// auto-answer records an auto-answer. `rule:*` is refused too: only an
+/// operator-written standing answer in devflow.toml records a rule answer.
 fn answerer_from(
     marker: Option<std::ffi::OsString>,
     user: Option<String>,
@@ -4339,6 +4340,13 @@ fn answerer_from(
         return Err(CliError::Message(format!(
             "{ANSWERED_BY_ENV}={value:?} is refused: only DevFlow's auto-answer records an \
              auto-answer, and no shell verb may claim one; nothing was written"
+        )));
+    }
+    if value.starts_with(devflow_core::standing_answer::RULE_ANSWERER_PREFIX) {
+        return Err(CliError::Message(format!(
+            "{ANSWERED_BY_ENV}={value:?} is refused: only an operator-written standing answer in \
+             devflow.toml records a rule answer, and no shell verb may claim one; nothing was \
+             written"
         )));
     }
     if value.strip_prefix("agent:").is_some_and(is_agent_name) {
