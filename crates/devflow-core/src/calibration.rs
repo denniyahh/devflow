@@ -2241,6 +2241,38 @@ mod tests {
         );
     }
 
+    /// The rule's pair is (0.95, 0.85): at pre-check 0.40, 20 of 23 answer
+    /// with an option (below 95%); at 0.95, 20 of 20, and at accept 0.95
+    /// 19 of 20 pick `a`. The option 0.85 is below its cap 0.87 and floor
+    /// 0.90, so the search runs over pre-check candidates [0.40, 0.95]. At
+    /// 0.40 the pre-check fails the rule; at 0.95 it meets it and the
+    /// option candidate 0.90 has no answers, so only the option fails.
+    #[test]
+    fn a_held_window_is_counted_at_the_lowest_pre_check_that_meets_the_rule() {
+        let window = window_with(
+            &[
+                (19, 0.95, 0.85, option_a()),
+                (1, 0.95, 0.85, option_b()),
+                (3, 0.40, 0.92, own_words()),
+            ],
+            &config(),
+        );
+
+        assert_eq!(
+            assess(&window, &InForce::of(&config())),
+            Assessment::Held {
+                pre_check: 0.95,
+                option: 0.9,
+                pre_check_answered: 20,
+                pre_check_agreeing: 20,
+                option_answered: 0,
+                option_agreeing: 0,
+                pre_check_meets_rule: true,
+                option_meets_rule: false,
+            }
+        );
+    }
+
     /// Write `toml` as the project's `devflow.toml`.
     fn write_toml(root: &Path, toml: &str) {
         std::fs::write(root.join("devflow.toml"), toml).unwrap();
