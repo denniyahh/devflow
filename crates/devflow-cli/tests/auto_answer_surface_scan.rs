@@ -358,7 +358,12 @@ fn the_scan_skips_comments_tests_and_allowlisted_lines() {
 fn stale_entries(entries: &[(&str, &str, &str)], text_of: impl Fn(&str) -> String) -> Vec<String> {
     entries
         .iter()
-        .filter(|(path, substring, _)| !text_of(path).lines().any(|line| line.contains(substring)))
+        .filter(|(path, substring, _)| {
+            let text = text_of(path);
+            !scanned_lines(path, &text)
+                .iter()
+                .any(|(_, line)| line.contains(substring))
+        })
         .map(|(path, substring, _)| format!("{path}: no scanned line contains `{substring}`"))
         .collect()
 }
@@ -393,7 +398,7 @@ fn an_allowlist_entry_on_a_skipped_line_is_stale() {
     );
 }
 
-/// Every `ALLOWED` entry has a reason and matches a line of its file.
+/// Every `ALLOWED` entry has a reason and matches a line the scan reads.
 #[test]
 fn every_allowlist_entry_matches_a_line() {
     let root = workspace_root();
@@ -402,11 +407,9 @@ fn every_allowlist_entry_matches_a_line() {
             !reason.trim().is_empty(),
             "{path}: `{substring}` has no reason"
         );
-        let text = std::fs::read_to_string(root.join(path))
-            .unwrap_or_else(|err| panic!("read {path}: {err}"));
-        assert!(
-            text.lines().any(|line| line.contains(substring)),
-            "{path}: no line contains `{substring}`; remove the stale entry"
-        );
     }
+    let stale = stale_entries(ALLOWED, |path| {
+        std::fs::read_to_string(root.join(path)).unwrap_or_else(|err| panic!("read {path}: {err}"))
+    });
+    assert!(stale.is_empty(), "remove the stale entries: {stale:#?}");
 }
