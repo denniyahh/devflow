@@ -51,6 +51,10 @@ A `blocking-human` question always goes to you, whatever the thresholds.
 `devflow start --no-auto-answer` (or `devflow resume --no-auto-answer`) turns
 it off for one run.
 
+Setting `threshold` or `pre_check_threshold` fixes that value: an approved
+calibration no longer changes it. Leaving them unset lets approved calibrations
+change them (see [Calibration](../../OPERATIONS.md#calibration)).
+
 Auto-answer fails safe. A threshold that is not a number in [0, 1], a `model`
 that is not a non-empty string, or an `exclude_label_phases` entry that is not a
 phase id makes auto-answer escalate every question; an `enabled` that is not
