@@ -1242,6 +1242,48 @@ mod tests {
         assert_eq!(json["escalated"], serde_json::json!([]), "{json}");
     }
 
+    fn skipped(ts: u64, question_id: &str, reason: &str, rules: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "v": 1, "ts": ts, "phase": 53, "event": events::STANDING_ANSWER_SKIPPED,
+            "stage": "code", "question_id": question_id, "reason": reason, "rules": rules,
+        })
+    }
+
+    #[test]
+    fn a_standing_answer_skip_is_a_history_row() {
+        let rendered = render_events(&[
+            asked(10, "q-1", "Research before planning?"),
+            skipped(11, "q-1", "conflict", &["a", "b"]),
+            skipped(12, "q-1", "recommendation_differs", &["research-first"]),
+        ]);
+        assert!(
+            rendered.contains("  standing answer skipped for q-1: conflict (a, b)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "  standing answer skipped for q-1: recommendation_differs (research-first)"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_rule_answer_is_a_history_row() {
+        let mut rule_answer = answered(11, "q-1", serde_json::json!({"option_id": "research"}));
+        rule_answer["policy"] = serde_json::json!(events::ANSWERING_POLICY_STANDING_ANSWER);
+        rule_answer["answered_by"] = serde_json::json!("rule:research-first");
+        rule_answer.as_object_mut().unwrap().remove("gate_id");
+
+        let rendered = render_events(&[asked(10, "q-1", "Research before planning?"), rule_answer]);
+        assert!(
+            rendered.contains(
+                "  answer q-1: option research by rule:research-first via standing_answer"
+            ),
+            "{rendered}"
+        );
+    }
+
     /// The question ids of the ledger JSON's `section`, empty when it has none.
     fn section_ids<'a>(json: &'a serde_json::Value, section: &str) -> Vec<&'a str> {
         json[section]
