@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
-status: executing
-stopped_at: Completed 54.4-18-PLAN.md
-last_updated: "2026-12-04T20:37:52.826Z"
+status: verifying
+stopped_at: Completed 54.4-19-PLAN.md
+last_updated: "2026-12-04T21:11:32.344Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: 71ce7094affb0d68db0d1c00d87d7fb21e79df0f
+state_head: 08c2669464dfad8d1fa19c077d77efe824d3aecb
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 167
-  completed_plans: 166
+  completed_plans: 167
   percent: 8
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
 Plan: 19 of 19
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
 
@@ -1190,6 +1190,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: A proposal write waits at most 5 s for the calibration lock, then skips; the next label retries it; calibration approve keeps blocking (WR-02)
 - [Phase 54.4]: A proposal write or approval is refused when the thresholds in force cannot be resolved again under the calibration lock (skip reason, another model, Unavailable source) (DR-3)
 - [Phase 54.4]: approve refuses a proposal outside its floors via calibration::outside_floors, the check config uses to ignore one (DR-9)
+- [Phase 54.4]: A damaged calibration history (any unreadable line) clears the free keys, shows as history unreadable in status, and stops approve (WR-01)
+- [Phase 54.4]: approve exits non-zero with 'was recorded, but ... is not in force' when the calibration epoch changed during the append (DR-10)
 
 ## Roadmap Evolution
 
@@ -1465,11 +1467,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P16 | 22min | 2 tasks | 1 files |
 | Phase 54.4 P17 | 38min | 3 tasks | 3 files |
 | Phase 54.4 P18 | 28min | 3 tasks | 4 files |
+| Phase 54.4 P19 | 31min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-04T20:37:47.195Z
-**Stopped at:** Completed 54.4-18-PLAN.md
+**Last session:** 2026-12-04T21:11:27.918Z
+**Stopped at:** Completed 54.4-19-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
