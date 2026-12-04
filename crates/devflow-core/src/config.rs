@@ -1049,6 +1049,10 @@ fn standing_answers_in(file: &DevflowToml, err: &mut dyn std::io::Write) -> Vec<
             return Vec::new();
         }
     };
+    let names: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(toml::Value::as_str))
+        .collect();
     let rules: Vec<StandingAnswer> = entries
         .iter()
         .enumerate()
@@ -1061,7 +1065,7 @@ fn standing_answers_in(file: &DevflowToml, err: &mut dyn std::io::Write) -> Vec<
             }
         })
         .collect();
-    without_duplicate_names(rules, err)
+    without_duplicate_names(rules, &names, err)
 }
 
 /// The keys a `[[standing_answer]]` entry may carry.
@@ -1102,13 +1106,16 @@ fn standing_answer_from(entry: &toml::Value) -> Result<StandingAnswer, String> {
     })
 }
 
-/// `rules` less every rule whose name another also has, warning once per
-/// duplicated name.
+/// `rules` less every rule whose name occurs more than once in `names`, the
+/// `name` of every entry, valid or not, warning once per duplicated name.
+/// Counting over every entry means an invalid twin cannot leave its valid
+/// twin answering (D-10).
 fn without_duplicate_names(
     rules: Vec<StandingAnswer>,
+    names: &[&str],
     err: &mut dyn std::io::Write,
 ) -> Vec<StandingAnswer> {
-    let count = |name: &str| rules.iter().filter(|rule| rule.name == name).count();
+    let count = |name: &str| names.iter().filter(|other| **other == name).count();
     let mut warned: Vec<&str> = Vec::new();
     for rule in &rules {
         if count(&rule.name) > 1 && !warned.contains(&rule.name.as_str()) {
