@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Completed 54.4-09-PLAN.md
-last_updated: "2026-12-04T13:47:27.898Z"
+stopped_at: Completed 54.4-13-PLAN.md
+last_updated: "2026-12-04T14:17:09.376Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: ae70f8943e75b4cedc2e374fd71c9ae70797518e
+state_head: 1ae58b3987c3e0cec699ebc1fbc5569bc0915521
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 158
+  completed_plans: 159
   percent: 8
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
-Plan: 11 of 13
+Plan: 12 of 13
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
@@ -1175,6 +1175,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-12: escalate-all proposals keep bounded_by computed from the rule's own values
 - [Phase 54.4]: 54.4-09: calibration warnings print as 'warning: <message>' (about .devflow/calibration.jsonl), not under the devflow.toml prefix
 - [Phase 54.4]: 54.4-09: under shadow scoring only the NoThreshold pre_decide skip is lifted; single-option and blocking-human questions still skip Jev
+- [Phase 54.4]: 54.4-13: status prints thresholds and calibration lines once per call in the project-level block; calibration_line order is errors, pending, since latest proposal, assess
+- [Phase 54.4]: 54.4-13: a ledger override triggers record_if_due only after its event is appended (D-15)
 
 ## Roadmap Evolution
 
@@ -1442,11 +1444,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P08 | 18min | 3 tasks | 4 files |
 | Phase 54.4 P12 | 16min | 3 tasks | 2 files |
 | Phase 54.4 P09 | 31min | 3 tasks | 5 files |
+| Phase 54.4 P13 | 29min | 3 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-04T13:47:24.130Z
-**Stopped at:** Completed 54.4-09-PLAN.md
+**Last session:** 2026-12-04T14:17:05.346Z
+**Stopped at:** Completed 54.4-13-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
