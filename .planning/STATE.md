@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
-status: executing
-stopped_at: Completed 54.4-10-PLAN.md
-last_updated: "2026-12-04T14:41:29.786Z"
+status: verifying
+stopped_at: Completed 54.4-11-PLAN.md
+last_updated: "2026-12-04T15:21:52.875Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 execution started
-state_head: d80f01dc7ec1a417e6744ef8c07e4c8b8492c37d
+state_head: 9c3ac7f303e67c6101b90eaa7cd0a1256336be6f
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 160
+  completed_plans: 161
   percent: 8
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 
 Phase: 54.4 (Continual Jev calibration) — EXECUTING
 Plan: 13 of 13
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-04 — Phase 54.4 execution started
 
 
@@ -1180,6 +1180,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: 54.4-10: calibration approve checks model and measured-with keys with the pre-lock config; only the cap check re-resolves thresholds in force inside the lock
 - [Phase 54.4]: 54.4-10: with neither a pending nor an approved proposal for the model, approval refuses with 'is not pending' instead of unwrapping
 - [Phase 54.4]: 54.4-10: one explicit key appends '. devflow.toml sets <key>, which still wins', naming the key as in devflow.toml
+- [Phase 54.4]: 54.4-11: an unmeasured model (any model other than DEFAULT_MODEL) gets no default thresholds; every question escalates with reason unmeasured_model while Jev scores it
+- [Phase 54.4]: 54.4-11: a model change starts a calibration epoch after the last question another model scored; window, proposals and approvals are epoch-scoped and approve refuses an earlier epoch's proposal under the lock
 
 ## Roadmap Evolution
 
@@ -1449,11 +1451,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P09 | 31min | 3 tasks | 5 files |
 | Phase 54.4 P13 | 29min | 3 tasks | 2 files |
 | Phase 54.4 P10 | 23min | 3 tasks | 10 files |
+| Phase 54.4 P11 | 37min | 3 tasks | 7 files |
 
 ## Session
 
-**Last session:** 2026-12-04T14:41:26.179Z
-**Stopped at:** Completed 54.4-10-PLAN.md
+**Last session:** 2026-12-04T15:21:47.873Z
+**Stopped at:** Completed 54.4-11-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
