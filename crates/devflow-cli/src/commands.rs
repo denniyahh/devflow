@@ -6447,7 +6447,10 @@ fn approvable_proposal(
             "proposal {proposal_id} is already approved; nothing was written"
         ));
     }
-    match (calibration::pending(&history, &config.model, None), approved) {
+    match (
+        calibration::pending(&history, &config.model, None),
+        approved,
+    ) {
         (Some(pending), _) if pending.proposal_id == proposal_id => {}
         (Some(latest), _) => {
             return refused(format!(
@@ -21284,5 +21287,141 @@ mod tests {
         let (result, calls) = approve_recording(control.path(), LATER_ID, "op");
         result.unwrap_or_else(|error| panic!("control: refused: {error}"));
         assert_eq!(calls.len(), 1, "{calls:?}");
+    }
+
+    // --- Calibration across a model change (#386, R1-C2) ---
+
+    /// A model the code defaults were not measured for.
+    const OTHER_MODEL: &str = "jev-1.15.0";
+
+    /// Append one `question_asked` scored by [`OTHER_MODEL`], never
+    /// answered, after `root`'s existing events.
+    fn write_other_model_question(root: &Path) {
+        let path = devflow_core::events::events_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        let start = text.lines().count();
+        let qid = format!("{:016x}", 0x0e1d_0000 + start);
+        let asked = serde_json::json!({
+            "v": 1, "ts": 1_000 + 10 * start as u64, "phase": 54,
+            "event": "question_asked", "stage": "plan", "question_id": qid,
+            "gate_id": format!("g-{qid}"), "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "Thirty seconds"},
+                        {"id": "b", "label": "Sixty seconds"}],
+            "context": null, "recommended": "a", "run_started_at": "100",
+            "auto_answer": {
+                "outcome": "escalated", "reason": "unmeasured_model",
+                "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
+                "model": OTHER_MODEL,
+            },
+        });
+        text.push_str(&format!("{asked}\n"));
+        std::fs::write(&path, text).unwrap();
+    }
+
+    #[test]
+    fn calibration_approve_refuses_a_proposal_from_before_the_model_changed() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        write_other_model_question(dir.path());
+        let error = approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "was made before the model last changed",
+        );
+        assert!(!error.contains("jev-"), "{error}");
+    }
+
+    #[test]
+    fn calibration_approve_refuses_an_unreadable_event_log() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        approval_refused(
+            dir.path(),
+            CALIBRATION_ID,
+            "could not read .devflow/events.jsonl",
+        );
+    }
+
+    #[test]
+    fn status_says_an_unmeasured_model_has_no_thresholds() {
+        let dir = calibration_project(&format!("model = \"{OTHER_MODEL}\""));
+        let config = config::auto_answer_config(dir.path());
+        assert_eq!(
+            config.shadow_scoring,
+            Some(devflow_core::auto_answer::EscalateReason::UnmeasuredModel)
+        );
+        let (auto, thresholds, _) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: option not measured for this model, pre-check not \
+             measured for this model"
+        );
+        assert_eq!(
+            auto,
+            "  auto-answer: on (Jev), escalating every question and scoring each for calibration"
+        );
+        assert!(!thresholds.contains("jev-"), "{thresholds}");
+        assert!(!auto.contains("jev-"), "{auto}");
+    }
+
+    #[test]
+    fn status_names_an_unreadable_event_log_as_the_reason() {
+        let dir = calibration_project("");
+        std::fs::create_dir_all(devflow_core::events::events_path(dir.path())).unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(dir.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: none in force (the event log is unreadable)"
+        );
+        assert!(
+            calibration.starts_with("  calibration: event log unreadable ("),
+            "{calibration}"
+        );
+
+        let readable = calibration_project("");
+        let log = devflow_core::events::events_path(readable.path());
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let (_, thresholds, calibration) = calibration_status_of(readable.path());
+        assert_eq!(
+            thresholds,
+            "  auto-answer thresholds: option from default, pre-check from default"
+        );
+        assert_eq!(calibration, "  calibration: 0 of 20 labels");
+    }
+
+    /// A → B → A: 25 labels, one question scored by another model, then 5
+    /// labels, with proposal P (epoch null, at 20 labels) approved. The
+    /// current epoch holds 5 labels and no proposal; P is of an earlier one.
+    #[test]
+    fn status_counts_since_a_proposal_of_the_current_epoch_only() {
+        let history = [
+            proposal_json(
+                CALIBRATION_ID,
+                20,
+                20,
+                Some(((0.92, 20, 20), (0.37, 20, 20))),
+            ),
+            approval_json(CALIBRATION_ID),
+        ];
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &history);
+        write_seeds(dir.path(), &default_seeds(25));
+        write_other_model_question(dir.path());
+        write_seeds(dir.path(), &default_seeds(5));
+        let line = calibration_line_of(dir.path());
+        assert_eq!(line, "  calibration: 5 of 20 labels");
+        assert!(!line.contains("since proposal"), "{line}");
+
+        // One epoch, 30 labels: P is current and the count runs from it.
+        let one_epoch = calibration_project("");
+        write_calibration_history(one_epoch.path(), &history);
+        write_seeds(one_epoch.path(), &default_seeds(30));
+        assert_eq!(
+            calibration_line_of(one_epoch.path()),
+            format!("  calibration: 10 of 20 new labels since proposal {CALIBRATION_ID}")
+        );
     }
 }

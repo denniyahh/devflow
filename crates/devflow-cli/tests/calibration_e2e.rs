@@ -148,7 +148,12 @@ fn append_events(root: &Path, events: &[Value]) {
 /// `DEFAULT_MODEL` at accept 0.99 / top 0.99 for `a`, each answered `a` by
 /// the operator.
 fn seed_labels(root: &Path, count: usize) {
-    let events: Vec<Value> = (0..count)
+    seed_labels_by(root, DEFAULT_MODEL, 0, count);
+}
+
+/// [`seed_labels`] scored by `model`, numbered from `first`.
+fn seed_labels_by(root: &Path, model: &str, first: usize, count: usize) {
+    let events: Vec<Value> = (first..first + count)
         .flat_map(|n| {
             let qid = format!("{:016x}", 0x00ca_1b00 + n);
             let ts = 1_000 + 10 * n as u64;
@@ -163,7 +168,7 @@ fn seed_labels(root: &Path, count: usize) {
                     "auto_answer": {
                         "outcome": "escalated", "reason": "top_probability_below_threshold",
                         "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
-                        "model": DEFAULT_MODEL,
+                        "model": model,
                     },
                 }),
                 json!({
@@ -808,4 +813,37 @@ fn the_measured_model_keeps_its_defaults() {
     assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
     assert!(!fixture.gate_path().exists(), "a gate file was written");
     assert_eq!(fake.request_count(), 1);
+}
+
+/// `devflow status` in a project with 25 labels scored by `DEFAULT_MODEL`,
+/// then 2 scored by `jev-1.15.0`, whose devflow.toml sets `model_key`.
+fn status_after_a_model_change(model_key: &str) -> String {
+    let home = common::HermeticHome::new();
+    let root = tempfile::tempdir().expect("create the project root");
+    std::fs::write(
+        root.path().join("devflow.toml"),
+        format!("[auto_answer]\nenabled = true\naudit_rate = 0\n{model_key}\n"),
+    )
+    .expect("write devflow.toml");
+    seed_labels(root.path(), 25);
+    seed_labels_by(root.path(), UNMEASURED_MODEL, 25, 2);
+    status_stdout(&home, root.path())
+}
+
+#[test]
+fn after_a_model_change_status_counts_only_the_new_models_labels() {
+    let new_model = status_after_a_model_change(&format!("model = \"{UNMEASURED_MODEL}\""));
+    assert_eq!(
+        count_lines(&new_model, "  calibration: 2 of 20 labels"),
+        1,
+        "{new_model}"
+    );
+
+    // Back on the default model, the other model's questions end its epoch.
+    let old_model = status_after_a_model_change("");
+    assert_eq!(
+        count_lines(&old_model, "  calibration: 0 of 20 labels"),
+        1,
+        "{old_model}"
+    );
 }
