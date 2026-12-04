@@ -652,3 +652,58 @@ fn the_operator_overrides_a_rule_answer_from_the_ledger() {
         }
     );
 }
+
+/// How long the FIFO writer waits after closing, so the reader it served
+/// reaches end of file before the next open can join the same pipe.
+const FIFO_READER_DRAIN: Duration = Duration::from_millis(250);
+
+/// Make `path` a FIFO whose first opener reads `first` and every later
+/// opener reads `later`, served by a detached writer thread.
+fn serve_two_files(path: &std::path::Path, first: String, later: String) {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path without NUL");
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the
+    // call, and mkfifo reads nothing else.
+    let status = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(status, 0, "mkfifo {}", path.display());
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let mut text = first;
+        // Opening for writing blocks until a reader opens the FIFO; an open
+        // that fails means the fixture is gone.
+        while let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&path) {
+            if writer.write_all(text.as_bytes()).is_err() {
+                return;
+            }
+            drop(writer);
+            text.clone_from(&later);
+            std::thread::sleep(FIFO_READER_DRAIN);
+        }
+    });
+}
+
+#[test]
+fn one_question_takes_its_rules_and_auto_answer_from_one_read_of_devflow_toml() {
+    let fixture = AskFixture::new(Stage::Code);
+    // Each file on its own sends the question to a gate: the first has no
+    // rule and auto-answer off, the second's research-first rule sends a
+    // `skip` recommendation to the operator. Only the first file's rules
+    // paired with the second file's auto-answer let Jev answer it.
+    serve_two_files(
+        &fixture.root().join("devflow.toml"),
+        "[auto_answer]\nenabled = false\n".to_string(),
+        format!("{AUTO_ANSWER_ON}\n{RESEARCH_FIRST}"),
+    );
+    let fake = jev_deciding("skip");
+    let mut client = client_with_jev(&fixture, &fake);
+
+    ask_research(&mut client, CALL_ID, Some("skip"));
+
+    fixture.wait_for_gate_id();
+    assert_eq!(fake.request_count(), 0, "Jev was asked");
+    assert!(
+        fixture.events_named("question_answered").is_empty(),
+        "the question was answered"
+    );
+}
