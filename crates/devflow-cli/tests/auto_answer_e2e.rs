@@ -319,6 +319,69 @@ fn with_auditing_off_the_same_question_is_decided_and_its_draw_recorded() {
     audit_draw_of(&auto_answer);
 }
 
+#[test]
+fn a_blocking_human_question_is_never_audited() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml {
+        audit_rate: 1.0,
+        ..AutoAnswerToml::at(0.0)
+    });
+    let fake = FakeJev::serve(vec![scoring_a(1.0)]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    ask(
+        &mut client,
+        CALL_ID,
+        "blocking-human",
+        "May I delete the release tag?",
+    );
+
+    let auto_answer = gated_auto_answer(&fixture);
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "blocking_human", "{auto_answer}");
+    assert!(
+        auto_answer.get("audit_draw").is_none(),
+        "a blocking-human question was drawn: {auto_answer}"
+    );
+    assert_eq!(fake.request_count(), 0, "Jev was asked");
+}
+
+/// The research-first standing answer, as the repository's devflow.toml
+/// carries it.
+const RESEARCH_FIRST: &str = "[[standing_answer]]\nname = \"research-first\"\n\
+     question_prefix = \"Research before planning\"\nrecommended = \"research\"\n";
+
+#[test]
+fn a_rule_answered_question_is_never_audited() {
+    let toml = AutoAnswerToml {
+        audit_rate: 1.0,
+        ..AutoAnswerToml::at(0.5)
+    };
+    let fixture = AskFixture::new(Stage::Code);
+    std::fs::write(
+        fixture.root().join("devflow.toml"),
+        format!("{}\n{RESEARCH_FIRST}", toml.text()),
+    )
+    .expect("write the fixture's devflow.toml");
+    let fake = FakeJev::serve(vec![scoring_a(0.99)]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    client.request(
+        CALL_ID,
+        "tools/call",
+        json!({ "name": "devflow_ask", "arguments": {
+            "question": "Research before planning? This phase has no research yet.",
+            "options": [
+                { "id": "research", "label": "research" },
+                { "id": "skip", "label": "skip" },
+            ],
+            "kind": "decision",
+            "recommended": "research" } }),
+    );
+
+    let answer = answered(&client, CALL_ID);
+    assert_eq!(answer["answered_by"], "rule:research-first", "{answer}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+    assert_eq!(fake.request_count(), 0, "Jev was asked");
+}
+
 /// Wait until the fixture's log holds `count` `question_asked` lines, and
 /// return them.
 fn wait_for_questions_asked(fixture: &AskFixture, count: usize) -> Vec<Value> {

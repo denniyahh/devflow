@@ -744,6 +744,48 @@ mod tests {
         }
     }
 
+    /// A decided outcome for option `a`.
+    fn decided() -> AutoAnswerOutcome {
+        AutoAnswerOutcome::Decided {
+            option_id: "a".to_string(),
+            scores: scores(0.99, 0.99),
+        }
+    }
+
+    fn is_audited(outcome: &AutoAnswerOutcome) -> bool {
+        matches!(outcome, AutoAnswerOutcome::Audited { .. })
+    }
+
+    #[test]
+    fn a_draw_equal_to_the_rate_is_not_audited() {
+        assert_eq!(apply_audit(decided(), 0.1, 0.1), decided());
+        assert!(is_audited(&apply_audit(decided(), 0.0999, 0.1)));
+    }
+
+    #[test]
+    fn the_largest_draw_is_below_one() {
+        let largest = audit_draw_from(u64::MAX);
+        assert_eq!(largest, 1.0 - 2f64.powi(-53));
+        assert!(is_audited(&apply_audit(decided(), largest, 1.0)));
+        assert_eq!(audit_draw_from(0), 0.0);
+        assert_eq!(apply_audit(decided(), 0.0, 0.0), decided());
+    }
+
+    #[test]
+    fn only_a_decided_outcome_is_audited() {
+        let escalated = AutoAnswerOutcome::Escalated {
+            reason: EscalateReason::TopProbabilityBelowThreshold,
+            scores: Some(scores(0.99, 0.5)),
+        };
+        let fallback = AutoAnswerOutcome::Fallback {
+            reason: FallbackReason::ModelMismatch,
+            detail: "another model".to_string(),
+        };
+        for outcome in [escalated, fallback] {
+            assert_eq!(apply_audit(outcome.clone(), 0.0, 1.0), outcome);
+        }
+    }
+
     fn scores(accept: f64, top_probability: f64) -> JevScores {
         JevScores {
             accept,

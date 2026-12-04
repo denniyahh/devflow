@@ -1748,6 +1748,20 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[test]
+    fn about_a_tenth_of_draws_fall_below_the_default_rate() {
+        const DRAWS: usize = 2000;
+        let below = (0..DRAWS)
+            .map(|index| audit_draw(&format!("question-{index}")))
+            .inspect(|draw| assert!((0.0..1.0).contains(draw), "draw {draw}"))
+            .filter(|draw| *draw < auto_answer::DEFAULT_AUDIT_RATE)
+            .count();
+        assert!(
+            (140..=260).contains(&below),
+            "{below} of {DRAWS} draws below the default rate"
+        );
+    }
+
     /// How long a test waits for a reply that should come.
     const REPLY_WAIT: Duration = Duration::from_secs(5);
 
