@@ -210,9 +210,10 @@ pub(crate) fn event_label<'a>(
     }
 }
 
-/// Pair each `question_asked` with its first answer and its last operator
+/// Pair each question's ask with its first answer and its last operator
 /// override by `question_id`, keeping operator labels outside
-/// `exclude_phases`. As in the ledger, only a question's first
+/// `exclude_phases`. As in the ledger, a question asked twice is mined once:
+/// its last `question_asked` is kept, in the place of its first. As in the ledger, only a question's first
 /// `question_answered` or `question_closed` counts: a question first closed
 /// is unanswered, whatever answer follows.
 /// Returns the phases holding an operator-answered `discuss` question: their
@@ -226,6 +227,7 @@ fn mine_events(
     let (log, unreadable) = read_events(project_root);
     report.excluded.unreadable_event_lines += unreadable;
     let mut asked: Vec<&Value> = Vec::new();
+    let mut asked_at: HashMap<&str, usize> = HashMap::new();
     let mut resolutions: HashMap<&str, &Value> = HashMap::new();
     let mut overrides: HashMap<&str, &Value> = HashMap::new();
     for event in &log {
@@ -233,7 +235,13 @@ fn mine_events(
             continue;
         };
         match event.get("event").and_then(Value::as_str) {
-            Some(events::QUESTION_ASKED) => asked.push(event),
+            Some(events::QUESTION_ASKED) => match asked_at.get(qid) {
+                Some(&first) => asked[first] = event,
+                None => {
+                    asked_at.insert(qid, asked.len());
+                    asked.push(event);
+                }
+            },
             Some(events::QUESTION_ANSWERED | events::QUESTION_CLOSED) => {
                 resolutions.entry(qid).or_insert(event);
             }
