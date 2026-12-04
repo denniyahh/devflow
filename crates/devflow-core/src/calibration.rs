@@ -9,14 +9,18 @@
 //! qualifying pair is proposed, and with none qualifying escalate-all is
 //! proposed.
 
+use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::auto_answer::AutoAnswerConfig;
-use crate::corpus::ScoredEntry;
-use crate::workflow;
+use crate::auto_answer::{AutoAnswerConfig, JevScores};
+use crate::corpus::{self, EventLabel, ScoredEntry, ThresholdChoice};
+use crate::phase_id::PhaseId;
+use crate::{events, liveness, workflow};
 
 /// The labels a proposal is computed on: the newest 200 (D-15). The rule
 /// needs [`crate::corpus::MIN_ANSWERED`] answered questions per threshold,
@@ -47,85 +51,546 @@ pub fn calibration_lock_path(project_root: &Path) -> PathBuf {
     workflow::devflow_dir(project_root).join(CALIBRATION_LOCK_FILE)
 }
 
-/// The operator's labels the rule runs on.
+/// Take the calibration lock, an exclusive `flock` on
+/// `.devflow/.calibration.lock`, run `f` while it is held, and release it.
+/// Every read-check-append of `.devflow/calibration.jsonl` runs inside it
+/// (proposals here, approvals in Plan 10), so two writers cannot both pass a
+/// check the other's line would fail. A `flock` belongs to an open file
+/// description, so two threads that each open the file exclude each other.
+pub fn with_calibration_lock<T>(project_root: &Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    workflow::ensure_devflow_dir(&workflow::devflow_dir(project_root))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(calibration_lock_path(project_root))?;
+    // `flock` returns EINTR when a signal handler without SA_RESTART runs.
+    loop {
+        match file.lock() {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let result = f();
+    // Closing the file is the release.
+    drop(file);
+    Ok(result)
+}
+
+/// The operator's labels the rule runs on (D-13, D-14, D-15).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Window {
-    /// The model whose scores the labels carry.
+    /// The model whose scores the labels carry: the configured one.
     pub model: String,
     /// Every label for the model, before the window keeps the newest.
     pub labels_total: usize,
     /// The newest [`WINDOW_LABELS`] labels, oldest first.
     pub labels: Vec<ScoredEntry>,
-    /// `"{ts}:{question_id}"` of the newest label, if any.
+    /// `"{ts}:{question_id}"` of the newest label, if any: what a proposal
+    /// records so a second writer of the same window is refused.
     pub last_label: Option<String>,
 }
 
-/// A threshold proposal (RED scaffolding).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct Proposal {
-    /// The proposal's id.
-    pub proposal_id: String,
-    /// The model.
-    pub model: String,
-    /// Labels for the model.
-    pub labels_total: usize,
-    /// Labels in the window.
-    pub window_labels: usize,
-    /// The window's newest label.
-    pub last_label: String,
-}
-
-/// Build the window (RED scaffolding).
-pub fn window(_project_root: &Path, config: &AutoAnswerConfig) -> std::io::Result<Window> {
-    Ok(Window {
-        model: config.model.clone(),
-        labels_total: 0,
-        labels: Vec::new(),
-        last_label: None,
+/// Jev's scores in a `question_asked` event's auto-answer object, when they
+/// are complete and came from `model`.
+fn jev_scores(question: &Value, model: &str) -> Option<JevScores> {
+    let object = events::auto_answer_object(question)?;
+    let scored_by = object.get("model")?.as_str()?;
+    if scored_by != model {
+        return None;
+    }
+    Some(JevScores {
+        accept: object.get("pre_check")?.as_f64()?,
+        top_option: object.get("top_option")?.as_str()?.to_string(),
+        top_probability: object.get("top_probability")?.as_f64()?,
+        model: scored_by.to_string(),
     })
 }
 
-/// Prepare a proposal (RED scaffolding).
+/// A question's events as the window pairs them: its last `question_asked`
+/// scored by the model, its first answer or close, its last operator
+/// override, with each event's position in the sorted log.
+#[derive(Default)]
+struct QuestionEvents<'a> {
+    asked: Option<(&'a Value, JevScores)>,
+    resolution: Option<(usize, &'a Value)>,
+    operator_override: Option<(usize, &'a Value)>,
+}
+
+/// The project's window for `config.model`: for each question id, the last
+/// `question_asked` the model scored, labelled by the operator's first
+/// answer or last override (Phase 54 D-18, as the corpus miner pairs them).
+/// Rule, auto, agent and unknown answers, closed questions, unscored
+/// questions, other models' scores and `exclude_label_phases` give no label.
+/// Labels are ordered by the labelling event's place in the log (the
+/// override's for an overridden question), ties in log order.
+pub fn window(project_root: &Path, config: &AutoAnswerConfig) -> std::io::Result<Window> {
+    let (log, _unreadable) = corpus::read_events(project_root);
+    let mut questions: HashMap<&str, QuestionEvents> = HashMap::new();
+    for (position, event) in log.iter().enumerate() {
+        let Some(qid) = event.get("question_id").and_then(Value::as_str) else {
+            continue;
+        };
+        match event.get("event").and_then(Value::as_str) {
+            Some(events::QUESTION_ASKED) => {
+                if let Some(scores) = jev_scores(event, &config.model) {
+                    questions.entry(qid).or_default().asked = Some((event, scores));
+                }
+            }
+            Some(events::QUESTION_ANSWERED | events::QUESTION_CLOSED) => {
+                let resolution = &mut questions.entry(qid).or_default().resolution;
+                resolution.get_or_insert((position, event));
+            }
+            Some(events::QUESTION_OVERRIDDEN)
+                if corpus::is_operator(event.get("overridden_by")) =>
+            {
+                questions.entry(qid).or_default().operator_override = Some((position, event));
+            }
+            _ => {}
+        }
+    }
+    let mut labelled: Vec<(usize, String, ScoredEntry)> = questions
+        .into_iter()
+        .filter_map(|(qid, events)| label(qid, &events, config))
+        .collect();
+    labelled.sort_by_key(|(position, _, _)| *position);
+    let labels_total = labelled.len();
+    let last_label = labelled.last().map(|(_, last, _)| last.clone());
+    let labels = labelled
+        .into_iter()
+        .skip(labels_total.saturating_sub(WINDOW_LABELS))
+        .map(|(_, _, entry)| entry)
+        .collect();
+    Ok(Window {
+        model: config.model.clone(),
+        labels_total,
+        labels,
+        last_label,
+    })
+}
+
+/// One question's label: the labelling event's log position, its
+/// `"{ts}:{question_id}"`, and the scored entry; `None` when it is no label.
+fn label(
+    qid: &str,
+    events: &QuestionEvents,
+    config: &AutoAnswerConfig,
+) -> Option<(usize, String, ScoredEntry)> {
+    let (question, scores) = events.asked.as_ref()?;
+    let phase = PhaseId::from_json(question.get("phase"));
+    if phase.is_some_and(|phase| config.exclude_label_phases.contains(&phase)) {
+        return None;
+    }
+    let answer = events.resolution.filter(|(_, resolution)| {
+        resolution.get("event").and_then(Value::as_str) == Some(events::QUESTION_ANSWERED)
+    });
+    let overridden = events.operator_override;
+    let EventLabel::Operator(answer_value) =
+        corpus::event_label(answer.map(|(_, a)| a), overridden.map(|(_, o)| o))
+    else {
+        return None;
+    };
+    let (position, labelling) = overridden.or(answer)?;
+    let entry = corpus::precedent_answer(answer_value)
+        .and_then(|answer| corpus::event_entry(question, qid, "", answer))?;
+    let ts = labelling.get("ts").and_then(Value::as_u64).unwrap_or(0);
+    let scored = ScoredEntry::scored(&entry, Vec::new(), scores, None);
+    Some((position, format!("{ts}:{qid}"), scored))
+}
+
+/// The thresholds in force when a proposal is made: what Plan 12's
+/// guardrails count from. Plan 09 extends it with the `devflow.toml` keys.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct InForce {
+    /// The option threshold.
+    pub threshold: Option<f64>,
+    /// The pre-check threshold.
+    pub pre_check_threshold: Option<f64>,
+}
+
+impl InForce {
+    /// The configuration's two thresholds.
+    pub fn of(config: &AutoAnswerConfig) -> InForce {
+        InForce {
+            threshold: config.threshold,
+            pre_check_threshold: config.pre_check_threshold,
+        }
+    }
+}
+
+/// What a proposal proposes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum ProposedThresholds {
+    /// Both thresholds (OQ1 outcome b).
+    Thresholds {
+        /// The pre-check threshold.
+        pre_check: f64,
+        /// The option threshold.
+        option: f64,
+    },
+    /// Escalate every question (OQ1 outcome c).
+    EscalateAll,
+}
+
+/// A proposal's outcome, as recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProposalOutcome {
+    /// Both thresholds qualify; they are proposed.
+    Thresholds,
+    /// The window has enough labels and no pair qualifies.
+    EscalateAll,
+}
+
+/// What the rule chose for one threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RuleChoiceKind {
+    /// A threshold qualified.
+    Chosen,
+    /// No observed score qualified.
+    NoneQualifies,
+    /// Not computed, because the pre-check found no threshold.
+    NotComputed,
+}
+
+/// The rule's own choice for one threshold, with its integer counts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RuleChoice {
+    /// What the rule found.
+    pub choice: RuleChoiceKind,
+    /// The chosen threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    /// Labels whose score reaches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<usize>,
+    /// Of those, the labels that agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreeing: Option<usize>,
+}
+
+impl From<ThresholdChoice> for RuleChoice {
+    fn from(choice: ThresholdChoice) -> Self {
+        let (kind, counts) = match choice {
+            ThresholdChoice::Chosen {
+                threshold,
+                answered,
+                agreeing,
+            } => (
+                RuleChoiceKind::Chosen,
+                Some((threshold, answered, agreeing)),
+            ),
+            ThresholdChoice::NoneQualifies => (RuleChoiceKind::NoneQualifies, None),
+            ThresholdChoice::NotComputed => (RuleChoiceKind::NotComputed, None),
+        };
+        RuleChoice {
+            choice: kind,
+            threshold: counts.map(|(threshold, _, _)| threshold),
+            answered: counts.map(|(_, answered, _)| answered),
+            agreeing: counts.map(|(_, _, agreeing)| agreeing),
+        }
+    }
+}
+
+/// The counts at a proposed threshold (R1-C3).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ThresholdCounts {
+    /// The proposed threshold.
+    pub threshold: f64,
+    /// Labels whose score reaches it.
+    pub answered: usize,
+    /// Of those, the labels that agree.
+    pub agreeing: usize,
+}
+
+impl ThresholdCounts {
+    fn of(choice: ThresholdChoice) -> Option<Self> {
+        match choice {
+            ThresholdChoice::Chosen {
+                threshold,
+                answered,
+                agreeing,
+            } => Some(ThresholdCounts {
+                threshold,
+                answered,
+                agreeing,
+            }),
+            ThresholdChoice::NoneQualifies | ThresholdChoice::NotComputed => None,
+        }
+    }
+}
+
+/// A threshold proposal: one `record: "proposal"` line of
+/// `.devflow/calibration.jsonl`. It holds ids, the model, counts and
+/// thresholds, never the text of a question (D-16).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Proposal {
+    /// 16 lowercase hex digits.
+    pub proposal_id: String,
+    /// Unix seconds when it was made.
+    pub ts: u64,
+    /// The model whose scores the window carried.
+    pub model: String,
+    /// Every label for the model when it was made.
+    pub labels_total: usize,
+    /// The labels the rule ran on.
+    pub window_labels: usize,
+    /// `"{ts}:{question_id}"` of the window's newest label.
+    pub last_label: String,
+    /// What it proposes.
+    pub outcome: ProposalOutcome,
+    /// The proposed pre-check threshold; null for escalate-all.
+    pub pre_check_threshold: Option<f64>,
+    /// The proposed option threshold; null for escalate-all.
+    pub threshold: Option<f64>,
+    /// The rule's own pre-check choice.
+    pub rule_pre_check: RuleChoice,
+    /// The rule's own option choice.
+    pub rule_option: RuleChoice,
+    /// The counts at the proposed pre-check threshold; null for escalate-all.
+    pub proposed_pre_check: Option<ThresholdCounts>,
+    /// The counts at the proposed option threshold; null for escalate-all.
+    pub proposed_option: Option<ThresholdCounts>,
+    /// The guardrails that bounded the rule's pair (Plan 12); empty here.
+    pub bounded_by: Vec<String>,
+    /// The option threshold in force when it was made.
+    pub in_force_threshold: Option<f64>,
+    /// The pre-check threshold in force when it was made.
+    pub in_force_pre_check_threshold: Option<f64>,
+}
+
+impl Proposal {
+    /// What it proposes. A `thresholds` outcome missing a value (never
+    /// written, and refused on read) reads as escalate-all, the safe side.
+    pub fn proposed(&self) -> ProposedThresholds {
+        match (self.outcome, self.pre_check_threshold, self.threshold) {
+            (ProposalOutcome::Thresholds, Some(pre_check), Some(option)) => {
+                ProposedThresholds::Thresholds { pre_check, option }
+            }
+            _ => ProposedThresholds::EscalateAll,
+        }
+    }
+}
+
+/// What the rule makes of a window.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "made once per window and consumed at once, never stored in bulk"
+)]
+pub enum Assessment {
+    /// Under [`TRIGGER_LABELS`] labels: no proposal (OQ1 outcome a).
+    TooFewLabels {
+        /// The window's labels.
+        labels: usize,
+    },
+    /// A proposal (OQ1 outcomes b and c).
+    Propose(Proposal),
+}
+
+/// Run the Phase 54 rule (`corpus::choose_thresholds`) unchanged on the
+/// window: a qualifying pair is proposed with the rule's counts, none
+/// qualifying proposes escalate-all (D-13; OQ1).
+pub fn assess(window: &Window, in_force: &InForce) -> Assessment {
+    if window.labels.len() < TRIGGER_LABELS {
+        return Assessment::TooFewLabels {
+            labels: window.labels.len(),
+        };
+    }
+    let chosen = corpus::choose_thresholds(&window.labels);
+    let (outcome, pre_check_threshold, threshold, proposed_pre_check, proposed_option) =
+        match chosen.both() {
+            Some((pre_check, option)) => (
+                ProposalOutcome::Thresholds,
+                Some(pre_check),
+                Some(option),
+                ThresholdCounts::of(chosen.pre_check),
+                ThresholdCounts::of(chosen.option),
+            ),
+            None => (ProposalOutcome::EscalateAll, None, None, None, None),
+        };
+    Assessment::Propose(Proposal {
+        proposal_id: liveness::new_launch_id(),
+        ts: events::unix_now(),
+        model: window.model.clone(),
+        labels_total: window.labels_total,
+        window_labels: window.labels.len(),
+        last_label: window.last_label.clone().unwrap_or_default(),
+        outcome,
+        pre_check_threshold,
+        threshold,
+        rule_pre_check: chosen.pre_check.into(),
+        rule_option: chosen.option.into(),
+        proposed_pre_check,
+        proposed_option,
+        bounded_by: Vec::new(),
+        in_force_threshold: in_force.threshold,
+        in_force_pre_check_threshold: in_force.pre_check_threshold,
+    })
+}
+
+/// [`assess`] narrowed to the proposal.
+pub fn propose(window: &Window, in_force: &InForce) -> Option<Proposal> {
+    match assess(window, in_force) {
+        Assessment::Propose(proposal) => Some(proposal),
+        Assessment::TooFewLabels { .. } => None,
+    }
+}
+
+/// An operator's approval of one proposal: one `record: "approval"` line
+/// (written by Plan 10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Approval {
+    /// The approved proposal's id.
+    pub proposal_id: String,
+    /// Unix seconds when it was approved.
+    pub ts: u64,
+    /// Who approved it.
+    pub approved_by: String,
+}
+
+/// `.devflow/calibration.jsonl` as read.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct CalibrationHistory {
+    /// Proposals, in file order.
+    pub proposals: Vec<Proposal>,
+    /// Approvals, in file order.
+    pub approvals: Vec<Approval>,
+    /// Lines that were not a readable record.
+    pub unreadable_lines: usize,
+}
+
+const SCHEMA_VERSION: u64 = 1;
+const PROPOSAL_RECORD: &str = "proposal";
+const APPROVAL_RECORD: &str = "approval";
+
+/// Read the proposal history. A missing file is an empty history, and
+/// reading never creates it; any other read error is returned. A line that
+/// is not a readable v1 record is counted in `unreadable_lines`.
+pub fn read_history(project_root: &Path) -> std::io::Result<CalibrationHistory> {
+    let text = match std::fs::read_to_string(calibration_path(project_root)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut history = CalibrationHistory::default();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if !read_record(line, &mut history) {
+            history.unreadable_lines += 1;
+        }
+    }
+    Ok(history)
+}
+
+/// Add one line's record to `history`; `false` when it is unreadable.
+fn read_record(line: &str, history: &mut CalibrationHistory) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if !value.is_object() || value.get("v").and_then(Value::as_u64) != Some(SCHEMA_VERSION) {
+        return false;
+    }
+    match value.get("record").and_then(Value::as_str) {
+        Some(PROPOSAL_RECORD) => match serde_json::from_value::<Proposal>(value) {
+            Ok(proposal) => history.proposals.push(proposal),
+            Err(_) => return false,
+        },
+        Some(APPROVAL_RECORD) => match serde_json::from_value::<Approval>(value) {
+            Ok(approval) => history.approvals.push(approval),
+            Err(_) => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The window's proposal, if it has enough labels: no write, no lock.
 pub fn prepare_proposal(
-    _project_root: &Path,
-    _config: &AutoAnswerConfig,
+    project_root: &Path,
+    config: &AutoAnswerConfig,
 ) -> std::io::Result<Option<Proposal>> {
-    Ok(None)
+    let window = window(project_root, config)?;
+    Ok(propose(&window, &InForce::of(config)))
 }
 
-/// Commit a proposal (RED scaffolding).
+/// Append `proposal` with `append` unless, under the calibration lock, the
+/// re-read history already holds a proposal for its model with the same
+/// `last_label` (R1-C5). `Ok(true)` when it was appended.
 pub(crate) fn commit_proposal_with(
-    _project_root: &Path,
-    _proposal: &Proposal,
-    _append: impl FnOnce(&Path, &Proposal) -> std::io::Result<()>,
+    project_root: &Path,
+    proposal: &Proposal,
+    append: impl FnOnce(&Path, &Proposal) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    Ok(false)
+    with_calibration_lock(project_root, || {
+        let history = read_history(project_root)?;
+        let repeated = history.proposals.iter().any(|existing| {
+            existing.model == proposal.model && existing.last_label == proposal.last_label
+        });
+        if repeated {
+            return Ok(false);
+        }
+        append(project_root, proposal)?;
+        Ok(true)
+    })?
 }
 
-/// Commit a proposal (RED scaffolding).
+/// [`commit_proposal_with`] appending the proposal's line.
 pub fn commit_proposal(project_root: &Path, proposal: &Proposal) -> std::io::Result<bool> {
     commit_proposal_with(project_root, proposal, append_proposal_line)
 }
 
+/// The proposal's line: `{"v":1,"record":"proposal", ...}`.
+fn proposal_line(proposal: &Proposal) -> std::io::Result<String> {
+    let mut line = serde_json::json!({"v": SCHEMA_VERSION, "record": PROPOSAL_RECORD});
+    let Value::Object(fields) = serde_json::to_value(proposal).map_err(std::io::Error::other)?
+    else {
+        return Err(std::io::Error::other("a proposal serializes to an object"));
+    };
+    if let Value::Object(base) = &mut line {
+        base.extend(fields);
+    }
+    Ok(line.to_string())
+}
+
+/// Append the proposal's line with one `write_all` on an `O_APPEND` handle,
+/// as the event log is appended.
 fn append_proposal_line(project_root: &Path, proposal: &Proposal) -> std::io::Result<()> {
-    let line = serde_json::to_string(proposal).map_err(std::io::Error::other)?;
-    std::fs::OpenOptions::new()
+    let line = proposal_line(proposal)?;
+    workflow::ensure_devflow_dir(&workflow::devflow_dir(project_root))?;
+    OpenOptions::new()
         .create(true)
         .append(true)
         .open(calibration_path(project_root))
         .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
 }
 
-/// Record a due proposal (RED scaffolding).
+/// Prepare the window's proposal and append it when there is one. Returns
+/// the proposal only when this call appended it. The lock is taken only
+/// when there is a proposal to write, so a project below
+/// [`TRIGGER_LABELS`] labels gets no `.devflow/` entry.
 pub fn record_if_due(
-    _project_root: &Path,
-    _config: &AutoAnswerConfig,
+    project_root: &Path,
+    config: &AutoAnswerConfig,
 ) -> std::io::Result<Option<Proposal>> {
-    Ok(None)
+    let Some(proposal) = prepare_proposal(project_root, config)? else {
+        return Ok(None);
+    };
+    Ok(commit_proposal(project_root, &proposal)?.then_some(proposal))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

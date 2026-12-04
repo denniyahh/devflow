@@ -139,7 +139,7 @@ pub fn mine_project(
 /// The event log's v1 lines in `(ts, line index)` order, and how many lines
 /// were not a JSON object (a torn last line while another process appends,
 /// or garbage). Blank lines are neither.
-fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
+pub(crate) fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
     let text = std::fs::read_to_string(events::events_path(project_root)).unwrap_or_default();
     let mut unreadable = 0;
     let mut indexed: Vec<(u64, usize, Value)> = Vec::new();
@@ -164,13 +164,13 @@ fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
 
 /// Whether the answerer an event field names is the operator (D-13). An
 /// absent field is not.
-fn is_operator(answerer: Option<&Value>) -> bool {
+pub(crate) fn is_operator(answerer: Option<&Value>) -> bool {
     let name = answerer.and_then(Value::as_str).unwrap_or_default();
     answerer_kind(name) == AnswererKind::Operator
 }
 
 /// Who gave a question's current answer.
-enum EventLabel<'a> {
+pub(crate) enum EventLabel<'a> {
     /// The operator; the `answer` field it gave.
     Operator(Option<&'a Value>),
     /// An agent, triage or nobody recorded, with no operator override.
@@ -181,7 +181,7 @@ enum EventLabel<'a> {
 
 /// The label a question's answer and its last operator override give: the
 /// override wins (D-18), else the answer when the operator gave it.
-fn event_label<'a>(
+pub(crate) fn event_label<'a>(
     answered: Option<&'a Value>,
     operator_override: Option<&'a Value>,
 ) -> EventLabel<'a> {
@@ -267,7 +267,7 @@ fn mine_events(
 }
 
 /// An event's `answer` (`{option_id}` or `{text}`) as a precedent answer.
-fn precedent_answer(answer: Option<&Value>) -> Option<PrecedentAnswer> {
+pub(crate) fn precedent_answer(answer: Option<&Value>) -> Option<PrecedentAnswer> {
     let answer = answer?;
     if let Some(option_id) = answer.get("option_id").and_then(Value::as_str) {
         return Some(PrecedentAnswer::Option {
@@ -282,7 +282,7 @@ fn precedent_answer(answer: Option<&Value>) -> Option<PrecedentAnswer> {
 
 /// The entry a `question_asked` event and its label make, or `None` when
 /// the event lacks a readable kind, question or options.
-fn event_entry(
+pub(crate) fn event_entry(
     question: &Value,
     qid: &str,
     project: &str,
