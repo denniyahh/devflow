@@ -301,8 +301,10 @@ pub const STANDING_ANSWER_KEY: &str = "standing_answer";
 /// Standing answers matched a question but did not answer it: `stage`,
 /// `question_id`, `reason` ([`crate::standing_answer::SkipReason::as_str`]:
 /// `conflict`, `option_not_offered` or `recommendation_differs`) and `rules`
-/// (the matching rules' names in file order). Written only after the
-/// question's `question_asked`, at gate open or after the auto-answer it led to.
+/// (rule names in file order: for `recommendation_differs`,
+/// the rules whose recommended option differs; otherwise every matching rule).
+/// Written only after the question's `question_asked`, at gate open or after
+/// the auto-answer it led to.
 pub const STANDING_ANSWER_SKIPPED: &str = "standing_answer_skipped";
 /// Auto-answer could not score a question, so it went to the operator. Fields:
 /// `question_id`, `run_started_at`, `reason`
