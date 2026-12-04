@@ -2448,6 +2448,58 @@ mod tests {
         assert!(holds_proposal(&control, &p2.proposal_id));
     }
 
+    /// A project with 20 agreeing labels under an enabled `[auto_answer]`
+    /// table, and the proposal prepared there before the lock.
+    fn a_project_with_a_prepared_proposal() -> (TempDir, PathBuf, Proposal) {
+        let (dir, root) = project();
+        write_toml(&root, "[auto_answer]\nenabled = true\n");
+        write_events(&root, &agreeing_labels(0, 20));
+        let config = crate::config::auto_answer_config_to(&root, &mut std::io::sink());
+        let proposal = prepare_proposal(&root, &config)
+            .unwrap()
+            .expect("a proposal is due");
+        (dir, root, proposal)
+    }
+
+    /// The thresholds in force are resolved again under the lock; a
+    /// devflow.toml that no longer parses refuses the write (DR-3).
+    #[test]
+    fn a_proposal_is_not_written_when_devflow_toml_breaks_before_the_lock() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        write_toml(&root, "[auto_answer\n");
+        let error = commit_proposal(&root, &proposal)
+            .expect_err("a proposal was written over an unparsable devflow.toml")
+            .to_string();
+        assert!(
+            error.contains("could not be resolved again under the calibration lock"),
+            "{error}"
+        );
+        assert!(!calibration_path(&root).exists(), "a history was written");
+
+        let (_control_dir, control, proposal) = a_project_with_a_prepared_proposal();
+        assert!(
+            commit_proposal(&control, &proposal).unwrap(),
+            "control: refused"
+        );
+    }
+
+    /// A devflow.toml switched to another model before the lock refuses the
+    /// write: the proposal was measured for the model configured before
+    /// (DR-3).
+    #[test]
+    fn a_proposal_is_not_written_after_the_model_changes_before_the_lock() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        write_toml(
+            &root,
+            "[auto_answer]\nenabled = true\nmodel = \"jev-1.15.0\"\n",
+        );
+        let error = commit_proposal(&root, &proposal)
+            .expect_err("a proposal was written for another model")
+            .to_string();
+        assert!(error.contains("another model"), "{error}");
+        assert!(!calibration_path(&root).exists(), "a history was written");
+    }
+
     /// The rule gives (0.40, 0.95) at 38 of 40; at the explicit pre-check
     /// 0.60 only the 20 labels at accept 0.99 remain, 18 of them agreeing.
     #[test]

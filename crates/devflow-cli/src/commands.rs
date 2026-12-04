@@ -21382,6 +21382,91 @@ mod tests {
         assert_eq!(calls.len(), 1, "{calls:?}");
     }
 
+    /// Approve `id` in `root` as the operator while this test holds the
+    /// calibration lock: the approver reads its config before the lock and
+    /// then waits on it, `between` runs, and the lock is released. The
+    /// approval's result and how many appends it made.
+    fn approve_while_locked(
+        root: &Path,
+        id: &str,
+        between: impl FnOnce(&Path),
+    ) -> (Result<String, String>, usize) {
+        let appends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let approver = calibration::with_calibration_lock(root, || {
+            let root_b = root.to_path_buf();
+            let id_b = id.to_string();
+            let appends_b = std::sync::Arc::clone(&appends);
+            let approver = std::thread::spawn(move || {
+                let result =
+                    calibration_approve_report_by(&root_b, &id_b, Ok("op".into()), |r, i, by| {
+                        appends_b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        calibration::append_approval(r, i, by)
+                    })
+                    .map_err(|error| error.to_string());
+                sender.send(result).unwrap();
+            });
+            assert!(
+                receiver.recv_timeout(OVERLAP_WAIT).is_err(),
+                "the approver ran inside the test's lock"
+            );
+            between(root);
+            approver
+        })
+        .unwrap();
+        let result = receiver.recv().expect("the approver sent its result");
+        approver.join().unwrap();
+        (result, appends.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// devflow.toml gains an `[auto_answer]` error while approve waits on
+    /// the lock: the thresholds in force cannot be resolved again, so the
+    /// approval is refused (DR-3).
+    #[test]
+    fn calibration_approve_refuses_when_devflow_toml_gains_an_error_while_it_waits() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nthreshold = 3\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("could not be resolved again under the calibration lock"),
+            "{error}"
+        );
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+
+        let control = calibration_project("");
+        write_calibration_history(control.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(control.path(), CALIBRATION_ID, |_| {});
+        result.unwrap_or_else(|error| panic!("control: refused: {error}"));
+        assert_eq!(appends, 1);
+    }
+
+    /// devflow.toml switches to another model while approve waits on the
+    /// lock: the approval is refused (DR-3).
+    #[test]
+    fn calibration_approve_refuses_when_the_model_changes_while_it_waits() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nmodel = \"jev-1.15.0\"\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(error.contains("another model"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+        assert_eq!(appends, 0);
+    }
+
     // --- Calibration across a model change (#386, R1-C2) ---
 
     /// A model the code defaults were not measured for.
