@@ -2564,6 +2564,40 @@ recommended = "research"
     }
 
     #[test]
+    fn an_unreadable_history_line_clears_the_free_keys() {
+        let mut torn = approval_line().to_string();
+        torn.pop();
+        let (config, warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.40, 0.95), Value::String(torn)],
+        );
+        let unavailable = ThresholdSource::Unavailable {
+            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
+        };
+        assert_eq!(config.threshold, None, "{warnings}");
+        assert_eq!(config.pre_check_threshold, None, "{warnings}");
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert!(
+            warnings.contains("1 unreadable line(s) in .devflow/calibration.jsonl"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.trim_end().ends_with("escalating every question"),
+            "{warnings}"
+        );
+
+        let (whole, whole_warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.40, 0.95), approval_line()],
+        );
+        assert_eq!(whole.threshold, Some(0.95), "{whole_warnings}");
+        assert_eq!(whole.pre_check_threshold, Some(0.40), "{whole_warnings}");
+        assert_eq!(whole.threshold_source, calibrated());
+        assert_eq!(whole.pre_check_source, calibrated());
+    }
+
+    #[test]
     fn a_disabled_table_reads_no_calibration_file() {
         let (config, warnings) =
             resolved_with_a_history_directory("[auto_answer]\nenabled = false\n");
