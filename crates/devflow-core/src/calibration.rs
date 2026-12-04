@@ -2606,4 +2606,86 @@ mod tests {
             None
         );
     }
+
+    /// Append `text` to the project's event log as it stands.
+    fn append_raw(root: &Path, text: &str) {
+        let path = root.join(".devflow").join("events.jsonl");
+        let mut log = std::fs::read_to_string(&path).unwrap();
+        log.push_str(text);
+        std::fs::write(path, log).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_event_line_is_an_error_for_the_epoch() {
+        let (_dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 20));
+        append_raw(&root, r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#);
+
+        let expected = "1 unreadable line(s) in .devflow/events.jsonl";
+        let epoch = current_epoch(&root, MODEL);
+        assert_eq!(
+            epoch.as_ref().map_err(ToString::to_string).err().as_deref(),
+            Some(expected),
+            "{epoch:?}"
+        );
+        let torn = window(&root, &config());
+        assert_eq!(
+            torn.as_ref().map_err(ToString::to_string).err().as_deref(),
+            Some(expected),
+            "{torn:?}"
+        );
+
+        let (_intact_dir, intact) = project();
+        write_events(&intact, &agreeing_labels(0, 20));
+        assert!(current_epoch(&intact, MODEL).is_ok());
+        assert!(window(&intact, &config()).is_ok());
+    }
+
+    /// A project whose approved proposal P (no epoch) sets pre-check 0.40
+    /// and option 0.95 for [`MODEL`], with 20 labels by [`MODEL`], one
+    /// question scored by `jev-1.15.0`, then 20 more labels by [`MODEL`].
+    /// `torn` cuts that question's line before its closing brace.
+    fn a_project_with_a_model_change(torn: bool) -> (TempDir, PathBuf) {
+        let (dir, root) = project();
+        write_toml(&root, "[auto_answer]\nenabled = true\n");
+        write_events(&root, &agreeing_labels(0, 20));
+        let p = thresholds_at(MODEL, 0.40, 0.95);
+        std::fs::write(
+            calibration_path(&root),
+            format!("{}\n", proposal_line(&p).unwrap()),
+        )
+        .unwrap();
+        approve(&root, &p.proposal_id);
+        let change = asked_with("qB", 300, "auto_answer", scores(0.99, 0.99, "jev-1.15.0"));
+        let line = change.to_string();
+        let line = if torn { &line[..line.len() - 1] } else { &line };
+        append_raw(&root, &format!("{line}\n"));
+        let after: String = agreeing_labels(40, 20)
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect();
+        append_raw(&root, &after);
+        (dir, root)
+    }
+
+    #[test]
+    fn a_torn_line_cannot_revive_an_earlier_approval() {
+        let (_dir, root) = a_project_with_a_model_change(true);
+        let mut sink = Vec::new();
+        let config = crate::config::auto_answer_config_to(&root, &mut sink);
+        let unavailable = ThresholdSource::Unavailable {
+            reason: auto_answer::UNAVAILABLE_EVENT_LOG,
+        };
+        assert_eq!(config.threshold, None, "{config:?}");
+        assert_eq!(config.pre_check_threshold, None, "{config:?}");
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        let warning = String::from_utf8(sink).unwrap();
+        assert!(warning.contains("1 unreadable line(s)"), "{warning}");
+
+        let (_intact_dir, intact) = a_project_with_a_model_change(false);
+        let config = crate::config::auto_answer_config_to(&intact, &mut std::io::sink());
+        assert_eq!(config.threshold, Some(0.92), "{config:?}");
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+    }
 }
