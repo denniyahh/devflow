@@ -981,6 +981,31 @@ fn append_proposal_line(project_root: &Path, proposal: &Proposal) -> std::io::Re
         .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
 }
 
+/// Append the operator's approval of `proposal_id` as one
+/// `{"v":1,"ts":..,"record":"approval","proposal_id":..,"approved_by":..}`
+/// line, with one `write_all` on an `O_APPEND` handle, as proposals are
+/// appended. The caller checks the approval under [`with_calibration_lock`]
+/// first (Plan 10).
+pub fn append_approval(
+    project_root: &Path,
+    proposal_id: &str,
+    approved_by: &str,
+) -> std::io::Result<()> {
+    let line = serde_json::json!({
+        "v": SCHEMA_VERSION,
+        "ts": events::unix_now(),
+        "record": APPROVAL_RECORD,
+        "proposal_id": proposal_id,
+        "approved_by": approved_by,
+    });
+    workflow::ensure_devflow_dir(&workflow::devflow_dir(project_root))?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(calibration_path(project_root))
+        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
+}
+
 /// Why calibration does not run under `config`, or `None` when it runs:
 /// auto-answer is off, or a `devflow.toml` value forced escalate-all
 /// (R1-C7). The one place that decides whether calibration runs.

@@ -6342,6 +6342,76 @@ fn ledger_override_report_by(
     ))
 }
 
+/// `devflow calibration approve <proposal-id>`: put a pending calibration
+/// proposal in force (D-16). It is the operator's verb, recorded as one
+/// approval line in `.devflow/calibration.jsonl`.
+pub(crate) fn calibration_approve_report(
+    project_root: &Path,
+    proposal_id: &str,
+) -> Result<String, CliError> {
+    calibration_approve_report_by(
+        project_root,
+        proposal_id,
+        answerer(),
+        calibration::append_approval,
+    )
+}
+
+/// [`calibration_approve_report`] as `answerer`, the resolver's result,
+/// appending the approval through `append`. Every refusal comes before the
+/// append, and an append that fails acknowledges nothing.
+fn calibration_approve_report_by(
+    project_root: &Path,
+    proposal_id: &str,
+    answerer: Result<String, CliError>,
+    append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
+) -> Result<String, CliError> {
+    let approved_by = answerer?;
+    if approved_by.starts_with("agent:") {
+        return Err(CliError::Message(format!(
+            "{ANSWERED_BY_ENV}={approved_by:?} is refused: `calibration approve` is the \
+             operator's verb (D-16): unset {ANSWERED_BY_ENV} to approve as the operator; nothing \
+             was written"
+        )));
+    }
+    let history = calibration::read_history(project_root).map_err(|error| {
+        CliError::Message(format!(
+            "could not read .devflow/calibration.jsonl ({error}); nothing was written"
+        ))
+    })?;
+    let proposal = history
+        .proposals
+        .iter()
+        .find(|proposal| proposal.proposal_id == proposal_id)
+        .ok_or_else(|| {
+            CliError::Message(format!(
+                "no proposal {proposal_id} in .devflow/calibration.jsonl; nothing was written. \
+                 devflow status shows the pending one"
+            ))
+        })?;
+    append(project_root, proposal_id, &approved_by).map_err(|error| {
+        CliError::Message(format!(
+            "the approval of proposal {proposal_id} was not recorded ({error}); nothing is in \
+             force"
+        ))
+    })?;
+    Ok(approval_text(proposal))
+}
+
+/// What an approval of `proposal` puts in force.
+fn approval_text(proposal: &Proposal) -> String {
+    let id = &proposal.proposal_id;
+    match proposal.proposed() {
+        ProposedThresholds::Thresholds { pre_check, option } => format!(
+            "approved proposal {id}: from the next question, option threshold {option} and \
+             pre-check {pre_check} are in force"
+        ),
+        _ => format!(
+            "approved proposal {id}: every question now goes to you while Jev keeps scoring it"
+        ),
+    }
+}
+
 /// Refuse an override of a question whose run `devflow discard` removed: its
 /// `run_started_at` is the `started_at` of a `run_discarded` event of the phase.
 /// An entry with no `run_started_at` cannot be matched and is not refused.
