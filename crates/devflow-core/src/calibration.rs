@@ -518,6 +518,30 @@ fn read_record(line: &str, history: &mut CalibrationHistory) -> bool {
     true
 }
 
+/// Whether a proposal is due (RED scaffolding: none exists for the model).
+pub fn due(window: &Window, history: &CalibrationHistory) -> bool {
+    window.labels_total >= TRIGGER_LABELS
+        && !history
+            .proposals
+            .iter()
+            .any(|proposal| proposal.model == window.model)
+}
+
+/// The pending proposal (RED scaffolding).
+pub fn pending<'a>(_history: &'a CalibrationHistory, _model: &str) -> Option<&'a Proposal> {
+    None
+}
+
+/// The approved proposal (RED scaffolding).
+pub fn approved<'a>(_history: &'a CalibrationHistory, _model: &str) -> Option<&'a Proposal> {
+    None
+}
+
+/// Whether `id` is a proposal id (RED scaffolding).
+pub fn is_proposal_id(_id: &str) -> bool {
+    false
+}
+
 /// The window's proposal, if it has enough labels: no write, no lock.
 pub fn prepare_proposal(
     project_root: &Path,
@@ -980,5 +1004,226 @@ mod tests {
         let (events, unreadable) = corpus::read_events_strict(&empty_root).unwrap();
         assert!(events.is_empty());
         assert_eq!(unreadable, 0);
+    }
+
+    const FIRST_ID: &str = "00000000000000a1";
+    const SECOND_ID: &str = "00000000000000a2";
+
+    fn own_words() -> Value {
+        json!({"text": "neither, wait for the next run"})
+    }
+
+    fn proposal_at(model: &str, labels_total: usize, proposal_id: &str) -> Proposal {
+        Proposal {
+            proposal_id: proposal_id.to_string(),
+            ts: 1,
+            model: model.to_string(),
+            labels_total,
+            window_labels: labels_total.min(WINDOW_LABELS),
+            last_label: format!("{labels_total}:q{labels_total}"),
+            outcome: ProposalOutcome::EscalateAll,
+            pre_check_threshold: None,
+            threshold: None,
+            rule_pre_check: ThresholdChoice::NoneQualifies.into(),
+            rule_option: ThresholdChoice::NotComputed.into(),
+            proposed_pre_check: None,
+            proposed_option: None,
+            bounded_by: Vec::new(),
+            in_force_threshold: Some(0.92),
+            in_force_pre_check_threshold: Some(0.37),
+        }
+    }
+
+    fn history_of(proposals: Vec<Proposal>, approvals: Vec<Approval>) -> CalibrationHistory {
+        CalibrationHistory {
+            proposals,
+            approvals,
+            unreadable_lines: 0,
+        }
+    }
+
+    fn approval_of(proposal_id: &str) -> Approval {
+        Approval {
+            proposal_id: proposal_id.to_string(),
+            ts: 2,
+            approved_by: "op".to_string(),
+        }
+    }
+
+    fn window_at(model: &str, labels_total: usize) -> Window {
+        Window {
+            model: model.to_string(),
+            labels_total,
+            labels: Vec::new(),
+            last_label: None,
+        }
+    }
+
+    #[test]
+    fn a_qualifying_window_proposes_its_thresholds() {
+        let mut events = Vec::new();
+        for n in 0..40u64 {
+            let qid = format!("q{n}");
+            let (accept, top, answer) = if n < 20 {
+                (0.99, 0.95, option_a())
+            } else {
+                (0.5, 0.5, own_words())
+            };
+            events.push(scored(&qid, 10 * n + 1, accept, top));
+            events.push(answered(&qid, 10 * n + 2, answer, "op"));
+        }
+        let window = window_of(&events, &config());
+
+        let proposal = propose(&window, &InForce::of(&config())).unwrap();
+
+        assert_eq!(
+            proposal.proposed(),
+            ProposedThresholds::Thresholds {
+                pre_check: 0.99,
+                option: 0.95
+            }
+        );
+        assert!(proposal.bounded_by.is_empty());
+        let counts = ThresholdChoice::Chosen {
+            threshold: 0.95,
+            answered: 20,
+            agreeing: 20,
+        };
+        assert_eq!(proposal.rule_option, counts.into());
+        assert_eq!(proposal.proposed_option, ThresholdCounts::of(counts));
+        let line: Value = serde_json::from_str(&proposal_line(&proposal).unwrap()).unwrap();
+        assert_eq!(line["rule_pre_check"]["answered"], 20);
+        assert_eq!(line["proposed_option"]["agreeing"], 20);
+    }
+
+    #[test]
+    fn a_window_where_none_qualifies_proposes_escalate_all() {
+        let mut events = Vec::new();
+        for n in 0..20u64 {
+            let qid = format!("q{n}");
+            let answer = if n % 2 == 0 { option_a() } else { own_words() };
+            events.push(scored(&qid, 10 * n + 1, 0.99, 0.99));
+            events.push(answered(&qid, 10 * n + 2, answer, "op"));
+        }
+        let window = window_of(&events, &config());
+
+        let proposal = propose(&window, &InForce::of(&config())).unwrap();
+
+        assert_eq!(proposal.proposed(), ProposedThresholds::EscalateAll);
+        let line: Value = serde_json::from_str(&proposal_line(&proposal).unwrap()).unwrap();
+        assert_eq!(line["outcome"], "escalate_all");
+        assert!(line["threshold"].is_null(), "{line}");
+        assert!(line["pre_check_threshold"].is_null(), "{line}");
+        assert_eq!(line["rule_pre_check"]["choice"], "none_qualifies");
+        assert_eq!(line["rule_option"]["choice"], "not_computed");
+        assert!(line["proposed_option"].is_null(), "{line}");
+    }
+
+    #[test]
+    fn a_proposal_is_due_every_twenty_labels_for_its_model() {
+        let none = history_of(Vec::new(), Vec::new());
+        assert!(due(&window_at(MODEL, 20), &none));
+        assert!(!due(&window_at(MODEL, 19), &none));
+
+        let at_twenty = history_of(vec![proposal_at(MODEL, 20, FIRST_ID)], Vec::new());
+        assert!(!due(&window_at(MODEL, 39), &at_twenty));
+        assert!(due(&window_at(MODEL, 40), &at_twenty));
+
+        let other_model = history_of(vec![proposal_at("jev-1.13.0", 40, FIRST_ID)], Vec::new());
+        assert!(due(&window_at(MODEL, 20), &other_model));
+    }
+
+    #[test]
+    fn a_shrunken_label_total_is_not_due() {
+        let at_forty = history_of(vec![proposal_at(MODEL, 40, FIRST_ID)], Vec::new());
+
+        assert!(!due(&window_at(MODEL, 30), &at_forty));
+        assert!(!due(&window_at(MODEL, 59), &at_forty));
+        assert!(due(&window_at(MODEL, 60), &at_forty));
+    }
+
+    #[test]
+    fn the_latest_unapproved_proposal_is_pending() {
+        let proposals = vec![
+            proposal_at(MODEL, 20, FIRST_ID),
+            proposal_at(MODEL, 40, SECOND_ID),
+        ];
+        let unapproved = history_of(proposals.clone(), Vec::new());
+        assert_eq!(
+            pending(&unapproved, MODEL).map(|p| p.proposal_id.as_str()),
+            Some(SECOND_ID)
+        );
+        assert_eq!(approved(&unapproved, MODEL), None);
+
+        let later_approved = history_of(proposals.clone(), vec![approval_of(SECOND_ID)]);
+        assert_eq!(
+            approved(&later_approved, MODEL).map(|p| p.proposal_id.as_str()),
+            Some(SECOND_ID)
+        );
+        assert_eq!(pending(&later_approved, MODEL), None);
+
+        let earlier_approved = history_of(proposals, vec![approval_of(FIRST_ID)]);
+        assert_eq!(
+            approved(&earlier_approved, MODEL).map(|p| p.proposal_id.as_str()),
+            Some(FIRST_ID)
+        );
+        assert_eq!(
+            pending(&earlier_approved, MODEL).map(|p| p.proposal_id.as_str()),
+            Some(SECOND_ID)
+        );
+    }
+
+    #[test]
+    fn bad_history_lines_are_skipped_and_counted() {
+        let (_dir, root) = project();
+        let valid: Value =
+            serde_json::from_str(&proposal_line(&proposal_at(MODEL, 20, FIRST_ID)).unwrap())
+                .unwrap();
+        let altered = |change: &dyn Fn(&mut Value)| {
+            let mut line = valid.clone();
+            change(&mut line);
+            line.to_string()
+        };
+        let lines = [
+            valid.to_string(),
+            r#"{"v":1,"record":"propo"#.to_string(),
+            "[1,2]".to_string(),
+            altered(&|line| line["v"] = json!(2)),
+            altered(&|line| {
+                line.as_object_mut().unwrap().remove("proposal_id");
+            }),
+            altered(&|line| {
+                line["outcome"] = json!("thresholds");
+                line["pre_check_threshold"] = json!(0.99);
+            }),
+            altered(&|line| line["threshold"] = json!(0.9)),
+            altered(&|line| line["outcome"] = json!("loosen")),
+        ];
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        std::fs::write(calibration_path(&root), lines.join("\n") + "\n").unwrap();
+
+        let history = read_history(&root).unwrap();
+
+        assert_eq!(history.proposals.len(), 1, "{:?}", history.proposals);
+        assert_eq!(history.unreadable_lines, 7);
+    }
+
+    #[test]
+    fn a_proposal_line_holds_no_question_text() {
+        let window = window_of(&agreeing_labels(0, 20), &config());
+        let proposal = propose(&window, &InForce::of(&config())).unwrap();
+
+        let line = proposal_line(&proposal).unwrap();
+
+        assert!(!line.contains("Pick a budget"), "{line}");
+        assert!(is_proposal_id(&proposal.proposal_id));
+        for bad in [
+            "ABCDEF0123456789",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "../../etc/passwd",
+        ] {
+            assert!(!is_proposal_id(bad), "{bad}");
+        }
     }
 }
