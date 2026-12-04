@@ -678,7 +678,10 @@ type CountedPair = (f64, f64, corpus::PairCounts);
 /// The lowest pair in the allowed region that meets the rule, searched
 /// pre-check first, with the option's candidates taken afresh over the
 /// entries reaching each pre-check candidate (D-24 order, R3-M1). `Err`
-/// carries the lowest allowed pair when none meets the rule.
+/// carries the lowest allowed pair whose pre-check meets the rule, else the
+/// lowest allowed pair, so a held window names only the key that fails
+/// (DR-6). Held stays the outcome when no pair qualifies (operator UAT
+/// decision, 2026-12-04); only the reported pair depends on this.
 fn search(
     labels: &[ScoredEntry],
     pre_check: KeyBound,
@@ -687,7 +690,13 @@ fn search(
     let mut lowest = None;
     for pre in pre_check.candidates(&corpus::pre_check_points(labels)) {
         let options = option.candidates(&corpus::option_points(labels, pre));
-        lowest.get_or_insert((pre, options.first().copied().unwrap_or(option.lo())));
+        if lowest.is_none() {
+            let first = options.first().copied().unwrap_or(option.lo());
+            let counts = corpus::counts_at(labels, pre, first);
+            if corpus::meets_rule(counts.pre_check_answered, counts.pre_check_agreeing) {
+                lowest = Some((pre, first));
+            }
+        }
         for opt in options {
             let counts = corpus::counts_at(labels, pre, opt);
             if !corpus::meets_rule(counts.pre_check_answered, counts.pre_check_agreeing) {
