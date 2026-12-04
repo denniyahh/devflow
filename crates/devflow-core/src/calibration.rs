@@ -496,12 +496,21 @@ impl KeyBound {
     }
 }
 
+/// Round `value` up to 4 decimals, absorbing the binary error of a
+/// subtraction: 0.97 - 0.05 is 0.9199999999999999 in f64, and the cap must
+/// be 0.92. The `1e-6` slack sits far below the 4-decimal step and far
+/// above the error, so an exact 4-decimal value is never pushed up a step.
+fn ceil4(value: f64) -> f64 {
+    ((value * 10000.0) - 1e-6).ceil() / 10000.0
+}
+
 /// The key's bound counted from `reference` (the value in force, else the
-/// code default).
+/// code default): the cap is one [`MAX_LOOSENING_STEP`] below it, rounded
+/// up to 4 decimals. Values above the reference are not bounded.
 fn key_bound(name: &'static str, reference: Option<f64>, floor: f64) -> KeyBound {
     KeyBound {
         name,
-        cap: reference.map(|reference| reference - MAX_LOOSENING_STEP),
+        cap: reference.map(|reference| ceil4(reference - MAX_LOOSENING_STEP)),
         floor,
     }
 }
