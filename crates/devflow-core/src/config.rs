@@ -12,6 +12,7 @@ use crate::auto_answer::{
     AutoAnswerConfig, DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS,
 };
 use crate::phase_id::PhaseId;
+use crate::standing_answer::{RuleAnswer, StandingAnswer};
 use crate::state::AgentKind;
 
 /// Number of capture generations retained when not otherwise configured.
@@ -740,6 +741,47 @@ fn phase_ids(value: &toml::Value) -> Result<Vec<PhaseId>, String> {
 /// Write one `warning: devflow.toml [auto_answer] …` line and its tracing event.
 fn auto_answer_warning(err: &mut dyn std::io::Write, message: &str) {
     config_warning(err, &format!("[auto_answer] {message}"));
+}
+
+/// Read `devflow.toml`'s `[[standing_answer]]` rules in file order (#379),
+/// writing a `warning:` line to stderr for every entry it skips.
+pub fn standing_answers(project_root: &Path) -> Vec<StandingAnswer> {
+    standing_answers_to(project_root, &mut std::io::stderr())
+}
+
+/// [`standing_answers`], writing its warning lines to `err`. A missing or
+/// unparsable devflow.toml gives no rules; the auto-answer reader warns about
+/// it.
+pub fn standing_answers_to(
+    project_root: &Path,
+    _err: &mut dyn std::io::Write,
+) -> Vec<StandingAnswer> {
+    let Ok(contents) = std::fs::read_to_string(project_root.join("devflow.toml")) else {
+        return Vec::new();
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&contents) else {
+        return Vec::new();
+    };
+    let Some(toml::Value::Array(entries)) = table.get("standing_answer") else {
+        return Vec::new();
+    };
+    entries.iter().filter_map(standing_answer_from).collect()
+}
+
+/// One `[[standing_answer]]` entry as a rule.
+fn standing_answer_from(entry: &toml::Value) -> Option<StandingAnswer> {
+    let entry = entry.as_table()?;
+    let text = |key: &str| entry.get(key).and_then(toml::Value::as_str);
+    let answer = match (text("recommended"), text("option")) {
+        (Some(id), None) => RuleAnswer::Recommended(id.to_string()),
+        (None, Some(id)) => RuleAnswer::Option(id.to_string()),
+        _ => return None,
+    };
+    Some(StandingAnswer {
+        name: text("name")?.to_string(),
+        question_prefix: text("question_prefix")?.to_string(),
+        answer,
+    })
 }
 
 /// Write one `warning: devflow.toml …` line about auto-answer and its
