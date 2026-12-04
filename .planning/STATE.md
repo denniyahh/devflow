@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.4"
 current_phase_name: Continual Jev calibration
 status: executing
-stopped_at: Phase 54.4 context gathered
-last_updated: "2026-12-04T09:43:19.884Z"
-last_activity: 2026-12-03
-last_activity_desc: Phase 54.3 complete, transitioned to Phase 54.4
-state_head: 2c9477ed615d7fad78afc9584dff006179911844
+stopped_at: Completed 54.4-01-PLAN.md
+last_updated: "2026-12-04T10:24:10.668Z"
+last_activity: 2026-12-04
+last_activity_desc: Phase 54.4 execution started
+state_head: b53422c35b79217f57f595a397c13080f2b772ea
 progress:
   total_phases: 12
   completed_phases: 1
   total_plans: 161
-  completed_plans: 148
+  completed_plans: 149
   percent: 8
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.3 — Agent notification at every stop point
+**Current focus:** Phase 54.4 — Continual Jev calibration
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.4 (Continual Jev calibration) — READY TO EXECUTE
-Plan: Not started
+Phase: 54.4 (Continual Jev calibration) — EXECUTING
+Plan: 2 of 13
 Status: Ready to execute
-Last activity: 2026-12-03 — Phase 54.3 complete, transitioned to Phase 54.4
+Last activity: 2026-12-04 — Phase 54.4 execution started
 
 
 ## Recently Shipped
@@ -1161,6 +1161,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.3]: 54.3-09: RejectRoute::Verification carries the on-disk gate kind; run_step arms the #389 mark only for a reject at a human_needed Validate gate, in the loop-back's one commit
 - [Phase 54.3]: 54.3-09: route d (stale after the sign-off reject's quick pass) is evaluated ahead of the failure counter and the cap and ambiguous gates, in either mode; the re-verify loop-back commit consumes the mark
 - [Phase 54.3]: 54.3-10: a check.sh all failure on the #407 triage_e2e flake is rerun alone and the full suite rerun on the same head; both results recorded, flake not fixed here
+- [Phase 54.4]: 54.4-01: status shows 'off for this run' only for an enabled [auto_answer]; a disabled table shows the project-level off line
+- [Phase 54.4]: 54.4-01: status runs the config reader for a leftover [triage] table and an unparsable devflow.toml so the warning reaches stderr
 
 ## Roadmap Evolution
 
@@ -1418,12 +1420,13 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.3 P08 | 42m | 3 tasks | 11 files |
 | Phase 54.3 P09 | 25m | 2 tasks | 6 files |
 | Phase 54.3 P10 | 45min | 2 tasks | 1 files |
+| Phase 54.4 P01 | 35min | 3 tasks | 13 files |
 
 ## Session
 
-**Last session:** 2026-12-03T22:39:30.231Z
-**Stopped at:** Phase 54.4 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.worktrees/phase-54.4/.planning/phases/54.4-continual-jev-calibration/54.4-CONTEXT.md
+**Last session:** 2026-12-04T10:24:07.285Z
+**Stopped at:** Completed 54.4-01-PLAN.md
+**Resume file:** None
 
 ## Operator Next Steps
 
