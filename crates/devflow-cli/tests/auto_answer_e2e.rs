@@ -31,6 +31,9 @@ struct AutoAnswerToml {
     threshold: f64,
     pre_check_threshold: f64,
     timeout_secs: u64,
+    /// The share of would-decide questions sent to a gate anyway; 0 unless
+    /// the test is about auditing, so no decision depends on the draw.
+    audit_rate: f64,
 }
 
 impl AutoAnswerToml {
@@ -40,14 +43,15 @@ impl AutoAnswerToml {
             threshold,
             pre_check_threshold: threshold,
             timeout_secs: 2,
+            audit_rate: 0.0,
         }
     }
 
     fn text(&self) -> String {
         format!(
             "[auto_answer]\nenabled = true\nthreshold = {:?}\npre_check_threshold = {:?}\n\
-             model = \"{MODEL}\"\ntimeout_secs = {}\n",
-            self.threshold, self.pre_check_threshold, self.timeout_secs
+             model = \"{MODEL}\"\ntimeout_secs = {}\naudit_rate = {:?}\n",
+            self.threshold, self.pre_check_threshold, self.timeout_secs, self.audit_rate
         )
     }
 }
@@ -237,6 +241,83 @@ const NO_REPLY_WATCH: Duration = Duration::from_secs(2);
 
 /// The id of a second call or a re-call.
 const SECOND_ID: u64 = 4;
+
+/// The `audit_draw` of `auto_answer`, asserting it is a number in [0, 1).
+fn audit_draw_of(auto_answer: &Value) -> f64 {
+    let draw = auto_answer["audit_draw"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("a numeric audit_draw: {auto_answer}"));
+    assert!((0.0..1.0).contains(&draw), "audit_draw in [0, 1): {draw}");
+    draw
+}
+
+#[test]
+fn an_audited_question_goes_to_the_operator_at_a_gate() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml {
+        audit_rate: 1.0,
+        ..AutoAnswerToml::at(0.5)
+    });
+    let fake = FakeJev::serve(vec![scoring_a(0.99)]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+    );
+
+    let auto_answer = gated_auto_answer(&fixture);
+    assert!(fixture.gate_path().exists(), "no gate file was written");
+    assert_eq!(auto_answer["outcome"], "audit", "{auto_answer}");
+    assert_eq!(auto_answer["audit_rate"], 1.0, "{auto_answer}");
+    audit_draw_of(&auto_answer);
+    assert!(
+        auto_answer.get("reason").is_none(),
+        "a reason: {auto_answer}"
+    );
+    answer_gate(&fixture, &fixture.wait_for_gate_id(), "a");
+    let answer = answered(&client, CALL_ID);
+    assert_eq!(answer["answer"]["option_id"], "a", "{answer}");
+    let answered_by = answer["answered_by"].as_str().unwrap_or_default();
+    assert!(
+        matches!(
+            devflow_core::question::answerer_kind(answered_by),
+            devflow_core::question::AnswererKind::Operator
+        ),
+        "answered by the operator: {answer}"
+    );
+    let answered_lines = fixture.events_named("question_answered");
+    assert_eq!(answered_lines.len(), 1, "{answered_lines:#?}");
+    assert_eq!(
+        answered_lines[0]["policy"], "operator_via_gate",
+        "{answered_lines:#?}"
+    );
+    assert_eq!(fake.request_count(), 1, "one Jev request");
+}
+
+#[test]
+fn with_auditing_off_the_same_question_is_decided_and_its_draw_recorded() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml {
+        audit_rate: 0.0,
+        ..AutoAnswerToml::at(0.5)
+    });
+    let fake = FakeJev::serve(vec![scoring_a(0.99)]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    ask(
+        &mut client,
+        CALL_ID,
+        "decision",
+        "How long should the budget be?",
+    );
+
+    let answer = answered(&client, CALL_ID);
+    assert_eq!(answer["answered_by"], "auto:jev", "{answer}");
+    assert!(!fixture.gate_path().exists(), "a gate file was written");
+    let auto_answer = only_question_asked(&fixture)["auto_answer"].clone();
+    assert_eq!(auto_answer["outcome"], "decided", "{auto_answer}");
+    assert_eq!(auto_answer["audit_rate"], 0.0, "{auto_answer}");
+    audit_draw_of(&auto_answer);
+}
 
 /// Wait until the fixture's log holds `count` `question_asked` lines, and
 /// return them.
