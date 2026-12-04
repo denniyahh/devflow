@@ -136,6 +136,11 @@ pub fn mine_project(
     report
 }
 
+/// The event log, reporting a read error (RED scaffolding).
+pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, usize)> {
+    Ok(read_events(project_root))
+}
+
 /// The event log's v1 lines in `(ts, line index)` order, and how many lines
 /// were not a JSON object (a torn last line while another process appends,
 /// or garbage). Blank lines are neither.
