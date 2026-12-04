@@ -269,6 +269,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Approve a threshold proposal that auto-answer calibration wrote; nothing
+    /// takes effect until the operator approves it.
+    Calibration {
+        #[command(subcommand)]
+        action: CalibrationCmd,
+    },
     /// Remove what is safe to remove: a finished run, a dead start's reservation, or
     /// a worktree with no run state, once its branch is merged into the base, its
     /// worktree is clean and no run is live. Says why it keeps the rest, and names
@@ -367,6 +373,20 @@ enum LedgerCmd {
         /// A new free-text answer; an empty text is refused.
         #[arg(long)]
         text: Option<String>,
+        /// Project root.
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CalibrationCmd {
+    /// Put a pending calibration proposal in force. The operator's verb:
+    /// refused for an agent-marked caller, a stale or unknown proposal, or one
+    /// for another model; nothing is written then.
+    Approve {
+        /// The proposal id `devflow status` showed.
+        proposal_id: String,
         /// Project root.
         #[arg(long, default_value = ".")]
         project: PathBuf,
@@ -827,6 +847,14 @@ fn run() -> Result<(), CliError> {
             commands::ledger_report(&project_root(project)?, phase, json)
                 .map(|report| println!("{report}"))
         }
+        Command::Calibration {
+            action:
+                CalibrationCmd::Approve {
+                    proposal_id,
+                    project,
+                },
+        } => commands::calibration_approve_report(&project_root(project)?, &proposal_id)
+            .map(|report| println!("{report}")),
         Command::Cleanup { project } => cleanup(&project_root(project)?),
         Command::Discard {
             phase,

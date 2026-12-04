@@ -736,7 +736,10 @@ fn an_approval_beside_an_explicit_pre_check_below_its_floor_is_in_force() {
     ask_budget(&mut client, CALL_ID);
     let before = answered(&client, CALL_ID);
     assert_eq!(before["answered_by"], "auto:jev", "{before}");
-    assert!(!fixture.gate_path().exists(), "a gate opened before approval");
+    assert!(
+        !fixture.gate_path().exists(),
+        "a gate opened before approval"
+    );
 
     let output = approve(&fixture, PROPOSAL_ID, None);
     assert!(
