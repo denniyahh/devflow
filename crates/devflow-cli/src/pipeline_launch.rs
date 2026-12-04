@@ -11280,7 +11280,7 @@ mod tests {
         let root = dir.path();
         let phase = PhaseId::new(5486);
         let (state, before) = saved_run_for_no_triage(root, phase, true);
-        std::fs::write(root.join("devflow.toml"), "[triage]\nenabled = true\n").unwrap();
+        std::fs::write(root.join("devflow.toml"), "[auto_answer]\nenabled = true\n").unwrap();
 
         let error = resume_loaded(root, phase, state, None, None, false, true)
             .expect_err("a run already off refuses --no-triage")

@@ -951,7 +951,7 @@ mod tests {
     fn triage_answered(ts: u64, question_id: &str) -> serde_json::Value {
         let mut event = answered(ts, question_id, serde_json::json!({"option_id": "keep"}));
         event["policy"] = serde_json::json!(events::ANSWERING_POLICY_TRIAGE);
-        event["answered_by"] = serde_json::json!("triage:jev");
+        event["answered_by"] = serde_json::json!(crate::triage::TRIAGE_ANSWERER);
         event.as_object_mut().unwrap().remove("gate_id");
         event
     }
@@ -1061,7 +1061,7 @@ mod tests {
         let second = rendered.find("override o-13: option keep (was option drop)");
         assert!(first.is_some() && second > first, "{rendered}");
         assert!(
-            rendered.contains("answer: option keep by triage:jev via triage"),
+            rendered.contains("answer: option keep by auto:jev via auto_answer"),
             "{rendered}"
         );
         assert!(
@@ -1163,7 +1163,7 @@ mod tests {
         assert!(triage_row.contains("pre-check 0.93"), "{triage_row}");
         assert!(triage_row.contains("top probability 0.91"), "{triage_row}");
         assert!(
-            rendered.contains("  answer q-1: option keep by triage:jev via triage"),
+            rendered.contains("  answer q-1: option keep by auto:jev via auto_answer"),
             "{rendered}"
         );
         assert!(!rendered.contains("ignored"), "{rendered}");

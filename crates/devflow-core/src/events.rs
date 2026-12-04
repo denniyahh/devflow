@@ -265,9 +265,10 @@ pub fn has_event_for_phase(project_root: &Path, phase: PhaseId, event: &str) -> 
 ///   (`decision` | `blocking-human` | `discuss`), `question`, `options`
 ///   (array of `{id, label, description?}` in payload order), `context`
 ///   (string or null), `recommended` (option id or null), `run_started_at`
-///   (the run's `started_at`) and, when triage ran, `triage` (the object
-///   [`crate::triage::TriageOutcome::event_fields`] renders). `gate_id` is
-///   absent for a question triage decided, since no gate was written.
+///   (the run's `started_at`) and, when auto-answer ran, [`AUTO_ANSWER_KEY`]
+///   (the object [`crate::triage::TriageOutcome::event_fields`] renders).
+///   `gate_id` is absent for a question auto-answer decided, since no gate
+///   was written.
 /// - `question_answered`: `stage`, `question_id`, `gate_id`, `answer`
 ///   (`{option_id}` or `{text}`), `policy`
 ///   ([`ANSWERING_POLICY_OPERATOR_VIA_GATE`], or [`ANSWERING_POLICY_TRIAGE`]
@@ -284,18 +285,20 @@ pub const QUESTION_CLOSED: &str = "question_closed";
 /// The `policy` value of a `question_answered` event: the operator answered
 /// the question gate.
 pub const ANSWERING_POLICY_OPERATOR_VIA_GATE: &str = "operator_via_gate";
-/// The `policy` value of a `question_answered` event: triage answered the
-/// question.
-pub const ANSWERING_POLICY_TRIAGE: &str = "triage";
-/// Triage could not score a question, so it went to the operator. Fields:
+/// The `policy` value of a `question_answered` event: auto-answer answered
+/// the question.
+pub const ANSWERING_POLICY_TRIAGE: &str = "auto_answer";
+/// The `question_asked` key holding the object auto-answer scored.
+pub const AUTO_ANSWER_KEY: &str = "auto_answer";
+/// Auto-answer could not score a question, so it went to the operator. Fields:
 /// `question_id`, `run_started_at`, `reason`
 /// ([`crate::triage::FallbackReason::as_str`]), `detail`. `detail` never
 /// carries response-body text or the API key: an HTTP failure is
 /// `HTTP <code> <fixed reason>`.
-pub const TRIAGE_FALLBACK: &str = "triage_fallback";
-/// The operator replaced an answer triage gave. Fields: `question_id`,
+pub const TRIAGE_FALLBACK: &str = "auto_answer_fallback";
+/// The operator replaced an answer auto-answer gave. Fields: `question_id`,
 /// `override_id` (a fresh [`crate::question::new_question_id`]), `answer`,
-/// `was` (the triage answer it replaces), `overridden_by`, `run_started_at`.
+/// `was` (the auto-answer it replaces), `overridden_by`, `run_started_at`.
 pub const QUESTION_OVERRIDDEN: &str = "question_overridden";
 /// A launched agent's prompt carried these overrides. Fields:
 /// `run_started_at`, `override_ids` (array of `override_id`).
@@ -685,6 +688,9 @@ mod tests {
         assert_eq!(QUESTION_ANSWERED, "question_answered");
         assert_eq!(QUESTION_CLOSED, "question_closed");
         assert_eq!(ANSWERING_POLICY_OPERATOR_VIA_GATE, "operator_via_gate");
+        assert_eq!(ANSWERING_POLICY_TRIAGE, "auto_answer");
+        assert_eq!(AUTO_ANSWER_KEY, "auto_answer");
+        assert_eq!(TRIAGE_FALLBACK, "auto_answer_fallback");
         // Control: a gate event still describes by its stage.
         assert_eq!(
             describe(&serde_json::json!({"event": "gate_fired", "stage": "validate"})),
