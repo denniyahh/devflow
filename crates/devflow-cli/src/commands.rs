@@ -6078,9 +6078,7 @@ fn ledger_override_report_by(
     }
     let ledger = history::ledger(project_root, phase);
     let entry = ledger
-        .decided
-        .iter()
-        .chain(&ledger.escalated)
+        .entries()
         .find(|entry| entry.question_id == question_id)
         .ok_or_else(|| {
             CliError::Message(format!(

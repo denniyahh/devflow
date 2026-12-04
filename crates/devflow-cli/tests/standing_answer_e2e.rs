@@ -633,8 +633,14 @@ fn the_operator_overrides_a_rule_answer_from_the_ledger() {
     );
     let overridden = fixture.events_named("question_overridden");
     assert_eq!(overridden.len(), 1, "{overridden:#?}");
-    assert_eq!(overridden[0]["answer"]["option_id"], "skip", "{overridden:#?}");
-    assert_eq!(overridden[0]["was"]["option_id"], "research", "{overridden:#?}");
+    assert_eq!(
+        overridden[0]["answer"]["option_id"], "skip",
+        "{overridden:#?}"
+    );
+    assert_eq!(
+        overridden[0]["was"]["option_id"], "research",
+        "{overridden:#?}"
+    );
 
     let after = devflow_core::corpus::mine_project(fixture.root(), "p", &[]);
     assert_eq!(after.entries.len(), 1, "{:?}", after.entries);

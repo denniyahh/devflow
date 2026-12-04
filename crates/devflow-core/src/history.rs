@@ -1,4 +1,6 @@
-//! Read-only per-phase attempt history assembled from existing DevFlow stores.
+//! Read-only per-phase attempt history assembled from existing DevFlow stores,
+//! and the phase's decision ledger: questions auto-answer decided, questions
+//! an operator standing answer decided, and questions escalated to the operator.
 
 use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, QuestionChoice, answerer_kind};
@@ -267,14 +269,28 @@ fn text_field(value: &serde_json::Value, key: &str) -> String {
 }
 
 /// The decision ledger of one phase (D-14): a fold over the event log, with
-/// no store of its own. Questions triage decided are in `decided`; every
-/// other question, answered by the operator or not, is in `escalated`.
+/// no store of its own. Questions auto-answer decided are in `decided`,
+/// questions a standing answer decided are in `standing`; every other
+/// question, answered by the operator or not, is in `escalated`.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct Ledger {
     pub phase: PhaseId,
     pub decided: Vec<LedgerEntry>,
+    /// Questions an operator-written standing answer (`[[standing_answer]]`
+    /// in devflow.toml) decided, D-07 of Phase 54.4.
+    pub standing: Vec<LedgerEntry>,
     pub escalated: Vec<LedgerEntry>,
+}
+
+impl Ledger {
+    /// Every entry of every section: `decided`, `standing`, then `escalated`.
+    pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
+        self.decided
+            .iter()
+            .chain(&self.standing)
+            .chain(&self.escalated)
+    }
 }
 
 /// One question in a [`Ledger`]. An optional field the log did not record
@@ -308,6 +324,10 @@ pub struct LedgerEntry {
     /// thresholds in force. Serialized as `auto_answer`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_answer: Option<serde_json::Value>,
+    /// The standing answer that decided the question, `{name, option_id}`,
+    /// as its `question_asked` recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standing_answer: Option<serde_json::Value>,
     /// Why the question went to the operator; absent for a decided one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -396,13 +416,17 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
         apply_event(&mut entries[index], *timestamp, event, &mut resolved, index);
     }
 
-    let (mut decided, mut escalated) = (Vec::new(), Vec::new());
+    let (mut decided, mut standing, mut escalated) = (Vec::new(), Vec::new(), Vec::new());
     for mut entry in entries {
         entry.effective_answer = entry
             .overrides
             .last()
             .map(|last| last.answer.clone())
             .or_else(|| entry.answer.clone());
+        if entry.policy.as_deref() == Some(events::ANSWERING_POLICY_STANDING_ANSWER) {
+            standing.push(entry);
+            continue;
+        }
         entry.reason = escalation_reason(entry.auto_answer.as_ref());
         if entry.reason.is_none() {
             decided.push(entry);
@@ -413,6 +437,7 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
     Ledger {
         phase,
         decided,
+        standing,
         escalated,
     }
 }
@@ -431,6 +456,7 @@ fn asked_entry(question_id: String, asked_at: u64, event: &serde_json::Value) ->
         gate_id: string_field(event, "gate_id"),
         run_started_at: string_field(event, "run_started_at"),
         auto_answer: events::auto_answer_object(event).cloned(),
+        standing_answer: event.get(events::STANDING_ANSWER_KEY).cloned(),
         reason: None,
         fallback: None,
         answer: None,
@@ -591,11 +617,13 @@ fn choice_field(event: &serde_json::Value, key: &str) -> Option<QuestionChoice> 
     serde_json::from_value(event.get(key)?.clone()).ok()
 }
 
-/// The ledger as text: a `Decided (N)` section, then `Escalated (N)`.
+/// The ledger as text: a `Decided (N)` section, then `Standing answers (N)`,
+/// then `Escalated (N)`.
 pub fn render_ledger(ledger: &Ledger) -> String {
     let mut rendered = format!("decision ledger for phase {}\n", ledger.phase);
     for (heading, entries) in [
         ("Decided", &ledger.decided),
+        ("Standing answers", &ledger.standing),
         ("Escalated", &ledger.escalated),
     ] {
         rendered.push_str(&format!("{heading} ({})\n", entries.len()));
@@ -637,6 +665,13 @@ fn ledger_entry_block(entry: &LedgerEntry) -> String {
     }
     if let Some(auto_answer) = &entry.auto_answer {
         block.push_str(&format!("    {}\n", auto_answer_line(auto_answer, true)));
+    }
+    if let Some(rule) = &entry.standing_answer {
+        block.push_str(&format!(
+            "    standing answer: {} chose {}\n",
+            text_field(rule, "name"),
+            text_field(rule, "option_id")
+        ));
     }
     if let Some(fallback) = &entry.fallback {
         block.push_str(&format!(
