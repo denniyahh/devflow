@@ -68,6 +68,51 @@ sets `enabled = true`, also list in `exclude_label_phases` every phase whose
 recorded answers were not yours (answered by an agent or a default), so they
 are never used as evidence of how you answer.
 
+## Standing answers (`[[standing_answer]]`)
+
+A standing answer is a rule you write once: when an agent asks a question that
+starts with a given text, DevFlow gives your answer for you, with no gate and
+no Jev call. It is recorded as answered by `rule:<name>`, so the ledger shows
+which rule answered. Write one `[[standing_answer]]` table per rule:
+
+```toml
+# GSD's plan-phase asks "Research before planning Phase N: ...?"; take its
+# recommendation when it is research.
+[[standing_answer]]
+name = "research-first"
+question_prefix = "Research before planning"
+recommended = "research"
+```
+
+| Key | Meaning |
+|---|---|
+| `name` | The rule's name, recorded as `rule:<name>`: 1-32 of lowercase letters, digits, `-` and `_`, starting with a letter or digit, unique among the rules |
+| `question_prefix` | The start of the question text, matched exactly and case-sensitively; not empty |
+| `recommended` | An option id: answer with it when the agent recommends that option |
+| `option` | An option id: answer with it whenever the question offers it |
+
+A rule has exactly one of `recommended` and `option`.
+
+How rules apply:
+
+- Rules run before auto-answer, whether auto-answer is on or off;
+  `--no-auto-answer` does not turn them off.
+- A `blocking-human` question always reaches you; no rule answers it.
+- A question whose text matches a `recommended` rule but whose recommendation
+  is another option, or none, reaches you at a gate and is never auto-answered
+  (#379): the rule says what you answer only when the agent recommends its
+  option.
+- When matching rules disagree, or a rule's option is not offered, the
+  question goes on as if no rule matched (to auto-answer, then to you), and a
+  `standing_answer_skipped` event records why.
+- A rule that is invalid (a bad or duplicated `name`, an empty
+  `question_prefix`, both or neither of `recommended` and `option`, an unknown
+  key) is ignored with a `warning:` line, which `devflow status` prints.
+
+Deleting a table turns its rule off. A rule answer can be replaced with
+`devflow ledger override`, and rule answers never count as your answers when
+auto-answer learns how you answer.
+
 ## `devflow start` flags
 
 | Flag | Description |
