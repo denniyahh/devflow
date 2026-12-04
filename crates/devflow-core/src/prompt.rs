@@ -1821,8 +1821,7 @@ mod tests {
     fn missing_answerer_fragments(policy: &str) -> Vec<&'static str> {
         [
             "## Questions go through `devflow_ask`\n",
-            "DevFlow triage",
-            "the operator's triage policy",
+            "auto-answer (Jev)",
             "`answered_by`",
         ]
         .into_iter()
@@ -1846,6 +1845,18 @@ mod tests {
             missing_answerer_fragments(&without_answerer).contains(&"`answered_by`"),
             "{without_answerer}"
         );
+    }
+
+    /// D-03 (54.4): the policy names the feature auto-answer (Jev), never
+    /// triage.
+    #[test]
+    fn the_ask_policy_names_no_triage() {
+        let names_triage = |policy: &str| policy.to_lowercase().contains("triage");
+        assert!(!names_triage(ASK_POLICY), "{ASK_POLICY}");
+
+        // Control: the same check finds the old name when it is put back.
+        let renamed_back = ASK_POLICY.replace("auto-answer (Jev)", "triage");
+        assert!(names_triage(&renamed_back), "{renamed_back}");
     }
 
     /// D-14/D-15 (47-CONTEXT.md): the Claude/OpenCode loop-back Code prompt is
