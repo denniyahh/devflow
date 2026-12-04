@@ -594,6 +594,7 @@ pub fn record_if_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auto_answer::PrecedentAnswer;
     use serde_json::{Value, json};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -755,5 +756,229 @@ mod tests {
         let third = prepare_proposal(&root, &config()).unwrap().unwrap();
         assert!(commit_proposal(&root, &third).unwrap());
         assert_eq!(history_lines(&root).len(), 2);
+    }
+
+    fn overridden(qid: &str, ts: u64, answer: Value, by: &str) -> Value {
+        json!({
+            "v": 1, "ts": ts, "phase": 54, "event": "question_overridden",
+            "question_id": qid, "override_id": format!("o-{qid}-{ts}"),
+            "answer": answer, "was": {"option_id": "a"}, "overridden_by": by,
+            "run_started_at": 1,
+        })
+    }
+
+    fn closed(qid: &str, ts: u64) -> Value {
+        json!({
+            "v": 1, "ts": ts, "phase": 54, "event": "question_closed",
+            "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+            "reason": "run_stopped", "closed_by": null,
+        })
+    }
+
+    fn option_a() -> Value {
+        json!({"option_id": "a"})
+    }
+
+    fn label_ids(window: &Window) -> Vec<&str> {
+        window
+            .labels
+            .iter()
+            .map(|label| label.entry_id.as_str())
+            .collect()
+    }
+
+    fn window_of(events: &[Value], config: &AutoAnswerConfig) -> Window {
+        let (_dir, root) = project();
+        write_events(&root, events);
+        window(&root, config).unwrap()
+    }
+
+    #[test]
+    fn only_operator_labels_are_window_labels() {
+        let mut events = Vec::new();
+        for (n, by) in ["op", "agent:pi", "auto:jev", "rule:research-first"]
+            .iter()
+            .enumerate()
+        {
+            let qid = format!("q{n}");
+            let ts = 10 * n as u64 + 1;
+            events.push(scored(&qid, ts, 0.99, 0.99));
+            events.push(answered(&qid, ts + 1, option_a(), by));
+        }
+
+        let window = window_of(&events, &config());
+
+        assert_eq!(label_ids(&window), ["events:q0"]);
+        assert_eq!(window.labels_total, 1);
+    }
+
+    #[test]
+    fn an_operator_override_of_an_auto_answer_is_a_label() {
+        let auto_answered = [
+            scored("q1", 1, 0.99, 0.99),
+            answered("q1", 2, option_a(), "auto:jev"),
+        ];
+        let mut by_operator = auto_answered.to_vec();
+        by_operator.push(overridden("q1", 3, json!({"option_id": "b"}), "op"));
+        let mut by_agent = auto_answered.to_vec();
+        by_agent.push(overridden("q1", 3, json!({"option_id": "b"}), "agent:pi"));
+
+        let window = window_of(&by_operator, &config());
+        assert_eq!(label_ids(&window), ["events:q1"]);
+        assert_eq!(
+            window.labels[0].operator_answer,
+            PrecedentAnswer::Option {
+                option_id: "b".to_string()
+            }
+        );
+        assert_eq!(window_of(&by_agent, &config()).labels_total, 0);
+    }
+
+    #[test]
+    fn only_the_configured_models_scores_count() {
+        let mut events = Vec::new();
+        for n in 0..5u64 {
+            let qid = format!("q{n}");
+            let model = if n < 3 { "jev-1.13.0" } else { MODEL };
+            events.push(asked_with(
+                &qid,
+                10 * n + 1,
+                "auto_answer",
+                scores(0.99, 0.99, model),
+            ));
+            events.push(answered(&qid, 10 * n + 2, option_a(), "op"));
+        }
+
+        let window = window_of(&events, &config());
+
+        assert_eq!(window.model, MODEL);
+        assert_eq!(window.labels_total, 2);
+        assert_eq!(label_ids(&window), ["events:q3", "events:q4"]);
+    }
+
+    #[test]
+    fn unscored_and_closed_questions_are_not_labels() {
+        let events = [
+            asked_with("q1", 1, "auto_answer", Value::Null),
+            answered("q1", 2, option_a(), "op"),
+            asked_with(
+                "q2",
+                3,
+                "auto_answer",
+                json!({"outcome": "escalated", "reason": "blocking_human"}),
+            ),
+            answered("q2", 4, option_a(), "op"),
+            asked_with("q3", 5, "auto_answer", json!({"outcome": "fallback"})),
+            answered("q3", 6, option_a(), "op"),
+            scored("q4", 7, 0.99, 0.99),
+            closed("q4", 8),
+            answered("q4", 9, option_a(), "op"),
+        ];
+
+        let window = window_of(&events, &config());
+
+        assert_eq!(window.labels_total, 0, "{:?}", label_ids(&window));
+    }
+
+    #[test]
+    fn excluded_phases_give_no_window_labels() {
+        let mut other_phase = scored("q2", 3, 0.99, 0.99);
+        other_phase["phase"] = json!(53);
+        let events = [
+            scored("q1", 1, 0.99, 0.99),
+            answered("q1", 2, option_a(), "op"),
+            other_phase,
+            answered("q2", 4, option_a(), "op"),
+        ];
+        let mut config = config();
+        config.exclude_label_phases = vec![PhaseId::new(54)];
+
+        let window = window_of(&events, &config);
+
+        assert_eq!(label_ids(&window), ["events:q2"]);
+    }
+
+    #[test]
+    fn the_window_keeps_the_last_200_labels() {
+        let window = window_of(&agreeing_labels(0, 201), &config());
+
+        assert_eq!(window.labels_total, 201);
+        assert_eq!(window.labels.len(), WINDOW_LABELS);
+        let ids = label_ids(&window);
+        assert_eq!(ids.first(), Some(&"events:q1"));
+        assert_eq!(ids.last(), Some(&"events:q200"));
+        assert!(!ids.contains(&"events:q0"));
+    }
+
+    #[test]
+    fn equal_label_times_keep_log_order() {
+        let events = [
+            scored("q2", 1, 0.99, 0.99),
+            scored("q1", 1, 0.99, 0.99),
+            answered("q2", 5, option_a(), "op"),
+            answered("q1", 5, option_a(), "op"),
+        ];
+
+        let window = window_of(&events, &config());
+
+        assert_eq!(label_ids(&window), ["events:q2", "events:q1"]);
+        assert_eq!(window.last_label.as_deref(), Some("5:q1"));
+    }
+
+    #[test]
+    fn an_overridden_question_is_ordered_by_its_override() {
+        let events = [
+            scored("q1", 0, 0.99, 0.99),
+            answered("q1", 1, option_a(), "auto:jev"),
+            scored("q2", 9, 0.99, 0.99),
+            answered("q2", 10, option_a(), "op"),
+            overridden("q1", 50, json!({"option_id": "b"}), "op"),
+        ];
+
+        let window = window_of(&events, &config());
+
+        assert_eq!(label_ids(&window), ["events:q2", "events:q1"]);
+        assert_eq!(window.last_label.as_deref(), Some("50:q1"));
+    }
+
+    #[test]
+    fn scores_recorded_under_the_old_key_are_labels() {
+        let events = [
+            asked_with("q1", 1, "triage", scores(0.99, 0.99, MODEL)),
+            answered("q1", 2, option_a(), "op"),
+        ];
+
+        let window = window_of(&events, &config());
+
+        assert_eq!(label_ids(&window), ["events:q1"]);
+    }
+
+    #[test]
+    fn no_log_is_an_empty_window() {
+        let (_dir, root) = project();
+
+        let window = window(&root, &config()).unwrap();
+
+        assert_eq!(window.labels_total, 0);
+        assert_eq!(record_if_due(&root, &config()).unwrap(), None);
+        assert!(!root.join(".devflow").exists());
+    }
+
+    #[test]
+    fn an_unreadable_event_log_is_an_error_not_an_empty_window() {
+        let (_dir, root) = project();
+        std::fs::create_dir_all(root.join(".devflow").join("events.jsonl")).unwrap();
+
+        let window = window(&root, &config());
+
+        assert!(window.is_err(), "an unreadable log read as {window:?}");
+        assert!(record_if_due(&root, &config()).is_err());
+        assert!(!calibration_path(&root).exists());
+        assert!(!calibration_lock_path(&root).exists());
+        assert!(corpus::read_events_strict(&root).is_err());
+        let (_empty_dir, empty_root) = project();
+        let (events, unreadable) = corpus::read_events_strict(&empty_root).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(unreadable, 0);
     }
 }
