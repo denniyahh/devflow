@@ -317,13 +317,15 @@ pub struct State {
     /// identically.
     #[serde(default)]
     pub rate_limit_auto_relaunch_used: bool,
-    /// Whether decision triage is turned off for this run (Phase 54).
+    /// Whether auto-answer (Jev) is turned off for this run (Phase 54,
+    /// `--no-auto-answer`), saved under the key `auto_answer_off`.
     ///
-    /// `false` means EITHER "triage was not turned off for this run" OR "the
-    /// state was written by a binary predating this field" — both behave
-    /// identically.
+    /// `false` means EITHER "auto-answer was not turned off for this run" OR
+    /// "the state has no `auto_answer_off` key" (a binary predating the field,
+    /// or one that wrote the pre-rename key `triage_off`, which is ignored, not
+    /// migrated) — all behave identically.
     #[serde(default)]
-    pub triage_off: bool,
+    pub auto_answer_off: bool,
     /// The fix type of the Code pass in flight (Phase 51 D-09).
     ///
     /// Set by a loop-back to Code in the same write that enters Code, and
@@ -550,7 +552,7 @@ impl State {
             fallback_agent: None,
             fallback_consumed: false,
             rate_limit_auto_relaunch_used: false,
-            triage_off: false,
+            auto_answer_off: false,
             code_fix: None,
             code_fix_note: None,
             code_fix_report: None,
@@ -1596,9 +1598,11 @@ mod tests {
         );
     }
 
-    /// A state written before `triage_off` existed loads with triage on.
+    /// A state without the `auto_answer_off` key loads with auto-answer on, and
+    /// so does one carrying the pre-rename key `triage_off`, which is ignored,
+    /// not migrated. A set flag is saved under `auto_answer_off` only.
     #[test]
-    fn a_state_without_triage_off_loads_as_on() {
+    fn a_state_without_auto_answer_off_loads_as_on() {
         let predating = r#"{
             "stage": "code",
             "phase": 1,
@@ -1608,11 +1612,26 @@ mod tests {
             "project_root": "/repo"
         }"#;
         let loaded: State = serde_json::from_str(predating).unwrap();
-        assert!(!loaded.triage_off);
+        assert!(!loaded.auto_answer_off, "no key loads as on");
+        let old_key = predating.replace(
+            "\"project_root\": \"/repo\"",
+            "\"project_root\": \"/repo\", \"triage_off\": true",
+        );
+        assert!(old_key.contains("\"triage_off\": true"), "{old_key}");
+        let from_old_key: State = serde_json::from_str(&old_key).unwrap();
+        assert!(
+            !from_old_key.auto_answer_off,
+            "the pre-rename key is ignored: {old_key}"
+        );
         let mut off = loaded;
-        off.triage_off = true;
+        off.auto_answer_off = true;
         let json = serde_json::to_string(&off).unwrap();
+        assert!(json.contains("\"auto_answer_off\":true"), "{json}");
+        assert!(!json.contains("triage_off"), "{json}");
         let reloaded: State = serde_json::from_str(&json).unwrap();
-        assert!(reloaded.triage_off, "a set flag survives a save: {json}");
+        assert!(
+            reloaded.auto_answer_off,
+            "a set flag survives a save: {json}"
+        );
     }
 }

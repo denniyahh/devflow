@@ -339,6 +339,47 @@ fn the_ledger_survives_discard() {
     assert_eq!(ids, ["q-run", "q-other"], "{json}");
 }
 
+/// D-16: `.devflow/calibration.jsonl` survives `devflow discard` byte for
+/// byte, like the event log. Control: the gate request and waiter planted
+/// beside it are removed and the log gains one `run_discarded`, so the
+/// discard ran and removed what it removes.
+#[test]
+fn the_calibration_history_survives_discard() {
+    let (case, _) = case_with_a_run(PhaseId::new(83));
+    let gate = Gates::open_gate(
+        &case.root,
+        case.phase,
+        Stage::Code,
+        GateKind::StageFailure,
+        "a gate a killed run left",
+    )
+    .expect("open the gate")
+    .gate_id;
+    drop(Gates::register_waiter(&case.root, case.phase, Stage::Code, &gate).expect("register"));
+    assert_eq!(case.gate_files().len(), 2, "fixture: request and waiter");
+    let history = devflow_core::calibration::calibration_path(&case.root);
+    let proposal = serde_json::json!({
+        "v": 1, "record": "proposal", "proposal_id": "a1b2c3d4e5f60718", "ts": 1,
+        "model": devflow_core::auto_answer::DEFAULT_MODEL, "labels_total": 20,
+        "window_labels": 20, "last_label": "20:q20", "outcome": "escalate_all",
+        "pre_check_threshold": null, "threshold": null,
+        "rule_pre_check": {"choice": "none_qualifies"},
+        "rule_option": {"choice": "not_computed"},
+        "proposed_pre_check": null, "proposed_option": null, "bounded_by": [],
+        "in_force_threshold": 0.92, "in_force_pre_check_threshold": 0.37,
+        "explicit_threshold": null, "explicit_pre_check_threshold": null,
+    });
+    fs::write(&history, format!("{proposal}\n")).unwrap();
+    let before = fs::read(&history).unwrap();
+
+    let out = case.discard();
+    assert!(out.status.success(), "discard refused:\n{}", text(&out));
+    assert_eq!(fs::read(&history).unwrap(), before, "the history changed");
+    assert!(case.gate_files().is_empty(), "{:?}", case.gate_files());
+    let after = case.log();
+    assert_eq!(run_discarded_events(&after).len(), 1, "{after}");
+}
+
 /// T-54-35: a discard whose `run_discarded` record cannot be written removes
 /// nothing. Control: the same fixture with a writable log is removed and
 /// gains the record.

@@ -318,8 +318,13 @@ pub struct AskAnswer {
     pub answered_at: String,
 }
 
+/// The `answered_by` prefix of an auto-answer a binary before the auto-answer
+/// rename recorded (`triage:jev`). Read only, to fold event logs that binary
+/// wrote; never written.
+pub const LEGACY_ANSWERER_PREFIX: &str = "triage:";
+
 /// The kind of answerer an `answered_by` / `responded_by` string names (#343,
-/// D-13). Only [`AnswererKind::Operator`] answers count as triage reference
+/// D-13). Only [`AnswererKind::Operator`] answers count as auto-answer reference
 /// labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -328,21 +333,29 @@ pub enum AnswererKind {
     Operator,
     /// An agent answering for the operator, `agent:<name>`.
     Agent,
-    /// DevFlow's own triage, `triage:<model>`.
-    Triage,
+    /// DevFlow's own auto-answer, `auto:<model>` (or
+    /// [`LEGACY_ANSWERER_PREFIX`]`<model>` in a log written before the
+    /// rename).
+    AutoAnswer,
     /// Nobody recorded: `unknown`, which `devflow_ask` writes when a response
     /// names no answerer, or a blank string.
     Unknown,
+    /// An operator-written standing answer, `rule:<name>` (#379): never an
+    /// operator label (D-01).
+    Rule,
 }
 
-/// Classify `answered_by` by its prefix: `agent:` is an agent, `triage:` is
-/// triage, `unknown` or blank is unknown, and every other name is the operator.
+/// Classify `answered_by` by its prefix: `agent:` is an agent, `auto:` (and
+/// the recorded `triage:`) is auto-answer, `rule:` is a standing answer,
+/// `unknown` or blank is unknown, and every other name is the operator.
 #[must_use]
 pub fn answerer_kind(answered_by: &str) -> AnswererKind {
     if answered_by.starts_with("agent:") {
         AnswererKind::Agent
-    } else if answered_by.starts_with("triage:") {
-        AnswererKind::Triage
+    } else if answered_by.starts_with("auto:") || answered_by.starts_with(LEGACY_ANSWERER_PREFIX) {
+        AnswererKind::AutoAnswer
+    } else if answered_by.starts_with(crate::standing_answer::RULE_ANSWERER_PREFIX) {
+        AnswererKind::Rule
     } else if answered_by.trim().is_empty() || answered_by == "unknown" {
         AnswererKind::Unknown
     } else {
@@ -384,8 +397,11 @@ mod tests {
         for (answered_by, kind) in [
             ("denniyahh", AnswererKind::Operator),
             ("devflow-cli", AnswererKind::Operator),
+            ("op", AnswererKind::Operator),
             ("agent:claude", AnswererKind::Agent),
-            ("triage:jev", AnswererKind::Triage),
+            ("triage:jev", AnswererKind::AutoAnswer),
+            ("auto:jev", AnswererKind::AutoAnswer),
+            ("rule:research-first", AnswererKind::Rule),
             ("unknown", AnswererKind::Unknown),
             ("", AnswererKind::Unknown),
         ] {

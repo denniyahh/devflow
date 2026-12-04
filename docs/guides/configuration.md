@@ -17,15 +17,15 @@ it. A key that names no agent, or a `devflow.toml` that does not
 parse, still refuses `devflow start` even when `--fallback-agent` is given. See
 OPERATIONS.md's rate-limit failover section for what the fallback does.
 
-## Decision triage (`[triage]`)
+## Auto-answer (`[auto_answer]`)
 
-Decision triage asks TypeSafe's Jev model whether a question an agent asks
+Auto-answer (Jev) asks TypeSafe's Jev model whether a question an agent asks
 can be answered the way you answered earlier ones, and answers it when both
 scores reach their thresholds; every other question waits for you as before.
 It is off unless `devflow.toml` turns it on:
 
 ```toml
-[triage]
+[auto_answer]
 enabled = true
 threshold = 0.9            # least probability of the chosen option that decides
 pre_check_threshold = 0.7  # least probability that you would take an offered option at all
@@ -36,29 +36,95 @@ exclude_label_phases = [51, "52.1"]
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | `false` | Whether triage runs. No `[triage]` table, or no `enabled` key, means off |
+| `enabled` | `false` | Whether auto-answer runs. No `[auto_answer]` table, or no `enabled` key, means off |
 | `threshold` | 0.92 | A question is decided only when the chosen option's probability is at least this value |
 | `pre_check_threshold` | 0.37 | ...and the probability that you would accept an offered option as offered is at least this value |
 | `model` | `jev-1.14.0` | The versioned model id sent; a response from any other model is not used |
-| `timeout_secs` | 10 | How long one triage request may take |
+| `timeout_secs` | 10 | How long one auto-answer request may take |
 | `exclude_label_phases` | empty | Phases whose recorded answers are not used as examples of how you answer |
+| `audit_rate` | 0.1 | The share of questions auto-answer would decide that it sends to you anyway, so its accuracy keeps being measured on exactly those questions; `0` turns auditing off |
 
 Both comparisons are "at least": a score equal to its threshold decides. The
 defaults are the values the Phase 54 measurement on the operator's own answers
 chose (`.planning/phases/54-decision-triage/54-BAKEOFF.md`).
 A `blocking-human` question always goes to you, whatever the thresholds.
+`devflow start --no-auto-answer` (or `devflow resume --no-auto-answer`) turns
+it off for one run.
 
-Triage fails safe. A threshold that is not a number in [0, 1], a `model` that
-is not a non-empty string, or an `exclude_label_phases` entry that is not a
-phase id makes triage escalate every question; an `enabled` that is not
-`true` or `false`, or a `devflow.toml` that does not parse, turns triage off;
-a bad `timeout_secs` uses the default. Each case writes a `warning:` line
-naming the key. An unknown key in `[triage]` is ignored with a warning.
+Changing `model` starts a new calibration, and a model other than the one the
+defaults were measured for has no default thresholds: it sends every question
+to you, while Jev scores each, until a calibration is approved or thresholds
+are set (see [Calibration](../../OPERATIONS.md#calibration)).
+
+Setting `threshold` or `pre_check_threshold` fixes that value: an approved
+calibration no longer changes it. Leaving them unset lets approved calibrations
+change them (see [Calibration](../../OPERATIONS.md#calibration)).
+
+Auto-answer fails safe. A threshold that is not a number in [0, 1], a `model`
+that is not a non-empty string, or an `exclude_label_phases` entry that is not a
+phase id makes auto-answer escalate every question; an `enabled` that is not
+`true` or `false`, or a `devflow.toml` that does not parse, turns auto-answer
+off; a bad `timeout_secs` uses the default; an `audit_rate` that is not a
+number in [0, 1] audits every question auto-answer would decide. Each case writes a `warning:` line
+naming the key. An unknown key in `[auto_answer]` is ignored with a warning.
+
+Renamed in 4.0: a `devflow.toml` still holding the old `[triage]` table gets a
+warning (and `status` says `auto-answer: off (devflow.toml [triage] was renamed
+to [auto_answer])` when it is the only table), and the old table is never read;
+rename it to `[auto_answer]`. Event logs written before the rename are still
+read.
 
 Example answers are read only from this file's exclusions. In the edit that
 sets `enabled = true`, also list in `exclude_label_phases` every phase whose
 recorded answers were not yours (answered by an agent or a default), so they
 are never used as evidence of how you answer.
+
+## Standing answers (`[[standing_answer]]`)
+
+A standing answer is a rule you write once: when an agent asks a question that
+starts with a given text, DevFlow gives your answer for you, with no gate and
+no Jev call. It is recorded as answered by `rule:<name>`, so the ledger shows
+which rule answered. Write one `[[standing_answer]]` table per rule:
+
+```toml
+# GSD's plan-phase asks "Research before planning Phase N: ...?"; take its
+# recommendation when it is research.
+[[standing_answer]]
+name = "research-first"
+question_prefix = "Research before planning"
+recommended = "research"
+```
+
+| Key | Meaning |
+|---|---|
+| `name` | The rule's name, recorded as `rule:<name>`: 1-32 of lowercase letters, digits, `-` and `_`, starting with a letter or digit, unique among the rules |
+| `question_prefix` | The start of the question text, matched exactly and case-sensitively; not empty |
+| `recommended` | An option id: answer with it when the agent recommends that option |
+| `option` | An option id: answer with it whenever the question offers it |
+
+A rule has exactly one of `recommended` and `option`.
+
+How rules apply:
+
+- Rules run before auto-answer, whether auto-answer is on or off;
+  `--no-auto-answer` does not turn them off.
+- A `blocking-human` question always reaches you; no rule answers it.
+- A question whose text matches a `recommended` rule but whose recommendation
+  is another option, or none, reaches you at a gate and is never auto-answered
+  (#379): the rule says what you answer only when the agent recommends its
+  option.
+- When matching rules disagree, or a rule's option is not offered, the
+  question goes on as if no rule matched (to auto-answer, then to you), and a
+  `standing_answer_skipped` event records why.
+- A rule that is invalid (a bad or duplicated `name`, an empty
+  `question_prefix`, both or neither of `recommended` and `option`, an unknown
+  key) is ignored with a `warning:` line, which `devflow status` prints. A
+  `name` another entry also uses, valid or not, is a duplicate: every entry
+  with it is ignored.
+
+Deleting a table turns its rule off. A rule answer can be replaced with
+`devflow ledger override`, and rule answers never count as your answers when
+auto-answer learns how you answer.
 
 ## `devflow start` flags
 

@@ -22,9 +22,9 @@ mod pipeline_gate;
 
 mod ask_server;
 
-mod triage_client;
+mod auto_answer_client;
 
-mod triage_score;
+mod auto_answer_score;
 
 mod phase_worktree;
 
@@ -101,10 +101,10 @@ enum Command {
         /// given. No environment variable selects it.
         #[arg(long)]
         fallback_agent: Option<AgentKind>,
-        /// Turn decision triage off for this run: every question goes to the
-        /// operator. Refused when devflow.toml does not enable triage.
+        /// Turn auto-answer off for this run: every question goes to the
+        /// operator. Refused when devflow.toml does not enable auto-answer.
         #[arg(long)]
-        no_triage: bool,
+        no_auto_answer: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -155,16 +155,16 @@ enum Command {
     /// Mines every named project, scores each question leave-one-out with the request
     /// a run sends, and writes the corpus, the scores and a counts-only report under
     /// the user data dir. Hidden: a one-off measurement, not an operator workflow.
-    #[command(name = "__triage-score", hide = true)]
+    #[command(name = "__auto-answer-score", hide = true)]
     Score {
         /// A project to mine, as `<name>=<path>`; repeatable.
         #[arg(long = "project", value_name = "NAME=PATH", required = true)]
-        projects: Vec<triage_score::ProjectArg>,
+        projects: Vec<auto_answer_score::ProjectArg>,
         /// A project's phase whose labels are left out, as `<name>:<phase>`; repeatable.
         #[arg(long = "exclude", value_name = "NAME:PHASE")]
-        excludes: Vec<triage_score::ExcludeArg>,
+        excludes: Vec<auto_answer_score::ExcludeArg>,
         /// The Jev model to score with.
-        #[arg(long, default_value = devflow_core::triage::DEFAULT_MODEL)]
+        #[arg(long, default_value = devflow_core::auto_answer::DEFAULT_MODEL)]
         model: String,
     },
     /// Resume a phase from its saved stage after a rate limit or infrastructure pause.
@@ -203,11 +203,12 @@ enum Command {
         /// NN-REVIEWS.md.
         #[arg(long)]
         reviews: bool,
-        /// Turn decision triage off for the resumed run: every question goes to
-        /// the operator. Refused when devflow.toml does not enable triage, and when
-        /// the run already has triage off; omit it to keep the run's setting.
+        /// Turn auto-answer off for this run: every question goes to the
+        /// operator. Refused when devflow.toml does not enable auto-answer, and
+        /// when the run already has auto-answer off; omit it to keep the run's
+        /// setting.
         #[arg(long)]
-        no_triage: bool,
+        no_auto_answer: bool,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -252,8 +253,8 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// List a phase's questions from the event log: those triage decided, and
-    /// those escalated to the operator with the reason, answered or not.
+    /// List a phase's questions from the event log: those auto-answer decided,
+    /// and those escalated to the operator with the reason, answered or not.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Ledger {
         #[command(subcommand)]
@@ -267,6 +268,12 @@ enum Command {
         /// Output as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Approve a threshold proposal that auto-answer calibration wrote; nothing
+    /// takes effect until the operator approves it.
+    Calibration {
+        #[command(subcommand)]
+        action: CalibrationCmd,
     },
     /// Remove what is safe to remove: a finished run, a dead start's reservation, or
     /// a worktree with no run state, once its branch is merged into the base, its
@@ -366,6 +373,20 @@ enum LedgerCmd {
         /// A new free-text answer; an empty text is refused.
         #[arg(long)]
         text: Option<String>,
+        /// Project root.
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CalibrationCmd {
+    /// Put a pending calibration proposal in force. The operator's verb:
+    /// refused for an agent-marked caller, a stale or unknown proposal, or one
+    /// for another model; nothing is written then.
+    Approve {
+        /// The proposal id `devflow status` showed.
+        proposal_id: String,
         /// Project root.
         #[arg(long, default_value = ".")]
         project: PathBuf,
@@ -639,7 +660,7 @@ fn run() -> Result<(), CliError> {
             until,
             reviews,
             fallback_agent,
-            no_triage,
+            no_auto_answer,
             project,
         } => {
             // Worktree is the default; `--no-worktree` is the only switch.
@@ -655,7 +676,7 @@ fn run() -> Result<(), CliError> {
                 until,
                 reviews,
                 commands::FallbackSource::FlagOrConfig(fallback_agent),
-                no_triage,
+                no_auto_answer,
             )?;
             follow_and_exit(&root, phase, follow)
         }
@@ -693,7 +714,7 @@ fn run() -> Result<(), CliError> {
             projects,
             excludes,
             model,
-        } => triage_score::run_score(&triage_score::ScoreArgs {
+        } => auto_answer_score::run_score(&auto_answer_score::ScoreArgs {
             projects,
             excludes,
             model,
@@ -703,12 +724,12 @@ fn run() -> Result<(), CliError> {
             agent,
             fallback_agent,
             reviews,
-            no_triage,
+            no_auto_answer,
             project,
         } => {
             let root = project_root(project)?;
             let follow =
-                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_triage)?;
+                resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_auto_answer)?;
             follow_and_exit(&root, phase, follow)
         }
         Command::Gate { action } => match action {
@@ -826,6 +847,14 @@ fn run() -> Result<(), CliError> {
             commands::ledger_report(&project_root(project)?, phase, json)
                 .map(|report| println!("{report}"))
         }
+        Command::Calibration {
+            action:
+                CalibrationCmd::Approve {
+                    proposal_id,
+                    project,
+                },
+        } => commands::calibration_approve_report(&project_root(project)?, &proposal_id)
+            .map(|report| println!("{report}")),
         Command::Cleanup { project } => cleanup(&project_root(project)?),
         Command::Discard {
             phase,

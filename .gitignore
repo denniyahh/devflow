@@ -71,6 +71,8 @@ skills-lock.json
 .devflow/phase-*-agent-pid
 .devflow/phase-*-monitor-stop
 .devflow/events.jsonl
+.devflow/calibration.jsonl
+.devflow/.calibration.lock
 .devflow/gates/
 .devflow/history/
 # Phase 53: the per-launch devflow_ask registration and the per-stage ask lock

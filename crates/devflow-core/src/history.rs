@@ -1,8 +1,10 @@
-//! Read-only per-phase attempt history assembled from existing DevFlow stores.
+//! Read-only per-phase attempt history assembled from existing DevFlow stores,
+//! and the phase's decision ledger: questions auto-answer decided, questions
+//! an operator standing answer decided, and questions escalated to the operator.
 
 use crate::phase_id::PhaseId;
 use crate::question::{AnswererKind, QuestionChoice, answerer_kind};
-use crate::{agent_result, events, gates};
+use crate::{agent_result, events, gates, question};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -149,7 +151,7 @@ fn resolved_question_ids(timeline: &AttemptTimeline) -> HashSet<&str> {
 }
 
 /// The indented sub-lines for a question, override, triage fallback,
-/// override delivery or run discard event (D-16); empty for any other event. Only the first answer or close recorded for a `question_id` is
+/// standing-answer skip, override delivery or run discard event (D-16); empty for any other event. Only the first answer or close recorded for a `question_id` is
 /// applied; a later one is shown as ignored.
 fn question_rows<'a>(
     event: &'a serde_json::Value,
@@ -162,8 +164,14 @@ fn question_rows<'a>(
         Some(events::QUESTION_ASKED) => {
             let mut rows = format!("  question {id}: {}\n", text_field(event, "question"));
             rows.push_str(&format!("  options: {}\n", options_line(event)));
-            if let Some(triage) = event.get("triage").filter(|triage| triage.is_object()) {
-                rows.push_str(&format!("  {}\n", triage_line(triage)));
+            if let Some(scored) = events::auto_answer_object(event) {
+                let open = !key.is_some_and(|key| resolved.contains(key));
+                let shown = if open && is_audit(Some(scored)) {
+                    without_jev_pick(scored)
+                } else {
+                    scored.clone()
+                };
+                rows.push_str(&format!("  {}\n", auto_answer_line(&shown, false)));
             }
             if event.get("recommended").is_none() {
                 rows.push_str(&format!("  recommended: {MISSING_FIELD}\n"));
@@ -181,8 +189,8 @@ fn question_rows<'a>(
         Some(events::QUESTION_ANSWERED) => format!(
             "  answer {id}: {} by {} via {}\n",
             answer_text(event),
-            text_field(event, "answered_by"),
-            text_field(event, "policy")
+            current_answerer(&text_field(event, "answered_by")),
+            current_policy(&text_field(event, "policy"))
         ),
         Some(events::QUESTION_CLOSED) => {
             format!("  closed {id}: {}\n", text_field(event, "reason"))
@@ -195,9 +203,24 @@ fn question_rows<'a>(
                 .map_or(MISSING_FIELD.into(), answer_value_text),
             text_field(event, "overridden_by")
         ),
-        Some(events::TRIAGE_FALLBACK) => {
+        Some(_) if events::is_auto_answer_fallback(event) => {
             format!(
-                "  triage fell back for {id}: {}\n",
+                "  auto-answer fell back for {id}: {}\n",
+                text_field(event, "reason")
+            )
+        }
+        Some(events::STANDING_ANSWER_SKIPPED) => {
+            let rules = event.get("rules").and_then(|rules| rules.as_array());
+            let rules = rules.map_or(MISSING_FIELD.into(), |rules| {
+                rules
+                    .iter()
+                    .map(|rule| rule.as_str().map_or(rule.to_string(), String::from))
+                    .map(|rule| gates::render_gate_context(&rule, usize::MAX))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
+            format!(
+                "  standing answer skipped for {id}: {} ({rules})\n",
                 text_field(event, "reason")
             )
         }
@@ -267,14 +290,33 @@ fn text_field(value: &serde_json::Value, key: &str) -> String {
 }
 
 /// The decision ledger of one phase (D-14): a fold over the event log, with
-/// no store of its own. Questions triage decided are in `decided`; every
-/// other question, answered by the operator or not, is in `escalated`.
+/// no store of its own. Questions auto-answer decided are in `decided`,
+/// questions a standing answer decided are in `standing`; every other
+/// question, answered by the operator or not, is in `escalated`.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct Ledger {
     pub phase: PhaseId,
     pub decided: Vec<LedgerEntry>,
+    /// Questions an operator-written standing answer (`[[standing_answer]]`
+    /// in devflow.toml) decided, D-07 of Phase 54.4.
+    pub standing: Vec<LedgerEntry>,
+    /// Questions auto-answer would have decided that the audit draw sent to
+    /// the operator anyway (outcome `audit`, D-18 of Phase 54.4).
+    pub audited: Vec<LedgerEntry>,
     pub escalated: Vec<LedgerEntry>,
+}
+
+impl Ledger {
+    /// Every entry of every section: `decided`, `standing`, `audited`, then
+    /// `escalated`.
+    pub fn entries(&self) -> impl Iterator<Item = &LedgerEntry> {
+        self.decided
+            .iter()
+            .chain(&self.standing)
+            .chain(&self.audited)
+            .chain(&self.escalated)
+    }
 }
 
 /// One question in a [`Ledger`]. An optional field the log did not record
@@ -304,9 +346,14 @@ pub struct LedgerEntry {
     pub gate_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_started_at: Option<String>,
-    /// The `triage` object of the question: scores and thresholds in force.
+    /// The object auto-answer scored for the question: scores and
+    /// thresholds in force. Serialized as `auto_answer`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub triage: Option<serde_json::Value>,
+    pub auto_answer: Option<serde_json::Value>,
+    /// The standing answer that decided the question, `{name, option_id}`,
+    /// as its `question_asked` recorded it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standing_answer: Option<serde_json::Value>,
     /// Why the question went to the operator; absent for a decided one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -327,6 +374,11 @@ pub struct LedgerEntry {
     /// The last override's answer, else `answer`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_answer: Option<serde_json::Value>,
+    /// For an audited question the operator answered: whether the effective
+    /// answer is Jev's pick. Absent otherwise, including an audit an agent
+    /// answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jev_agreed: Option<bool>,
 }
 
 /// An operator's replacement of a triage answer, in log order.
@@ -353,8 +405,8 @@ pub struct LedgerFallback {
     pub detail: Option<String>,
 }
 
-/// The `reason` of a question that was not triaged at all.
-const NOT_TRIAGED: &str = "not_triaged";
+/// The `reason` of a question that auto-answer did not score at all.
+const NOT_AUTO_ANSWERED: &str = "not_auto_answered";
 
 /// Fold the phase's question events from `.devflow/events.jsonl` into its
 /// ledger. Only the first answer or close of a question applies, as in
@@ -395,14 +447,29 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
         apply_event(&mut entries[index], *timestamp, event, &mut resolved, index);
     }
 
-    let (mut decided, mut escalated) = (Vec::new(), Vec::new());
+    let (mut decided, mut standing, mut audited, mut escalated) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for mut entry in entries {
         entry.effective_answer = entry
             .overrides
             .last()
             .map(|last| last.answer.clone())
             .or_else(|| entry.answer.clone());
-        entry.reason = escalation_reason(entry.triage.as_ref());
+        if entry.policy.as_deref() == Some(events::ANSWERING_POLICY_STANDING_ANSWER) {
+            standing.push(entry);
+            continue;
+        }
+        if is_audit(entry.auto_answer.as_ref()) {
+            entry.jev_agreed = audit_agreement(&entry);
+            let open =
+                entry.answer.is_none() && entry.overrides.is_empty() && entry.closed.is_none();
+            if open {
+                entry.auto_answer = entry.auto_answer.as_ref().map(without_jev_pick);
+            }
+            audited.push(entry);
+            continue;
+        }
+        entry.reason = escalation_reason(entry.auto_answer.as_ref());
         if entry.reason.is_none() {
             decided.push(entry);
         } else {
@@ -412,6 +479,8 @@ pub fn ledger(project_root: &Path, phase: PhaseId) -> Ledger {
     Ledger {
         phase,
         decided,
+        standing,
+        audited,
         escalated,
     }
 }
@@ -429,7 +498,8 @@ fn asked_entry(question_id: String, asked_at: u64, event: &serde_json::Value) ->
         context: string_field(event, "context"),
         gate_id: string_field(event, "gate_id"),
         run_started_at: string_field(event, "run_started_at"),
-        triage: event.get("triage").filter(|t| t.is_object()).cloned(),
+        auto_answer: events::auto_answer_object(event).cloned(),
+        standing_answer: event.get(events::STANDING_ANSWER_KEY).cloned(),
         reason: None,
         fallback: None,
         answer: None,
@@ -438,6 +508,7 @@ fn asked_entry(question_id: String, asked_at: u64, event: &serde_json::Value) ->
         closed: None,
         overrides: Vec::new(),
         effective_answer: None,
+        jev_agreed: None,
     }
 }
 
@@ -465,7 +536,7 @@ fn apply_event(
             overridden_by: string_field(event, "overridden_by"),
             at: timestamp,
         }),
-        Some(events::TRIAGE_FALLBACK) => {
+        Some(_) if events::is_auto_answer_fallback(event) => {
             entry.fallback = Some(LedgerFallback {
                 reason: string_field(event, "reason").unwrap_or(MISSING_FIELD.into()),
                 detail: string_field(event, "detail"),
@@ -475,16 +546,59 @@ fn apply_event(
     }
 }
 
+/// The `auto_answer` outcome of a question the audit draw sent to the
+/// operator although Jev would have decided it (D-18).
+const AUDIT_OUTCOME: &str = "audit";
+
+/// The `auto_answer` keys that carry Jev's pick, hidden while an audit is
+/// open so the pick cannot anchor the operator's answer.
+const JEV_PICK_KEYS: [&str; 3] = ["top_option", "top_probability", "pre_check"];
+
+/// Whether `auto_answer` records an audited question.
+fn is_audit(auto_answer: Option<&serde_json::Value>) -> bool {
+    auto_answer
+        .and_then(|auto_answer| auto_answer.get("outcome"))
+        .and_then(|outcome| outcome.as_str())
+        == Some(AUDIT_OUTCOME)
+}
+
+/// A copy of `auto_answer` without Jev's pick.
+fn without_jev_pick(auto_answer: &serde_json::Value) -> serde_json::Value {
+    let mut shown = auto_answer.clone();
+    if let Some(fields) = shown.as_object_mut() {
+        for key in JEV_PICK_KEYS {
+            fields.remove(key);
+        }
+    }
+    shown
+}
+
+/// Whether an audited question's effective answer is Jev's pick; `None`
+/// unless the operator gave its first answer, since only the operator's
+/// unanchored answer measures Jev (an own-words answer never agrees).
+fn audit_agreement(entry: &LedgerEntry) -> Option<bool> {
+    let answered_by = entry.answered_by.as_deref()?;
+    if answerer_kind(answered_by) != AnswererKind::Operator {
+        return None;
+    }
+    let effective = entry.effective_answer.as_ref()?;
+    let pick = entry.auto_answer.as_ref()?.get("top_option")?.as_str()?;
+    let chosen = effective.get("option_id").and_then(|id| id.as_str());
+    Some(chosen == Some(pick))
+}
+
 /// `None` for a question triage decided; otherwise why it was escalated.
-fn escalation_reason(triage: Option<&serde_json::Value>) -> Option<String> {
-    let Some(triage) = triage else {
-        return Some(NOT_TRIAGED.into());
+fn escalation_reason(auto_answer: Option<&serde_json::Value>) -> Option<String> {
+    let Some(auto_answer) = auto_answer else {
+        return Some(NOT_AUTO_ANSWERED.into());
     };
-    let outcome = triage.get("outcome").and_then(|outcome| outcome.as_str());
+    let outcome = auto_answer
+        .get("outcome")
+        .and_then(|outcome| outcome.as_str());
     if outcome == Some("decided") {
         return None;
     }
-    let reason = triage.get("reason").and_then(|reason| reason.as_str());
+    let reason = auto_answer.get("reason").and_then(|reason| reason.as_str());
     Some(reason.or(outcome).unwrap_or(MISSING_FIELD).into())
 }
 
@@ -588,11 +702,14 @@ fn choice_field(event: &serde_json::Value, key: &str) -> Option<QuestionChoice> 
     serde_json::from_value(event.get(key)?.clone()).ok()
 }
 
-/// The ledger as text: a `Decided (N)` section, then `Escalated (N)`.
+/// The ledger as text: a `Decided (N)` section, then `Standing answers (N)`,
+/// `Audited (N)`, then `Escalated (N)`.
 pub fn render_ledger(ledger: &Ledger) -> String {
     let mut rendered = format!("decision ledger for phase {}\n", ledger.phase);
     for (heading, entries) in [
         ("Decided", &ledger.decided),
+        ("Standing answers", &ledger.standing),
+        ("Audited", &ledger.audited),
         ("Escalated", &ledger.escalated),
     ] {
         rendered.push_str(&format!("{heading} ({})\n", entries.len()));
@@ -632,8 +749,15 @@ fn ledger_entry_block(entry: &LedgerEntry) -> String {
     if let Some(reason) = &entry.reason {
         block.push_str(&format!("    reason: {}\n", safe_text(Some(reason))));
     }
-    if let Some(triage) = &entry.triage {
-        block.push_str(&format!("    {}\n", triage_line(triage)));
+    if let Some(auto_answer) = &entry.auto_answer {
+        block.push_str(&format!("    {}\n", auto_answer_line(auto_answer, true)));
+    }
+    if let Some(rule) = &entry.standing_answer {
+        block.push_str(&format!(
+            "    standing answer: {} chose {}\n",
+            text_field(rule, "name"),
+            text_field(rule, "option_id")
+        ));
     }
     if let Some(fallback) = &entry.fallback {
         block.push_str(&format!(
@@ -662,7 +786,35 @@ fn ledger_entry_block(entry: &LedgerEntry) -> String {
             answer_value_text(effective)
         ));
     }
+    if let Some(line) = audit_line(entry) {
+        block.push_str(&format!("    {line}\n"));
+    }
     block
+}
+
+/// `audit: ...` for an audited entry: whether Jev agreed with the operator,
+/// who answered it when that was not the operator, or that it is closed or
+/// still open.
+fn audit_line(entry: &LedgerEntry) -> Option<String> {
+    if !is_audit(entry.auto_answer.as_ref()) {
+        return None;
+    }
+    Some(match (entry.jev_agreed, &entry.answer, &entry.closed) {
+        (Some(true), _, _) => "audit: Jev agreed".into(),
+        (Some(false), _, _) => "audit: Jev disagreed".into(),
+        (None, Some(_), _) => format!(
+            "audit: answered by {}, not scored",
+            safe_text(
+                entry
+                    .answered_by
+                    .as_deref()
+                    .map(current_answerer)
+                    .as_deref()
+            )
+        ),
+        (None, None, Some(_)) => "audit: closed".into(),
+        (None, None, None) => "audit: open, Jev's pick is hidden until you answer".into(),
+    })
 }
 
 /// `answer: ...` for an answered, closed or still open question.
@@ -671,8 +823,14 @@ fn ledger_answer_line(entry: &LedgerEntry) -> String {
         (Some(answer), _) => format!(
             "answer: {} by {} via {}",
             answer_value_text(answer),
-            safe_text(entry.answered_by.as_deref()),
-            safe_text(entry.policy.as_deref())
+            safe_text(
+                entry
+                    .answered_by
+                    .as_deref()
+                    .map(current_answerer)
+                    .as_deref()
+            ),
+            safe_text(entry.policy.as_deref().map(current_policy).as_deref())
         ),
         (None, Some(reason)) => format!("answer: none, closed ({})", safe_text(Some(reason))),
         (None, None) => "answer: no answer yet — answer it with devflow gate answer".into(),
@@ -684,43 +842,67 @@ fn answer_value_text(answer: &serde_json::Value) -> String {
     answer_text(&serde_json::json!({ "answer": answer }))
 }
 
-/// `triage: <outcome>, pre-check .., top probability .., model ..`.
-fn triage_line(triage: &serde_json::Value) -> String {
-    let outcome = text_field(triage, "outcome");
+/// `answered_by` as shown: an auto-answer recorded under the old prefix
+/// reads by its current `auto:` name. The ledger's data keeps what was
+/// recorded.
+fn current_answerer(answered_by: &str) -> String {
+    match answered_by.strip_prefix(question::LEGACY_ANSWERER_PREFIX) {
+        Some(model) => format!("auto:{model}"),
+        None => answered_by.to_string(),
+    }
+}
+
+/// `policy` as shown: an auto-answer policy recorded under the old name
+/// reads by its current one.
+fn current_policy(policy: &str) -> String {
+    if policy == events::LEGACY_ANSWERING_POLICY {
+        events::ANSWERING_POLICY_AUTO_ANSWER.to_string()
+    } else {
+        policy.to_string()
+    }
+}
+
+/// `auto-answer: <outcome>, pre-check .., top probability ..[, model ..]`.
+/// `with_model` is the ledger's (D-03 keeps the pinned model there);
+/// history shows no model.
+fn auto_answer_line(auto_answer: &serde_json::Value, with_model: bool) -> String {
+    let outcome = text_field(auto_answer, "outcome");
     let head = if outcome == "decided" {
-        format!("decided {}", text_field(triage, "top_option"))
-    } else if triage.get("reason").is_some() {
-        format!("{outcome} {}", text_field(triage, "reason"))
+        format!("decided {}", text_field(auto_answer, "top_option"))
+    } else if auto_answer.get("reason").is_some() {
+        format!("{outcome} {}", text_field(auto_answer, "reason"))
     } else {
         outcome
     };
-    let pre_check = match triage.get("pre_check") {
+    let pre_check = match auto_answer.get("pre_check") {
         Some(_) => format!(
             "pre-check {} (threshold {})",
-            text_field(triage, "pre_check"),
-            text_field(triage, "pre_check_threshold")
+            text_field(auto_answer, "pre_check"),
+            text_field(auto_answer, "pre_check_threshold")
         ),
         None => format!(
             "pre-check threshold {}",
-            text_field(triage, "pre_check_threshold")
+            text_field(auto_answer, "pre_check_threshold")
         ),
     };
-    let top = match triage.get("top_probability") {
+    let top = match auto_answer.get("top_probability") {
         Some(_) => format!(
             "top probability {} for {} (threshold {})",
-            text_field(triage, "top_probability"),
-            text_field(triage, "top_option"),
-            text_field(triage, "threshold")
+            text_field(auto_answer, "top_probability"),
+            text_field(auto_answer, "top_option"),
+            text_field(auto_answer, "threshold")
         ),
         None => format!(
             "top probability threshold {}",
-            text_field(triage, "threshold")
+            text_field(auto_answer, "threshold")
         ),
     };
-    format!(
-        "triage: {head}, {pre_check}, {top}, model {}",
-        text_field(triage, "model")
-    )
+    let model = if with_model {
+        format!(", model {}", text_field(auto_answer, "model"))
+    } else {
+        String::new()
+    };
+    format!("auto-answer: {head}, {pre_check}, {top}{model}")
 }
 
 struct CaptureGeneration {
@@ -950,8 +1132,8 @@ mod tests {
 
     fn triage_answered(ts: u64, question_id: &str) -> serde_json::Value {
         let mut event = answered(ts, question_id, serde_json::json!({"option_id": "keep"}));
-        event["policy"] = serde_json::json!(events::ANSWERING_POLICY_TRIAGE);
-        event["answered_by"] = serde_json::json!("triage:jev");
+        event["policy"] = serde_json::json!(events::ANSWERING_POLICY_AUTO_ANSWER);
+        event["answered_by"] = serde_json::json!(crate::auto_answer::AUTO_ANSWERER);
         event.as_object_mut().unwrap().remove("gate_id");
         event
     }
@@ -980,6 +1162,156 @@ mod tests {
             .iter()
             .map(|entry| entry.question_id.as_str())
             .collect()
+    }
+
+    /// Three questions written with the record names of one binary: `q-1`
+    /// auto-answer decided, `q-2` fell back and the operator answered it,
+    /// `q-3` was never scored. `old` writes the names a binary before the
+    /// auto-answer rename wrote.
+    fn three_question_log(old: bool) -> Vec<serde_json::Value> {
+        let (key, policy, answerer, fallback_event) = if old {
+            ("triage", "triage", "triage:jev", "triage_fallback")
+        } else {
+            (
+                "auto_answer",
+                "auto_answer",
+                "auto:jev",
+                "auto_answer_fallback",
+            )
+        };
+        let scored = |outcome: &str, reason: Option<&str>| {
+            let mut object = serde_json::json!({
+                "outcome": outcome, "pre_check": 0.93, "top_option": "keep",
+                "top_probability": 0.91, "threshold": 0.85,
+                "pre_check_threshold": 0.8, "model": "jev-1.14.0",
+            });
+            if let Some(reason) = reason {
+                object["reason"] = serde_json::json!(reason);
+            }
+            object
+        };
+        let mut decided = asked(10, "q-1", "Keep the cache?");
+        decided[key] = scored("decided", None);
+        decided.as_object_mut().unwrap().remove("gate_id");
+        let mut decided_answer = answered(11, "q-1", serde_json::json!({"option_id": "keep"}));
+        decided_answer["policy"] = serde_json::json!(policy);
+        decided_answer["answered_by"] = serde_json::json!(answerer);
+        decided_answer.as_object_mut().unwrap().remove("gate_id");
+        let mut fell_back = asked(20, "q-2", "Drop the cache?");
+        fell_back[key] = scored("fallback", Some("timeout"));
+        let fallback = serde_json::json!({
+            "v": 1, "ts": 21, "phase": 53, "event": fallback_event,
+            "question_id": "q-2", "run_started_at": "100",
+            "reason": "timeout", "detail": "no reply in 5 s",
+        });
+        vec![
+            decided,
+            decided_answer,
+            fell_back,
+            fallback,
+            answered(22, "q-2", serde_json::json!({"option_id": "drop"})),
+            asked(30, "q-3", "Rename the cache?"),
+            answered(31, "q-3", serde_json::json!({"option_id": "keep"})),
+        ]
+    }
+
+    /// The auto-answer rows of a rendered history.
+    fn auto_answer_rows(rendered: &str) -> Vec<String> {
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("  auto-answer"))
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn an_old_name_log_folds_like_a_new_name_log() {
+        let (old, new) = (three_question_log(true), three_question_log(false));
+        let (old_ledger, new_ledger) = (ledger_of(&old), ledger_of(&new));
+
+        assert_eq!(ids(&new_ledger.decided), ["q-1"]);
+        assert_eq!(ids(&new_ledger.escalated), ["q-2", "q-3"]);
+        assert_eq!(ids(&old_ledger.decided), ids(&new_ledger.decided));
+        assert_eq!(ids(&old_ledger.escalated), ids(&new_ledger.escalated));
+        let reasons = |ledger: &Ledger| -> Vec<Option<String>> {
+            ledger.escalated.iter().map(|e| e.reason.clone()).collect()
+        };
+        assert_eq!(
+            reasons(&new_ledger),
+            [
+                Some("timeout".to_string()),
+                Some(NOT_AUTO_ANSWERED.to_string())
+            ]
+        );
+        assert_eq!(reasons(&old_ledger), reasons(&new_ledger));
+        let fallbacks = |ledger: &Ledger| -> Vec<Option<String>> {
+            ledger
+                .escalated
+                .iter()
+                .map(|e| e.fallback.as_ref().map(|f| f.reason.clone()))
+                .collect()
+        };
+        assert_eq!(fallbacks(&new_ledger), [Some("timeout".to_string()), None]);
+        assert_eq!(fallbacks(&old_ledger), fallbacks(&new_ledger));
+        let scored = |ledger: &Ledger| -> Vec<Option<serde_json::Value>> {
+            ledger
+                .decided
+                .iter()
+                .chain(&ledger.escalated)
+                .map(|e| e.auto_answer.clone())
+                .collect()
+        };
+        assert!(scored(&new_ledger)[0].is_some(), "{new_ledger:?}");
+        assert_eq!(scored(&old_ledger), scored(&new_ledger));
+
+        let json = serde_json::to_value(&new_ledger).unwrap();
+        assert_eq!(
+            json["decided"][0]["auto_answer"]["outcome"], "decided",
+            "{json}"
+        );
+        assert!(json["decided"][0].get("triage").is_none(), "{json}");
+
+        let (old_rows, new_rows) = (
+            auto_answer_rows(&render_events(&old)),
+            auto_answer_rows(&render_events(&new)),
+        );
+        assert!(
+            new_rows
+                .iter()
+                .any(|row| row.starts_with("  auto-answer: decided keep")),
+            "{new_rows:#?}"
+        );
+        assert!(
+            new_rows.contains(&"  auto-answer fell back for q-2: timeout".to_string()),
+            "{new_rows:#?}"
+        );
+        assert_eq!(old_rows, new_rows);
+    }
+
+    #[test]
+    fn history_output_names_auto_answer_and_no_model_in_either_log_format() {
+        let (old, new) = (three_question_log(true), three_question_log(false));
+        let (old_history, new_history) = (render_events(&old), render_events(&new));
+
+        assert_eq!(old_history, new_history);
+        for history in [&old_history, &new_history] {
+            assert!(!history.contains("triage"), "{history}");
+            assert!(!history.contains("jev-"), "{history}");
+            assert!(history.contains("by auto:jev via auto_answer"), "{history}");
+        }
+
+        // Control: the ledger keeps the pinned model and shows the old
+        // answerer by its current name, while its JSON keeps what was recorded.
+        let old_ledger = ledger_of(&old);
+        let ledger_text = render_ledger(&old_ledger);
+        assert!(ledger_text.contains("jev-1.14.0"), "{ledger_text}");
+        assert!(
+            ledger_text.contains("by auto:jev via auto_answer"),
+            "{ledger_text}"
+        );
+        let json = serde_json::to_value(&old_ledger).unwrap();
+        assert_eq!(json["decided"][0]["answered_by"], "triage:jev", "{json}");
+        assert_eq!(json["decided"][0]["policy"], "triage", "{json}");
     }
 
     #[test]
@@ -1024,6 +1356,217 @@ mod tests {
         assert_eq!(json["escalated"], serde_json::json!([]), "{json}");
     }
 
+    fn skipped(ts: u64, question_id: &str, reason: &str, rules: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "v": 1, "ts": ts, "phase": 53, "event": events::STANDING_ANSWER_SKIPPED,
+            "stage": "code", "question_id": question_id, "reason": reason, "rules": rules,
+        })
+    }
+
+    #[test]
+    fn a_standing_answer_skip_is_a_history_row() {
+        let rendered = render_events(&[
+            asked(10, "q-1", "Research before planning?"),
+            skipped(11, "q-1", "conflict", &["a", "b"]),
+            skipped(12, "q-1", "recommendation_differs", &["research-first"]),
+        ]);
+        assert!(
+            rendered.contains("  standing answer skipped for q-1: conflict (a, b)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "  standing answer skipped for q-1: recommendation_differs (research-first)"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_rule_answer_is_a_history_row() {
+        let mut rule_answer = answered(11, "q-1", serde_json::json!({"option_id": "research"}));
+        rule_answer["policy"] = serde_json::json!(events::ANSWERING_POLICY_STANDING_ANSWER);
+        rule_answer["answered_by"] = serde_json::json!("rule:research-first");
+        rule_answer.as_object_mut().unwrap().remove("gate_id");
+
+        let rendered = render_events(&[asked(10, "q-1", "Research before planning?"), rule_answer]);
+        assert!(
+            rendered.contains(
+                "  answer q-1: option research by rule:research-first via standing_answer"
+            ),
+            "{rendered}"
+        );
+    }
+
+    /// The question ids of the ledger JSON's `section`, empty when it has none.
+    fn section_ids<'a>(json: &'a serde_json::Value, section: &str) -> Vec<&'a str> {
+        json[section]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry["question_id"].as_str().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A question auto-answer audited: Jev picked `b` at 0.97, pre-check 0.9.
+    fn audited_asked(ts: u64, question_id: &str) -> serde_json::Value {
+        let mut event = asked(ts, question_id, "Which budget?");
+        event["options"] = serde_json::json!([
+            {"id": "a", "label": "Thirty seconds"},
+            {"id": "b", "label": "Sixty seconds"},
+        ]);
+        event["recommended"] = serde_json::json!("a");
+        event["auto_answer"] = serde_json::json!({
+            "outcome": "audit", "pre_check": 0.9, "top_option": "b",
+            "top_probability": 0.97, "threshold": 0.92,
+            "pre_check_threshold": 0.37, "model": "jev-test",
+            "audit_draw": 0.04, "audit_rate": 0.1,
+        });
+        event
+    }
+
+    /// An answer to `question_id` with option `option` by `answered_by`.
+    fn answered_by(ts: u64, question_id: &str, option: &str, by: &str) -> serde_json::Value {
+        let mut event = answered(ts, question_id, serde_json::json!({"option_id": option}));
+        event["answered_by"] = serde_json::json!(by);
+        event
+    }
+
+    /// The single entry of the ledger's `audited` section, as JSON.
+    fn only_audited(ledger: &Ledger) -> serde_json::Value {
+        let json = serde_json::to_value(ledger).unwrap();
+        let audited = json["audited"].as_array().cloned().unwrap_or_default();
+        assert_eq!(audited.len(), 1, "{json:#}");
+        audited[0].clone()
+    }
+
+    #[test]
+    fn an_open_audit_hides_jevs_pick_in_the_ledger() {
+        let ledger = ledger_of(&[audited_asked(10, "q-audit")]);
+        assert_eq!(ids(&ledger.audited), ["q-audit"]);
+        assert!(ledger.escalated.is_empty(), "{:?}", ids(&ledger.escalated));
+        let entry = only_audited(&ledger);
+        for key in ["top_option", "top_probability", "pre_check"] {
+            assert!(
+                entry["auto_answer"].get(key).is_none(),
+                "an open audit shows {key}: {entry:#}"
+            );
+        }
+        let text = render_ledger(&ledger);
+        assert!(text.contains("Audited (1)"), "{text}");
+        assert!(
+            text.contains("audit: open, Jev's pick is hidden until you answer"),
+            "{text}"
+        );
+        assert!(!text.contains("0.97"), "{text}");
+    }
+
+    #[test]
+    fn an_answered_audit_shows_the_pick_and_whether_jev_agreed() {
+        let disagreed = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "a", "op"),
+        ]);
+        let text = render_ledger(&disagreed);
+        assert!(text.contains("0.97"), "{text}");
+        assert!(text.contains("audit: Jev disagreed"), "{text}");
+        assert_eq!(only_audited(&disagreed)["jev_agreed"], false);
+
+        let agreed = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "op"),
+        ]);
+        assert!(render_ledger(&agreed).contains("audit: Jev agreed"));
+        assert_eq!(only_audited(&agreed)["jev_agreed"], true);
+
+        let overridden_to_b = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "a", "op"),
+            overridden(12, "q-audit", "b", "a"),
+        ]);
+        assert!(render_ledger(&overridden_to_b).contains("audit: Jev agreed"));
+        assert_eq!(only_audited(&overridden_to_b)["jev_agreed"], true);
+    }
+
+    #[test]
+    fn an_open_audit_hides_jevs_pick_in_history() {
+        let open = render_events(&[audited_asked(10, "q-audit")]);
+        assert!(!open.contains("0.97"), "{open}");
+        assert!(!open.contains(" for b"), "{open}");
+
+        let answered = render_events(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "a", "op"),
+        ]);
+        assert!(answered.contains("0.97"), "{answered}");
+        assert!(answered.contains(" for b"), "{answered}");
+    }
+
+    #[test]
+    fn an_agent_answer_to_an_audit_is_not_scored() {
+        let by_agent = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "agent:helper"),
+        ]);
+        assert_eq!(ids(&by_agent.audited), ["q-audit"]);
+        let entry = only_audited(&by_agent);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+        let text = render_ledger(&by_agent);
+        assert!(
+            text.contains("audit: answered by agent:helper, not scored"),
+            "{text}"
+        );
+        assert!(!text.contains("audit: Jev agreed"), "{text}");
+        assert!(!text.contains("audit: Jev disagreed"), "{text}");
+
+        let then_overridden = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "agent:helper"),
+            overridden(12, "q-audit", "b", "b"),
+        ]);
+        let entry = only_audited(&then_overridden);
+        assert!(entry.get("jev_agreed").is_none(), "{entry:#}");
+
+        // Control: the same audit answered by the operator is scored.
+        let by_operator = ledger_of(&[
+            audited_asked(10, "q-audit"),
+            answered_by(11, "q-audit", "b", "op"),
+        ]);
+        assert_eq!(only_audited(&by_operator)["jev_agreed"], true);
+        assert!(render_ledger(&by_operator).contains("audit: Jev agreed"));
+    }
+
+    #[test]
+    fn a_standing_answer_is_its_own_ledger_section() {
+        let mut rule_asked = asked(10, "q-rule", "Research before planning?");
+        rule_asked["standing_answer"] =
+            serde_json::json!({"name": "research-first", "option_id": "keep"});
+        rule_asked.as_object_mut().unwrap().remove("gate_id");
+        let mut rule_answer = answered(11, "q-rule", serde_json::json!({"option_id": "keep"}));
+        rule_answer["policy"] = serde_json::json!(events::ANSWERING_POLICY_STANDING_ANSWER);
+        rule_answer["answered_by"] = serde_json::json!("rule:research-first");
+        rule_answer.as_object_mut().unwrap().remove("gate_id");
+
+        let ledger = ledger_of(&[
+            rule_asked,
+            rule_answer,
+            asked(20, "q-op", "Drop the cache?"),
+            answered(21, "q-op", serde_json::json!({"option_id": "drop"})),
+        ]);
+
+        let json = serde_json::to_value(&ledger).unwrap();
+        assert_eq!(section_ids(&json, "standing"), ["q-rule"], "{json}");
+        assert_eq!(section_ids(&json, "escalated"), ["q-op"], "{json}");
+        assert!(section_ids(&json, "decided").is_empty(), "{json}");
+        assert_eq!(
+            json["standing"][0]["standing_answer"]["name"], "research-first",
+            "{json}"
+        );
+    }
+
     #[test]
     fn entries_keep_log_order_within_one_second() {
         let ledger = ledger_of(&[
@@ -1061,7 +1604,7 @@ mod tests {
         let second = rendered.find("override o-13: option keep (was option drop)");
         assert!(first.is_some() && second > first, "{rendered}");
         assert!(
-            rendered.contains("answer: option keep by triage:jev via triage"),
+            rendered.contains("answer: option keep by auto:jev via auto_answer"),
             "{rendered}"
         );
         assert!(
@@ -1071,11 +1614,14 @@ mod tests {
     }
 
     #[test]
-    fn a_question_without_a_triage_object_is_escalated_as_not_triaged() {
+    fn a_question_without_an_auto_answer_object_is_escalated_as_not_auto_answered() {
         let ledger = ledger_of(&[asked(10, "q-1", "Keep the cache?")]);
         assert!(ledger.decided.is_empty());
         assert_eq!(ids(&ledger.escalated), ["q-1"]);
-        assert_eq!(ledger.escalated[0].reason.as_deref(), Some("not_triaged"));
+        assert_eq!(
+            ledger.escalated[0].reason.as_deref(),
+            Some("not_auto_answered")
+        );
     }
 
     #[test]
@@ -1113,7 +1659,7 @@ mod tests {
     fn history_shows_an_override_a_fallback_and_a_discard() {
         let rendered = render_events(&[
             serde_json::json!({
-                "v": 1, "ts": 9, "phase": 53, "event": events::TRIAGE_FALLBACK,
+                "v": 1, "ts": 9, "phase": 53, "event": events::AUTO_ANSWER_FALLBACK,
                 "question_id": "q-1", "run_started_at": "100",
                 "reason": "timeout", "detail": "no answer in 5s",
             }),
@@ -1139,7 +1685,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("  triage fell back for q-1: timeout"),
+            rendered.contains("  auto-answer fell back for q-1: timeout"),
             "{rendered}"
         );
         assert!(
@@ -1158,12 +1704,12 @@ mod tests {
 
         let triage_row = rendered
             .lines()
-            .find(|line| line.starts_with("  triage: decided keep"))
+            .find(|line| line.starts_with("  auto-answer: decided keep"))
             .unwrap_or_else(|| panic!("no triage row in {rendered}"));
         assert!(triage_row.contains("pre-check 0.93"), "{triage_row}");
         assert!(triage_row.contains("top probability 0.91"), "{triage_row}");
         assert!(
-            rendered.contains("  answer q-1: option keep by triage:jev via triage"),
+            rendered.contains("  answer q-1: option keep by auto:jev via auto_answer"),
             "{rendered}"
         );
         assert!(!rendered.contains("ignored"), "{rendered}");

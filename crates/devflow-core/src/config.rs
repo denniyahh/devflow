@@ -8,11 +8,15 @@
 
 use std::path::Path;
 
-use crate::phase_id::PhaseId;
-use crate::state::AgentKind;
-use crate::triage::{
-    DEFAULT_PRE_CHECK_THRESHOLD, DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS, TriageConfig,
+use crate::auto_answer::{
+    AutoAnswerConfig, DEFAULT_AUDIT_RATE, DEFAULT_MODEL, DEFAULT_PRE_CHECK_THRESHOLD,
+    DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS, EscalateReason, ThresholdSource,
+    UNAVAILABLE_CONFIG_ERROR, UNAVAILABLE_EVENT_LOG, UNAVAILABLE_HISTORY,
 };
+use crate::calibration::{self, ProposedThresholds};
+use crate::phase_id::PhaseId;
+use crate::standing_answer::{RuleAnswer, StandingAnswer};
+use crate::state::AgentKind;
 
 /// Number of capture generations retained when not otherwise configured.
 ///
@@ -534,105 +538,206 @@ fn fallback_agent_to(
         .transpose()
 }
 
-/// Resolve `devflow.toml`'s `[triage]` table (D-07, D-09), writing a
+/// The table a binary before the auto-answer rename read. Only its presence
+/// is checked, to report it; none of its keys is read (D-05).
+pub const LEGACY_AUTO_ANSWER_TABLE: &str = "triage";
+
+/// Names the renamed table, so a leftover `[triage]` is never silently
+/// ignored.
+pub const RENAMED_TABLE_NOTE: &str = "[triage] was renamed to [auto_answer]";
+
+/// Resolve `devflow.toml`'s `[auto_answer]` table (D-07, D-09), writing a
 /// `warning:` line to stderr for every value it cannot use.
-pub fn triage_config(project_root: &Path) -> TriageConfig {
-    triage_config_to(project_root, &mut std::io::stderr())
+pub fn auto_answer_config(project_root: &Path) -> AutoAnswerConfig {
+    auto_answer_config_to(project_root, &mut std::io::stderr())
 }
 
-/// [`triage_config`], writing its warning lines to `err`.
-pub fn triage_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> TriageConfig {
-    let path = project_root.join("devflow.toml");
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return TriageConfig::default();
+/// [`auto_answer_config`], writing its warning lines to `err`.
+pub fn auto_answer_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> AutoAnswerConfig {
+    auto_answer_config_in(project_root, &read_devflow_toml(project_root), err)
+}
+
+/// What one read of `devflow.toml` found.
+enum DevflowToml {
+    /// The file does not exist.
+    Missing,
+    /// The file exists but could not be read as UTF-8 text.
+    Unreadable(std::io::Error),
+    /// The file was read but is not TOML; holds the parser's message.
+    Unparsable(String),
+    /// The file's top-level table.
+    Parsed(toml::Table),
+}
+
+/// Read and parse `devflow.toml` once.
+fn read_devflow_toml(project_root: &Path) -> DevflowToml {
+    match std::fs::read_to_string(project_root.join("devflow.toml")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DevflowToml::Missing,
+        Err(error) => DevflowToml::Unreadable(error),
+        Ok(contents) => match toml::from_str::<toml::Table>(&contents) {
+            Ok(table) => DevflowToml::Parsed(table),
+            Err(error) => DevflowToml::Unparsable(error.message().to_string()),
+        },
+    }
+}
+
+/// The settings that route one first-time question: its standing answers
+/// and its `[auto_answer]` config, taken from one parse of `devflow.toml`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct QuestionConfig {
+    /// The `[[standing_answer]]` rules, as [`standing_answers`] reads them.
+    pub standing_answers: Vec<StandingAnswer>,
+    /// The `[auto_answer]` config, as [`auto_answer_config`] resolves it.
+    pub auto_answer: AutoAnswerConfig,
+}
+
+/// Read a question's standing answers and auto-answer config from one parse
+/// of `devflow.toml`, writing warning lines to stderr. Two reads could pair
+/// one file's rules with another file's auto-answer when the file changes in
+/// between, and let Jev answer a question each file alone gates (DR-2).
+pub fn question_config(project_root: &Path) -> QuestionConfig {
+    question_config_to(project_root, &mut std::io::stderr())
+}
+
+/// [`question_config`], writing its warning lines to `err`. Both halves come
+/// from the same parse, so they always describe the same file (DR-2).
+pub fn question_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> QuestionConfig {
+    let file = read_devflow_toml(project_root);
+    QuestionConfig {
+        standing_answers: standing_answers_in(&file, err),
+        auto_answer: auto_answer_config_in(project_root, &file, err),
+    }
+}
+
+/// [`auto_answer_config_to`] over an already read `devflow.toml`.
+fn auto_answer_config_in(
+    project_root: &Path,
+    file: &DevflowToml,
+    err: &mut dyn std::io::Write,
+) -> AutoAnswerConfig {
+    let table = match file {
+        DevflowToml::Missing => return AutoAnswerConfig::default(),
+        DevflowToml::Unreadable(error) => {
+            config_warning(
+                err,
+                &format!("could not be read ({error}); auto-answer is off"),
+            );
+            return AutoAnswerConfig::default();
         }
-        Err(error) => {
-            config_warning(err, &format!("could not be read ({error}); triage is off"));
-            return TriageConfig::default();
+        DevflowToml::Unparsable(error) => {
+            config_warning(
+                err,
+                &format!("does not parse ({error}); auto-answer is off"),
+            );
+            return AutoAnswerConfig::default();
         }
+        DevflowToml::Parsed(table) => table,
     };
-    let table = match toml::from_str::<toml::Table>(&contents) {
-        Ok(table) => table,
-        Err(error) => {
-            let error = error.message().to_string();
-            config_warning(err, &format!("does not parse ({error}); triage is off"));
-            return TriageConfig::default();
+    if table.contains_key(LEGACY_AUTO_ANSWER_TABLE) {
+        let consequence = if table.contains_key("auto_answer") {
+            ""
+        } else {
+            " and auto-answer is off"
+        };
+        config_warning(
+            err,
+            &format!("{RENAMED_TABLE_NOTE}; the [triage] table is ignored{consequence}"),
+        );
+    }
+    match table.get("auto_answer") {
+        None => AutoAnswerConfig::default(),
+        Some(toml::Value::Table(table)) => {
+            let mut config = auto_answer_from_table(table, err);
+            // A config error leaves both sources `Unavailable`: return before
+            // a key the table holds is marked `Explicit` (R2-C5).
+            if config.config_error {
+                return config;
+            }
+            if table.contains_key("threshold") {
+                config.threshold_source = ThresholdSource::Explicit;
+            }
+            if table.contains_key("pre_check_threshold") {
+                config.pre_check_source = ThresholdSource::Explicit;
+            }
+            apply_calibration(project_root, &mut config, err);
+            apply_unmeasured_model(&mut config);
+            config
         }
-    };
-    match table.get("triage") {
-        None => TriageConfig::default(),
-        Some(toml::Value::Table(triage)) => triage_from_table(triage, err),
         Some(other) => {
             config_warning(
                 err,
-                &format!("triage = {other} is not a table; triage is off"),
+                &format!("auto_answer = {other} is not a table; auto-answer is off"),
             );
-            TriageConfig::default()
+            AutoAnswerConfig::default()
         }
     }
 }
 
-/// The `[triage]` keys [`triage_config`] reads.
-const TRIAGE_KEYS: [&str; 6] = [
+/// The `[auto_answer]` keys [`auto_answer_config`] reads.
+const AUTO_ANSWER_KEYS: [&str; 7] = [
     "enabled",
     "threshold",
     "pre_check_threshold",
     "model",
     "timeout_secs",
     "exclude_label_phases",
+    "audit_rate",
 ];
 
-/// Resolve each `[triage]` key on its own, so one bad key cannot hide the
+/// Resolve each `[auto_answer]` key on its own, so one bad key cannot hide the
 /// others. A value that could make triage decide wrongly escalates every
 /// question instead.
-fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> TriageConfig {
-    let mut config = TriageConfig::default();
-    for key in triage
+fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> AutoAnswerConfig {
+    let mut config = AutoAnswerConfig::default();
+    for key in table
         .keys()
-        .filter(|key| !TRIAGE_KEYS.contains(&key.as_str()))
+        .filter(|key| !AUTO_ANSWER_KEYS.contains(&key.as_str()))
     {
-        triage_warning(err, &format!("{key} is not a known key; it is ignored"));
+        auto_answer_warning(err, &format!("{key} is not a known key; it is ignored"));
     }
-    config.enabled = match triage.get("enabled") {
+    config.enabled = match table.get("enabled") {
         None => false,
         Some(toml::Value::Boolean(enabled)) => *enabled,
         Some(other) => {
-            triage_warning(
+            auto_answer_warning(
                 err,
-                &format!("enabled = {other} is not true or false; triage is off"),
+                &format!("enabled = {other} is not true or false; auto-answer is off"),
             );
             false
         }
     };
-    config.threshold = triage_probability(triage, "threshold", DEFAULT_THRESHOLD, err);
-    config.pre_check_threshold = triage_probability(
-        triage,
+    config.threshold = auto_answer_probability(table, "threshold", DEFAULT_THRESHOLD, err);
+    config.pre_check_threshold = auto_answer_probability(
+        table,
         "pre_check_threshold",
         DEFAULT_PRE_CHECK_THRESHOLD,
         err,
     );
+    config.audit_rate = audit_rate(table, err);
     let mut escalate_all = false;
-    match triage.get("model") {
+    match table.get("model") {
         None => {}
         Some(toml::Value::String(model)) if !model.trim().is_empty() => {
             config.model = model.clone();
         }
         Some(other) => {
-            triage_warning(
+            auto_answer_warning(
                 err,
                 &format!("model = {other} is not a model id; {ESCALATE_ALL}"),
             );
             escalate_all = true;
         }
     }
-    match triage.get("timeout_secs") {
+    match table.get("timeout_secs") {
         None => {}
         Some(toml::Value::Integer(secs)) if *secs > 0 => {
             config.timeout = std::time::Duration::from_secs(secs.unsigned_abs());
         }
-        Some(other) => triage_warning(
+        Some(other) => auto_answer_warning(
             err,
             &format!(
                 "timeout_secs = {other} is not a positive whole number of seconds; \
@@ -640,11 +745,11 @@ fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> Tria
             ),
         ),
     }
-    match triage.get("exclude_label_phases").map(phase_ids) {
+    match table.get("exclude_label_phases").map(phase_ids) {
         None => {}
         Some(Ok(phases)) => config.exclude_label_phases = phases,
         Some(Err(entry)) => {
-            triage_warning(
+            auto_answer_warning(
                 err,
                 &format!("exclude_label_phases entry {entry} is not a phase id; {ESCALATE_ALL}"),
             );
@@ -655,42 +760,239 @@ fn triage_from_table(triage: &toml::Table, err: &mut dyn std::io::Write) -> Tria
         config.threshold = None;
         config.pre_check_threshold = None;
     }
+    let invalid_threshold = (table.contains_key("threshold") && config.threshold.is_none())
+        || (table.contains_key("pre_check_threshold") && config.pre_check_threshold.is_none());
+    // Only the errors whose warning ends `ESCALATE_ALL` stop calibration: an
+    // invalid `timeout_secs` keeps its default and an invalid `audit_rate`
+    // audits every question, so Jev keeps scoring (R1-C7).
+    if escalate_all || invalid_threshold {
+        config.config_error = true;
+        let unavailable = ThresholdSource::Unavailable {
+            reason: UNAVAILABLE_CONFIG_ERROR,
+        };
+        config.threshold_source = unavailable.clone();
+        config.pre_check_source = unavailable;
+    }
     config
+}
+
+/// Put the latest approved calibration for the configured model in force on
+/// each key `devflow.toml` does not set (D-17). Only an approved proposal
+/// applies; the floors bind only the values it sets, since a key explicit in
+/// `devflow.toml` keeps its own value (R3-C1). An approved escalate-all
+/// clears each free key and keeps Jev scoring every question so the window
+/// can refill (OQ1 outcome c). An unreadable history clears each free key
+/// with no scoring: which calibration was approved is unknown (R2-C5). So
+/// does an unreadable event log: the model's calibration epoch, and with it
+/// whether an approval may apply, is unknown (R2-C1). Only an approval of
+/// the current epoch applies (R1-C2).
+fn apply_calibration(
+    project_root: &Path,
+    config: &mut AutoAnswerConfig,
+    err: &mut dyn std::io::Write,
+) {
+    let free_threshold = config.threshold_source != ThresholdSource::Explicit;
+    let free_pre_check = config.pre_check_source != ThresholdSource::Explicit;
+    // A disabled table or two explicit keys cannot be changed by a
+    // calibration, so no file is read (agy S1).
+    if !config.enabled || !(free_threshold || free_pre_check) {
+        return;
+    }
+    let history = match calibration::read_history(project_root) {
+        Ok(history) => history,
+        Err(error) => {
+            calibration_warning(
+                err,
+                &format!("could not read .devflow/calibration.jsonl ({error}); {ESCALATE_ALL}"),
+            );
+            clear_free_keys(config, UNAVAILABLE_HISTORY);
+            return;
+        }
+    };
+    if let Some(damage) = history.damage() {
+        calibration_warning(
+            err,
+            &format!("could not read .devflow/calibration.jsonl ({damage}); {ESCALATE_ALL}"),
+        );
+        clear_free_keys(config, UNAVAILABLE_HISTORY);
+        return;
+    }
+    let epoch = match calibration::current_epoch(project_root, &config.model) {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            calibration_warning(
+                err,
+                &format!(
+                    "could not read .devflow/events.jsonl to find the model's calibration \
+                     epoch ({error}); {ESCALATE_ALL}"
+                ),
+            );
+            clear_free_keys(config, UNAVAILABLE_EVENT_LOG);
+            return;
+        }
+    };
+    let Some(proposal) = calibration::approved(&history, &config.model, epoch.as_deref()) else {
+        return;
+    };
+    // An approval applies only beside the devflow.toml keys it was measured
+    // with, so an edited key never pairs with an unchecked value (R2-C3).
+    let explicit_now = |free: bool, value: Option<f64>| if free { None } else { value };
+    if (
+        proposal.explicit_threshold,
+        proposal.explicit_pre_check_threshold,
+    ) != (
+        explicit_now(free_threshold, config.threshold),
+        explicit_now(free_pre_check, config.pre_check_threshold),
+    ) {
+        calibration_warning(
+            err,
+            &format!(
+                "calibration proposal {} was measured with other devflow.toml thresholds \
+                 than those set now; it is not applied",
+                proposal.proposal_id
+            ),
+        );
+        return;
+    }
+    let source = ThresholdSource::Calibrated {
+        proposal_id: proposal.proposal_id.clone(),
+    };
+    match proposal.proposed() {
+        ProposedThresholds::Thresholds { pre_check, option } => {
+            if calibration::outside_floors(proposal, &calibration::InForce::of(config)).is_some() {
+                calibration_warning(
+                    err,
+                    &format!(
+                        "calibration proposal {} is outside its floor or [0, 1]; it is ignored",
+                        proposal.proposal_id
+                    ),
+                );
+                return;
+            }
+            if free_threshold {
+                config.threshold = Some(option);
+                config.threshold_source = source.clone();
+            }
+            if free_pre_check {
+                config.pre_check_threshold = Some(pre_check);
+                config.pre_check_source = source;
+            }
+        }
+        ProposedThresholds::EscalateAll => {
+            if free_threshold {
+                config.threshold = None;
+                config.threshold_source = source.clone();
+            }
+            if free_pre_check {
+                config.pre_check_threshold = None;
+                config.pre_check_source = source;
+            }
+            if free_threshold || free_pre_check {
+                config.shadow_scoring = Some(EscalateReason::CalibratedEscalateAll);
+            }
+        }
+    }
+}
+
+/// Clear each key `devflow.toml` does not set, with no scoring, naming
+/// `reason` as its source.
+fn clear_free_keys(config: &mut AutoAnswerConfig, reason: &'static str) {
+    let unavailable = ThresholdSource::Unavailable { reason };
+    if config.threshold_source != ThresholdSource::Explicit {
+        config.threshold = None;
+        config.threshold_source = unavailable.clone();
+    }
+    if config.pre_check_source != ThresholdSource::Explicit {
+        config.pre_check_threshold = None;
+        config.pre_check_source = unavailable;
+    }
+}
+
+/// Clear each key still at its code default when the configured model is
+/// not [`DEFAULT_MODEL`], the model the defaults were measured for, and keep
+/// Jev scoring every question so the window can fill (R1-C2). Only a
+/// `Default` source is rewritten: an explicit key, an approved calibration
+/// (an escalate-all included) and an unavailable reason stand (R2-C5).
+fn apply_unmeasured_model(config: &mut AutoAnswerConfig) {
+    if config.model == DEFAULT_MODEL {
+        return;
+    }
+    let mut unmeasured = false;
+    if config.threshold_source == ThresholdSource::Default {
+        config.threshold = None;
+        config.threshold_source = ThresholdSource::Unmeasured;
+        unmeasured = true;
+    }
+    if config.pre_check_source == ThresholdSource::Default {
+        config.pre_check_threshold = None;
+        config.pre_check_source = ThresholdSource::Unmeasured;
+        unmeasured = true;
+    }
+    if unmeasured && config.shadow_scoring.is_none() {
+        config.shadow_scoring = Some(EscalateReason::UnmeasuredModel);
+    }
+}
+
+/// Write one `warning: …` line about the calibration history and its
+/// tracing event.
+fn calibration_warning(err: &mut dyn std::io::Write, message: &str) {
+    tracing::warn!(detail = message, "calibration not applied");
+    let _ = writeln!(err, "warning: {message}");
 }
 
 /// The end of a warning whose value makes triage escalate every question.
 const ESCALATE_ALL: &str = "escalating every question";
 
-/// A `[triage]` probability key: a finite number in [0, 1] (TOML integers 0
+/// An `[auto_answer]` probability key: a finite number in [0, 1] (TOML integers 0
 /// and 1 included), `default` when absent, and `None` with a warning
 /// otherwise.
-fn triage_probability(
-    triage: &toml::Table,
+fn auto_answer_probability(
+    table: &toml::Table,
     key: &str,
     default: Option<f64>,
     err: &mut dyn std::io::Write,
 ) -> Option<f64> {
-    let Some(value) = triage.get(key) else {
+    let Some(value) = table.get(key) else {
         return default;
     };
-    let probability = match value {
-        toml::Value::Float(number) => Some(*number),
-        toml::Value::Integer(0) => Some(0.0),
-        toml::Value::Integer(1) => Some(1.0),
-        _ => None,
-    };
-    match probability {
-        Some(probability) if probability.is_finite() && (0.0..=1.0).contains(&probability) => {
-            Some(probability)
-        }
-        _ => {
-            triage_warning(
-                err,
-                &format!("{key} = {value} is not a probability in [0, 1]; {ESCALATE_ALL}"),
-            );
-            None
-        }
+    let probability = probability_value(value);
+    if probability.is_none() {
+        auto_answer_warning(
+            err,
+            &format!("{key} = {value} is not a probability in [0, 1]; {ESCALATE_ALL}"),
+        );
     }
+    probability
+}
+
+/// `[auto_answer] audit_rate`: a probability as [`auto_answer_probability`]
+/// reads one, [`DEFAULT_AUDIT_RATE`] when absent, and 1.0 with a warning
+/// otherwise, so an invalid value never silently stops the audits (D-18).
+fn audit_rate(table: &toml::Table, err: &mut dyn std::io::Write) -> f64 {
+    let Some(value) = table.get("audit_rate") else {
+        return DEFAULT_AUDIT_RATE;
+    };
+    probability_value(value).unwrap_or_else(|| {
+        auto_answer_warning(
+            err,
+            &format!(
+                "audit_rate = {value} is not a probability in [0, 1]; auditing every question"
+            ),
+        );
+        1.0
+    })
+}
+
+/// A TOML value as a finite probability in [0, 1] (integers 0 and 1
+/// included), or `None`.
+fn probability_value(value: &toml::Value) -> Option<f64> {
+    let probability = match value {
+        toml::Value::Float(number) => *number,
+        toml::Value::Integer(0) => 0.0,
+        toml::Value::Integer(1) => 1.0,
+        _ => return None,
+    };
+    (probability.is_finite() && (0.0..=1.0).contains(&probability)).then_some(probability)
 }
 
 /// The phase ids of an `exclude_label_phases` array, or the first entry that
@@ -709,15 +1011,170 @@ fn phase_ids(value: &toml::Value) -> Result<Vec<PhaseId>, String> {
         .collect()
 }
 
-/// Write one `warning: devflow.toml [triage] …` line and its tracing event.
-fn triage_warning(err: &mut dyn std::io::Write, message: &str) {
-    config_warning(err, &format!("[triage] {message}"));
+/// Write one `warning: devflow.toml [auto_answer] …` line and its tracing event.
+fn auto_answer_warning(err: &mut dyn std::io::Write, message: &str) {
+    config_warning(err, &format!("[auto_answer] {message}"));
 }
 
-/// Write one `warning: devflow.toml …` line about triage and its tracing
-/// event.
+/// Read `devflow.toml`'s `[[standing_answer]]` rules in file order (#379),
+/// writing a `warning:` line to stderr for every entry it skips.
+pub fn standing_answers(project_root: &Path) -> Vec<StandingAnswer> {
+    standing_answers_to(project_root, &mut std::io::stderr())
+}
+
+/// [`standing_answers`], writing its warning lines to `err`. A missing or
+/// unparsable devflow.toml gives no rules silently (the auto-answer reader
+/// names a parse error); one that exists but cannot be read gives no rules
+/// and a warning. Each entry is checked on its own, so one bad entry cannot hide
+/// another; an invalid entry, and every entry sharing a duplicated name, is
+/// skipped with a warning and never answers (D-10).
+pub fn standing_answers_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Vec<StandingAnswer> {
+    standing_answers_in(&read_devflow_toml(project_root), err)
+}
+
+/// [`standing_answers_to`] over an already read `devflow.toml`.
+fn standing_answers_in(file: &DevflowToml, err: &mut dyn std::io::Write) -> Vec<StandingAnswer> {
+    let table = match file {
+        DevflowToml::Parsed(table) => table,
+        DevflowToml::Unreadable(error) => {
+            config_warning(
+                err,
+                &format!("could not be read ({error}); no standing answers apply"),
+            );
+            return Vec::new();
+        }
+        DevflowToml::Missing | DevflowToml::Unparsable(_) => return Vec::new(),
+    };
+    let entries = match table.get("standing_answer") {
+        None => return Vec::new(),
+        Some(toml::Value::Array(entries)) => entries,
+        Some(other) => {
+            config_warning(
+                err,
+                &format!(
+                    "standing_answer = {other} is not an array of tables; no standing \
+                     answers apply"
+                ),
+            );
+            return Vec::new();
+        }
+    };
+    let names: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(toml::Value::as_str))
+        .collect();
+    let rules: Vec<StandingAnswer> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match standing_answer_from(entry) {
+            Ok(rule) => Some(rule),
+            Err(problem) => {
+                let name = entry.get("name").and_then(toml::Value::as_str);
+                standing_answer_warning(err, index, name, &problem);
+                None
+            }
+        })
+        .collect();
+    without_duplicate_names(rules, &names, err)
+}
+
+/// The keys a `[[standing_answer]]` entry may carry.
+const STANDING_ANSWER_KEYS: [&str; 4] = ["name", "question_prefix", "recommended", "option"];
+
+/// One `[[standing_answer]]` entry as a rule, or what is wrong with it.
+fn standing_answer_from(entry: &toml::Value) -> Result<StandingAnswer, String> {
+    let entry = entry.as_table().ok_or("it is not a table")?;
+    if let Some(key) = entry
+        .keys()
+        .find(|key| !STANDING_ANSWER_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!("{key} is not a known key"));
+    }
+    let text = |key: &str| match entry.get(key) {
+        None => Ok(None),
+        Some(toml::Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
+        Some(other) => Err(format!("{key} = {other} is not a non-empty string")),
+    };
+    let name = text("name")?.ok_or("name is missing")?;
+    if !crate::standing_answer::is_rule_name(&name) {
+        return Err(format!(
+            "name {name:?} is not 1-{} of a-z, 0-9, - and _ starting with a letter or digit",
+            crate::standing_answer::RULE_NAME_MAX
+        ));
+    }
+    let question_prefix = text("question_prefix")?.ok_or("question_prefix is missing")?;
+    let answer = match (text("recommended")?, text("option")?) {
+        (Some(id), None) => RuleAnswer::Recommended(id),
+        (None, Some(id)) => RuleAnswer::Option(id),
+        (Some(_), Some(_)) => return Err("it sets both recommended and option".into()),
+        (None, None) => return Err("it sets neither recommended nor option".into()),
+    };
+    Ok(StandingAnswer {
+        name,
+        question_prefix,
+        answer,
+    })
+}
+
+/// `rules` less every rule whose name occurs more than once in `names`, the
+/// `name` of every entry, valid or not, warning once per duplicated name.
+/// Counting over every entry means an invalid twin cannot leave its valid
+/// twin answering (D-10).
+fn without_duplicate_names(
+    rules: Vec<StandingAnswer>,
+    names: &[&str],
+    err: &mut dyn std::io::Write,
+) -> Vec<StandingAnswer> {
+    let count = |name: &str| names.iter().filter(|other| **other == name).count();
+    let mut warned: Vec<&str> = Vec::new();
+    for rule in &rules {
+        if count(&rule.name) > 1 && !warned.contains(&rule.name.as_str()) {
+            warned.push(&rule.name);
+            config_warning(
+                err,
+                &format!(
+                    "[[standing_answer]] ({}): the name is used by more than one entry; \
+                     every entry with it is skipped",
+                    rule.name
+                ),
+            );
+        }
+    }
+    let duplicated: Vec<String> = warned.into_iter().map(str::to_string).collect();
+    rules
+        .into_iter()
+        .filter(|rule| !duplicated.contains(&rule.name))
+        .collect()
+}
+
+/// Write one `warning: devflow.toml [[standing_answer]] #<n> (<name>): …; it
+/// is skipped` line for the entry at `index`.
+fn standing_answer_warning(
+    err: &mut dyn std::io::Write,
+    index: usize,
+    name: Option<&str>,
+    message: &str,
+) {
+    config_warning(
+        err,
+        &format!(
+            "[[standing_answer]] #{} ({}): {message}; it is skipped",
+            index + 1,
+            name.unwrap_or("unnamed")
+        ),
+    );
+}
+
+/// Write one `warning: devflow.toml …` line about auto-answer and its
+/// tracing event.
 fn config_warning(err: &mut dyn std::io::Write, message: &str) {
-    tracing::warn!(detail = message, "devflow.toml triage setting not used");
+    tracing::warn!(
+        detail = message,
+        "devflow.toml auto-answer setting not used"
+    );
     let _ = writeln!(err, "warning: devflow.toml {message}");
 }
 
@@ -1426,23 +1883,52 @@ mod tests {
 
     /// The triage config for a project whose `devflow.toml` holds `contents`,
     /// and the warning lines it wrote.
-    fn triage_for(contents: Option<&str>) -> (TriageConfig, String) {
+    fn triage_for(contents: Option<&str>) -> (AutoAnswerConfig, String) {
         let dir = tempfile::tempdir().unwrap();
         if let Some(contents) = contents {
             std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
         }
         let mut sink = Vec::new();
-        let config = triage_config_to(dir.path(), &mut sink);
+        let config = auto_answer_config_to(dir.path(), &mut sink);
         (config, String::from_utf8(sink).unwrap())
     }
 
     #[test]
-    fn triage_is_off_by_default() {
-        for contents in [None, Some("capture_retention = 3\n")] {
+    fn auto_answer_is_off_by_default() {
+        for contents in [
+            None,
+            Some("capture_retention = 3\n"),
+            Some("[auto_answer]\n"),
+        ] {
             let (config, warnings) = triage_for(contents);
-            assert!(!config.enabled, "{contents:?} must leave triage off");
+            assert!(!config.enabled, "{contents:?} must leave auto-answer off");
             assert_eq!(warnings, "", "{contents:?} must not warn");
         }
+    }
+
+    #[test]
+    fn a_leftover_triage_table_warns_and_stays_off() {
+        let (config, warnings) = triage_for(Some("[triage]\nenabled = true\n"));
+        assert!(!config.enabled, "a [triage] table turned auto-answer on");
+        assert_eq!(
+            warnings,
+            "warning: devflow.toml [triage] was renamed to [auto_answer]; the [triage] table \
+             is ignored and auto-answer is off\n"
+        );
+    }
+
+    #[test]
+    fn an_auto_answer_table_beside_a_leftover_triage_table_is_used() {
+        let (config, warnings) = triage_for(Some(
+            "[triage]\nthreshold = 0.1\n[auto_answer]\nenabled = true\nthreshold = 0.8\n",
+        ));
+        assert!(config.enabled);
+        assert_eq!(config.threshold, Some(0.8));
+        assert_eq!(
+            warnings,
+            "warning: devflow.toml [triage] was renamed to [auto_answer]; the [triage] table \
+             is ignored\n"
+        );
     }
 
     #[test]
@@ -1450,7 +1936,7 @@ mod tests {
         for key in ["threshold", "pre_check_threshold"] {
             for value in ["\"high\"", "-0.1", "1.5", "nan", "2"] {
                 let (config, warnings) = triage_for(Some(&format!(
-                    "[triage]\nenabled = true\n{key} = {value}\n"
+                    "[auto_answer]\nenabled = true\n{key} = {value}\n"
                 )));
                 let resolved = if key == "threshold" {
                     config.threshold
@@ -1459,7 +1945,7 @@ mod tests {
                 };
                 assert_eq!(resolved, None, "{key} = {value} must escalate everything");
                 assert!(
-                    warnings.contains(&format!("warning: devflow.toml [triage] {key}"))
+                    warnings.contains(&format!("warning: devflow.toml [auto_answer] {key}"))
                         && warnings.contains("escalating every question"),
                     "{key} = {value} must warn: {warnings:?}"
                 );
@@ -1471,7 +1957,7 @@ mod tests {
     fn a_valid_threshold_is_used() {
         for (value, expected) in [("0.9", 0.9), ("1", 1.0), ("0", 0.0)] {
             let (config, warnings) = triage_for(Some(&format!(
-                "[triage]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
+                "[auto_answer]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
             )));
             assert_eq!(config.threshold, Some(expected), "threshold = {value}");
             assert_eq!(
@@ -1485,15 +1971,15 @@ mod tests {
 
     #[test]
     fn a_configured_threshold_overrides_the_default() {
-        let (absent, _) = triage_for(Some("[triage]\nenabled = true\n"));
-        assert_eq!(absent.threshold, crate::triage::DEFAULT_THRESHOLD);
+        let (absent, _) = triage_for(Some("[auto_answer]\nenabled = true\n"));
+        assert_eq!(absent.threshold, crate::auto_answer::DEFAULT_THRESHOLD);
         assert_eq!(
             absent.pre_check_threshold,
-            crate::triage::DEFAULT_PRE_CHECK_THRESHOLD
+            crate::auto_answer::DEFAULT_PRE_CHECK_THRESHOLD
         );
         for value in [0.25, 0.75] {
             let (config, warnings) = triage_for(Some(&format!(
-                "[triage]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
+                "[auto_answer]\nenabled = true\nthreshold = {value}\npre_check_threshold = {value}\n"
             )));
             assert_eq!(config.threshold, Some(value));
             assert_eq!(config.pre_check_threshold, Some(value));
@@ -1502,15 +1988,818 @@ mod tests {
     }
 
     #[test]
-    fn a_non_bool_enabled_turns_triage_off() {
-        let (config, warnings) = triage_for(Some("[triage]\nenabled = \"yes\"\n"));
+    fn a_non_bool_enabled_turns_auto_answer_off() {
+        let (config, warnings) = triage_for(Some("[auto_answer]\nenabled = \"yes\"\n"));
         assert!(!config.enabled);
         assert!(
-            warnings.contains("warning: devflow.toml [triage] enabled"),
+            warnings.contains("warning: devflow.toml [auto_answer] enabled"),
             "a non-bool enabled must warn: {warnings:?}"
         );
-        let (control, control_warnings) = triage_for(Some("[triage]\nenabled = true\n"));
+        let (control, control_warnings) = triage_for(Some("[auto_answer]\nenabled = true\n"));
         assert!(control.enabled, "a bool enabled turns triage on");
         assert_eq!(control_warnings, "");
+    }
+
+    #[test]
+    fn audit_rate_defaults_to_a_tenth() {
+        for (table, expected) in [
+            ("", 0.1),
+            ("audit_rate = 0\n", 0.0),
+            ("audit_rate = 1\n", 1.0),
+            ("audit_rate = 0.25\n", 0.25),
+        ] {
+            let (config, warnings) =
+                triage_for(Some(&format!("[auto_answer]\nenabled = true\n{table}")));
+            assert_eq!(config.audit_rate, expected, "{table:?}");
+            assert_eq!(warnings, "", "{table:?} must not warn");
+        }
+    }
+
+    #[test]
+    fn an_invalid_audit_rate_audits_every_question() {
+        for value in ["1.5", "-0.1", "\"x\"", "nan"] {
+            let (config, warnings) = triage_for(Some(&format!(
+                "[auto_answer]\nenabled = true\naudit_rate = {value}\n"
+            )));
+            assert_eq!(config.audit_rate, 1.0, "{value} must audit every question");
+            assert_eq!(warnings.lines().count(), 1, "{value}: {warnings:?}");
+            assert!(
+                warnings.starts_with("warning: devflow.toml [auto_answer] audit_rate = "),
+                "{value}: {warnings:?}"
+            );
+            assert!(
+                warnings.ends_with(" is not a probability in [0, 1]; auditing every question\n"),
+                "{value}: {warnings:?}"
+            );
+        }
+    }
+
+    /// The rules `contents` (no devflow.toml for `None`) holds, and the warnings.
+    fn rules_for(contents: Option<&str>) -> (Vec<StandingAnswer>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join("devflow.toml"), contents).unwrap();
+        }
+        let mut sink = Vec::new();
+        let rules = standing_answers_to(dir.path(), &mut sink);
+        (rules, written(sink))
+    }
+
+    /// The names of `rules`, in order.
+    fn rule_names(rules: &[StandingAnswer]) -> Vec<&str> {
+        rules.iter().map(|rule| rule.name.as_str()).collect()
+    }
+
+    const VALID_RULE: &str = "[[standing_answer]]\nname = \"research-first\"\n\
+         question_prefix = \"Research before planning\"\nrecommended = \"research\"\n";
+
+    /// The `[[standing_answer]]` table this repository's devflow.toml carries,
+    /// line for line. No test reads that file: develop never carries it.
+    const RESEARCH_FIRST_RULE: &str = r#"[[standing_answer]]
+name = "research-first"
+question_prefix = "Research before planning"
+recommended = "research"
+"#;
+
+    #[test]
+    fn the_research_first_rule_loads_with_no_warning() {
+        let (rules, warnings) = rules_for(Some(RESEARCH_FIRST_RULE));
+        assert_eq!(warnings, "");
+        assert_eq!(rule_names(&rules), ["research-first"]);
+        assert_eq!(rules[0].question_prefix, "Research before planning");
+        assert_eq!(
+            rules[0].answer,
+            RuleAnswer::Recommended("research".to_string())
+        );
+
+        let misspelled = RESEARCH_FIRST_RULE.replace("recommended =", "recomended =");
+        let (rules, warnings) = rules_for(Some(&misspelled));
+        assert!(rules.is_empty(), "{warnings}");
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+    }
+
+    #[test]
+    fn a_name_an_invalid_entry_also_uses_skips_the_valid_entry() {
+        let invalid_twin = "[[standing_answer]]\nname = \"research-first\"\n\
+             question_prefix = \"Research before planning\"\nrecommended = \"research\"\n\
+             option = \"skip\"\n";
+        let (rules, warnings) = rules_for(Some(&format!("{VALID_RULE}\n{invalid_twin}")));
+        assert_eq!(rule_names(&rules), Vec::<&str>::new(), "{warnings}");
+        assert!(
+            warnings.contains("it sets both recommended and option"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("the name is used by more than one entry"),
+            "{warnings}"
+        );
+
+        let renamed = invalid_twin.replace("research-first", "other-rule");
+        let (rules, warnings) = rules_for(Some(&format!("{VALID_RULE}\n{renamed}")));
+        assert_eq!(rule_names(&rules), ["research-first"], "{warnings}");
+    }
+
+    #[test]
+    fn an_unreadable_devflow_toml_says_no_standing_answers_apply() {
+        let assert_unreadable_warning = |dir: &Path| {
+            let mut sink = Vec::new();
+            let rules = standing_answers_to(dir, &mut sink);
+            let warnings = written(sink);
+            assert!(rules.is_empty(), "{rules:?}");
+            assert!(
+                warnings.contains("warning: devflow.toml could not be read ("),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings.contains("; no standing answers apply"),
+                "{warnings:?}"
+            );
+        };
+        let non_utf8 = tempfile::tempdir().unwrap();
+        std::fs::write(non_utf8.path().join("devflow.toml"), [0xff, 0xfe, 0x00]).unwrap();
+        assert_unreadable_warning(non_utf8.path());
+        assert_unreadable_warning(project_with_unreadable_config().path());
+
+        // Control: no devflow.toml, no warning.
+        let (rules, warnings) = rules_for(None);
+        assert!(rules.is_empty(), "{rules:?}");
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn standing_answers_are_read_in_file_order() {
+        let (rules, warnings) = rules_for(Some(&format!(
+            "{VALID_RULE}\n[[standing_answer]]\nname = \"always-skip\"\n\
+             question_prefix = \"Skip?\"\noption = \"skip\"\n"
+        )));
+        assert_eq!(warnings, "");
+        assert_eq!(rule_names(&rules), ["research-first", "always-skip"]);
+        assert_eq!(rules[0].question_prefix, "Research before planning");
+        assert_eq!(
+            rules[0].answer,
+            RuleAnswer::Recommended("research".to_string())
+        );
+        assert_eq!(rules[1].answer, RuleAnswer::Option("skip".to_string()));
+    }
+
+    #[test]
+    fn no_standing_answers_is_no_rules_and_no_warning() {
+        for contents in [None, Some("[auto_answer]\nenabled = true\n")] {
+            let (rules, warnings) = rules_for(contents);
+            assert!(rules.is_empty(), "{contents:?}: {rules:?}");
+            assert_eq!(warnings, "", "{contents:?}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_standing_answer_warns_and_is_skipped() {
+        let invalid = [
+            ("question_prefix = \"Q\"\noption = \"a\"\n", "name"),
+            (
+                "name = \"Bad Name\"\nquestion_prefix = \"Q\"\noption = \"a\"\n",
+                "name",
+            ),
+            (
+                "name = \"empty\"\nquestion_prefix = \"\"\noption = \"a\"\n",
+                "question_prefix",
+            ),
+            (
+                "name = \"both\"\nquestion_prefix = \"Q\"\nrecommended = \"a\"\noption = \"a\"\n",
+                "recommended",
+            ),
+            (
+                "name = \"neither\"\nquestion_prefix = \"Q\"\n",
+                "recommended",
+            ),
+            (
+                "name = \"unknown-key\"\nquestion_prefix = \"Q\"\noption = \"a\"\n\
+                 options = [\"research\"]\n",
+                "options",
+            ),
+            (
+                "name = \"number\"\nquestion_prefix = \"Q\"\nrecommended = 3\n",
+                "recommended",
+            ),
+        ];
+        let mut contents = VALID_RULE.to_string();
+        for (entry, _) in invalid {
+            contents.push_str(&format!("\n[[standing_answer]]\n{entry}"));
+        }
+
+        let (rules, warnings) = rules_for(Some(&contents));
+
+        assert_eq!(rule_names(&rules), ["research-first"], "{warnings}");
+        let lines: Vec<&str> = warnings.lines().collect();
+        assert_eq!(lines.len(), invalid.len(), "{warnings}");
+        for (index, (line, (_, problem))) in lines.iter().zip(invalid).enumerate() {
+            let position = format!("#{} ", index + 2);
+            assert!(
+                line.starts_with(&format!(
+                    "warning: devflow.toml [[standing_answer]] {position}"
+                )),
+                "{line}"
+            );
+            assert!(line.contains(problem), "{line} names {problem}");
+            assert!(line.ends_with("; it is skipped"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_duplicate_rule_name_skips_every_rule_with_it() {
+        let rule = |name: &str| {
+            format!(
+                "[[standing_answer]]\nname = \"{name}\"\nquestion_prefix = \"Q\"\n\
+                 option = \"a\"\n"
+            )
+        };
+        let (rules, warnings) = rules_for(Some(&format!(
+            "{}\n{}\n{}",
+            rule("x"),
+            rule("y"),
+            rule("x")
+        )));
+        assert_eq!(rule_names(&rules), ["y"], "{warnings}");
+        let lines: Vec<&str> = warnings.lines().collect();
+        assert_eq!(lines.len(), 1, "{warnings}");
+        assert!(
+            lines[0].starts_with("warning: devflow.toml [[standing_answer]]"),
+            "{warnings}"
+        );
+        assert!(lines[0].contains("(x)"), "{warnings}");
+    }
+
+    #[test]
+    fn a_standing_answer_value_that_is_not_an_array_of_tables_warns() {
+        let (rules, warnings) = rules_for(Some("standing_answer = \"x\"\n"));
+        assert!(rules.is_empty(), "{rules:?}");
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(
+            warnings.trim_end().ends_with("; no standing answers apply"),
+            "{warnings}"
+        );
+    }
+
+    // --- The approved calibration in force (#386, D-16, D-17) ---
+
+    use crate::auto_answer::{EscalateReason, ThresholdSource, UNAVAILABLE_CONFIG_ERROR};
+    use serde_json::{Value, json};
+
+    const PROPOSAL_ID: &str = "a1b2c3d4e5f60718";
+
+    /// `[auto_answer] enabled = true` followed by `keys`.
+    fn enabled_with(keys: &str) -> String {
+        format!("[auto_answer]\nenabled = true\n{keys}")
+    }
+
+    /// A `thresholds` proposal line for `model`, recorded with no
+    /// `devflow.toml` keys; edit its `explicit_*` fields to pin one.
+    fn thresholds_line(model: &str, pre_check: f64, option: f64) -> Value {
+        json!({
+            "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
+            "model": model, "labels_total": 20, "window_labels": 20,
+            "last_label": "20:q20", "outcome": "thresholds",
+            "pre_check_threshold": pre_check, "threshold": option,
+            "rule_pre_check": {"choice": "chosen", "threshold": pre_check,
+                               "answered": 20, "agreeing": 20},
+            "rule_option": {"choice": "chosen", "threshold": option,
+                            "answered": 20, "agreeing": 20},
+            "proposed_pre_check": {"threshold": pre_check, "answered": 20, "agreeing": 20},
+            "proposed_option": {"threshold": option, "answered": 20, "agreeing": 20},
+            "bounded_by": [], "in_force_threshold": 0.92,
+            "in_force_pre_check_threshold": 0.37,
+            "explicit_threshold": null, "explicit_pre_check_threshold": null,
+        })
+    }
+
+    /// An `escalate_all` proposal line for the default model.
+    fn escalate_all_line() -> Value {
+        json!({
+            "v": 1, "record": "proposal", "proposal_id": PROPOSAL_ID, "ts": 1,
+            "model": crate::auto_answer::DEFAULT_MODEL, "labels_total": 20,
+            "window_labels": 20, "last_label": "20:q20", "outcome": "escalate_all",
+            "pre_check_threshold": null, "threshold": null,
+            "rule_pre_check": {"choice": "none_qualifies"},
+            "rule_option": {"choice": "not_computed"},
+            "proposed_pre_check": null, "proposed_option": null,
+            "bounded_by": [], "in_force_threshold": 0.92,
+            "in_force_pre_check_threshold": 0.37,
+            "explicit_threshold": null, "explicit_pre_check_threshold": null,
+        })
+    }
+
+    /// The operator's approval of [`PROPOSAL_ID`].
+    fn approval_line() -> Value {
+        json!({"v": 1, "record": "approval", "proposal_id": PROPOSAL_ID,
+               "ts": 2, "approved_by": "op"})
+    }
+
+    /// A proposal line for the default model at `pre_check` / `option`.
+    fn default_model_line(pre_check: f64, option: f64) -> Value {
+        thresholds_line(crate::auto_answer::DEFAULT_MODEL, pre_check, option)
+    }
+
+    /// The config for a project whose `devflow.toml` is `toml` and whose
+    /// `.devflow/calibration.jsonl` holds `history`, and the warnings.
+    fn resolved_with(toml: &str, history: &[Value]) -> (AutoAnswerConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
+        if !history.is_empty() {
+            std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+            let text: String = history.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(crate::calibration::calibration_path(dir.path()), text).unwrap();
+        }
+        let mut sink = Vec::new();
+        let config = auto_answer_config_to(dir.path(), &mut sink);
+        (config, String::from_utf8(sink).unwrap())
+    }
+
+    fn calibrated() -> ThresholdSource {
+        ThresholdSource::Calibrated {
+            proposal_id: PROPOSAL_ID.to_string(),
+        }
+    }
+
+    fn unavailable_config_error() -> ThresholdSource {
+        ThresholdSource::Unavailable {
+            reason: UNAVAILABLE_CONFIG_ERROR,
+        }
+    }
+
+    #[test]
+    fn an_approved_calibration_replaces_the_default() {
+        let (config, warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.35, 0.90), approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.90));
+        assert_eq!(config.pre_check_threshold, Some(0.35));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+        assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn an_explicit_threshold_wins_over_an_approved_calibration() {
+        for pin in [0.95, 0.90] {
+            let mut line = default_model_line(0.35, pin);
+            line["explicit_threshold"] = json!(pin);
+            let (config, warnings) = resolved_with(
+                &enabled_with(&format!("threshold = {pin:?}\n")),
+                &[line, approval_line()],
+            );
+            assert_eq!(config.threshold, Some(pin), "pin {pin}");
+            assert_eq!(
+                config.threshold_source,
+                ThresholdSource::Explicit,
+                "pin {pin}"
+            );
+            assert_eq!(config.pre_check_threshold, Some(0.35), "pin {pin}");
+            assert_eq!(config.pre_check_source, calibrated(), "pin {pin}");
+            assert_eq!(warnings, "", "pin {pin}");
+        }
+    }
+
+    #[test]
+    fn a_pending_proposal_changes_nothing() {
+        let (config, _) = resolved_with(&enabled_with(""), &[default_model_line(0.35, 0.90)]);
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.pre_check_threshold, Some(0.37));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+    }
+
+    #[test]
+    fn a_calibration_for_another_model_does_not_apply() {
+        let (config, _) = resolved_with(
+            &enabled_with(""),
+            &[thresholds_line("jev-0.0.1", 0.35, 0.90), approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.pre_check_threshold, Some(0.37));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+    }
+
+    #[test]
+    fn an_approved_escalate_all_keeps_scoring() {
+        let (config, _) = resolved_with(&enabled_with(""), &[escalate_all_line(), approval_line()]);
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+        assert_eq!(
+            config.shadow_scoring,
+            Some(EscalateReason::CalibratedEscalateAll)
+        );
+        assert!(!config.config_error);
+    }
+
+    #[test]
+    fn an_approved_escalate_all_with_both_thresholds_explicit_changes_nothing() {
+        let mut line = escalate_all_line();
+        line["explicit_threshold"] = json!(0.95);
+        line["explicit_pre_check_threshold"] = json!(0.4);
+        let (config, _) = resolved_with(
+            &enabled_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[line, approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(config.shadow_scoring, None);
+    }
+
+    #[test]
+    fn a_config_error_does_not_score() {
+        let (config, _) = resolved_with(
+            &enabled_with("model = 3\n"),
+            &[default_model_line(0.35, 0.90), approval_line()],
+        );
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.shadow_scoring, None);
+        assert!(config.config_error);
+        assert_eq!(config.threshold_source, unavailable_config_error());
+        assert_eq!(config.pre_check_source, unavailable_config_error());
+    }
+
+    #[test]
+    fn a_config_error_is_flagged() {
+        for key in [
+            "model = \"\"",
+            "exclude_label_phases = \"53.1\"",
+            "threshold = 1.5",
+            "pre_check_threshold = \"x\"",
+        ] {
+            let (config, warnings) = resolved_with(&enabled_with(&format!("{key}\n")), &[]);
+            assert!(config.config_error, "{key} is not flagged");
+            assert_eq!(config.threshold_source, unavailable_config_error(), "{key}");
+            assert_eq!(config.pre_check_source, unavailable_config_error(), "{key}");
+            assert!(
+                warnings.trim_end().ends_with("escalating every question"),
+                "{key}: {warnings}"
+            );
+        }
+        for key in ["", "timeout_secs = 0", "audit_rate = 1.5"] {
+            let (config, _) = resolved_with(&enabled_with(&format!("{key}\n")), &[]);
+            assert!(!config.config_error, "{key:?} is flagged");
+        }
+    }
+
+    #[test]
+    fn an_approved_proposal_below_a_floor_is_ignored() {
+        let (config, warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.35, 0.50), approval_line()],
+        );
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.pre_check_threshold, Some(0.37));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
+        assert!(warnings.contains("outside its floor"), "{warnings}");
+    }
+
+    #[test]
+    fn an_explicit_key_below_its_floor_leaves_the_calibrated_key_in_force() {
+        let pinned_at = |option: f64| {
+            let mut line = default_model_line(0.2, option);
+            line["explicit_pre_check_threshold"] = json!(0.2);
+            resolved_with(
+                &enabled_with("pre_check_threshold = 0.2\n"),
+                &[line, approval_line()],
+            )
+        };
+
+        let (config, warnings) = pinned_at(0.97);
+        assert_eq!(config.threshold, Some(0.97));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_threshold, Some(0.2));
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(warnings, "");
+
+        let (below, warnings) = pinned_at(0.50);
+        assert_eq!(below.threshold, Some(0.92));
+        assert_eq!(below.threshold_source, ThresholdSource::Default);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
+        assert!(warnings.contains("outside its floor"), "{warnings}");
+    }
+
+    #[test]
+    fn a_config_error_leaves_present_keys_unavailable() {
+        let (both, _) = resolved_with(
+            &enabled_with("model = 3\nthreshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert_eq!(both.threshold, None);
+        assert_eq!(both.pre_check_threshold, None);
+        assert_eq!(both.threshold_source, unavailable_config_error());
+        assert_eq!(both.pre_check_source, unavailable_config_error());
+
+        let (one, _) = resolved_with(
+            &enabled_with("threshold = 1.5\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert!(one.config_error);
+        assert_eq!(one.threshold, None);
+        assert_eq!(one.threshold_source, unavailable_config_error());
+        assert_eq!(one.pre_check_source, unavailable_config_error());
+
+        let (valid, _) = resolved_with(
+            &enabled_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert_eq!(valid.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(valid.pre_check_source, ThresholdSource::Explicit);
+    }
+
+    #[test]
+    fn an_approval_measured_with_other_explicit_thresholds_is_not_applied() {
+        let toml = enabled_with("pre_check_threshold = 0.4\n");
+        let (config, warnings) =
+            resolved_with(&toml, &[default_model_line(0.95, 0.90), approval_line()]);
+        assert_eq!(config.threshold, Some(0.92));
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(warnings.contains(PROPOSAL_ID), "{warnings}");
+        assert!(
+            warnings.contains("measured with other devflow.toml thresholds"),
+            "{warnings}"
+        );
+
+        let mut pinned = default_model_line(0.4, 0.90);
+        pinned["explicit_pre_check_threshold"] = json!(0.4);
+        let (config, warnings) = resolved_with(&toml, &[pinned, approval_line()]);
+        assert_eq!(config.threshold, Some(0.90));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(warnings, "");
+    }
+
+    /// The config for a project whose `devflow.toml` is `toml` and whose
+    /// `.devflow/calibration.jsonl` is a directory, and the warnings.
+    fn resolved_with_a_history_directory(toml: &str) -> (AutoAnswerConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
+        std::fs::create_dir_all(crate::calibration::calibration_path(dir.path())).unwrap();
+        let mut sink = Vec::new();
+        let config = auto_answer_config_to(dir.path(), &mut sink);
+        (config, String::from_utf8(sink).unwrap())
+    }
+
+    #[test]
+    fn an_unreadable_calibration_history_escalates_without_scoring() {
+        let (config, warnings) = resolved_with_a_history_directory(&enabled_with(""));
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(
+            warnings.contains("could not read .devflow/calibration.jsonl"),
+            "{warnings}"
+        );
+        let unavailable = ThresholdSource::Unavailable {
+            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
+        };
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert_eq!(config.shadow_scoring, None);
+    }
+
+    #[test]
+    fn an_unreadable_history_line_clears_the_free_keys() {
+        let mut torn = approval_line().to_string();
+        torn.pop();
+        let (config, warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.40, 0.95), Value::String(torn)],
+        );
+        let unavailable = ThresholdSource::Unavailable {
+            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
+        };
+        assert_eq!(config.threshold, None, "{warnings}");
+        assert_eq!(config.pre_check_threshold, None, "{warnings}");
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert!(
+            warnings.contains("1 unreadable line(s) in .devflow/calibration.jsonl"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.trim_end().ends_with("escalating every question"),
+            "{warnings}"
+        );
+
+        let (whole, whole_warnings) = resolved_with(
+            &enabled_with(""),
+            &[default_model_line(0.40, 0.95), approval_line()],
+        );
+        assert_eq!(whole.threshold, Some(0.95), "{whole_warnings}");
+        assert_eq!(whole.pre_check_threshold, Some(0.40), "{whole_warnings}");
+        assert_eq!(whole.threshold_source, calibrated());
+        assert_eq!(whole.pre_check_source, calibrated());
+    }
+
+    #[test]
+    fn a_disabled_table_reads_no_calibration_file() {
+        let (config, warnings) =
+            resolved_with_a_history_directory("[auto_answer]\nenabled = false\n");
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+
+        let (_, warnings) = resolved_with_a_history_directory(&enabled_with(""));
+        assert!(
+            warnings.contains("could not read .devflow/calibration.jsonl"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn both_explicit_thresholds_read_no_calibration_file() {
+        let (config, warnings) = resolved_with_a_history_directory(&enabled_with(
+            "threshold = 0.95\npre_check_threshold = 0.4\n",
+        ));
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+    }
+
+    // --- A model the defaults were not measured for (#386, R1-C2) ---
+
+    const UNMEASURED_MODEL: &str = "jev-1.15.0";
+
+    /// `[auto_answer] enabled = true` on the unmeasured model, then `keys`.
+    fn unmeasured_with(keys: &str) -> String {
+        enabled_with(&format!("model = \"{UNMEASURED_MODEL}\"\n{keys}"))
+    }
+
+    #[test]
+    fn an_unmeasured_model_has_no_default_thresholds() {
+        let (config, warnings) = resolved_with(&unmeasured_with(""), &[]);
+        assert_eq!(warnings, "");
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, ThresholdSource::Unmeasured);
+        assert_eq!(config.pre_check_source, ThresholdSource::Unmeasured);
+        assert_eq!(config.shadow_scoring, Some(EscalateReason::UnmeasuredModel));
+        assert!(!config.config_error);
+    }
+
+    #[test]
+    fn explicit_thresholds_win_for_an_unmeasured_model() {
+        let (config, _) = resolved_with(
+            &unmeasured_with("threshold = 0.95\npre_check_threshold = 0.4\n"),
+            &[],
+        );
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.pre_check_threshold, Some(0.4));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, ThresholdSource::Explicit);
+        assert_eq!(config.shadow_scoring, None);
+    }
+
+    #[test]
+    fn one_explicit_threshold_leaves_an_unmeasured_model_scoring() {
+        let (config, _) = resolved_with(&unmeasured_with("threshold = 0.95\n"), &[]);
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.pre_check_source, ThresholdSource::Unmeasured);
+        assert_eq!(config.shadow_scoring, Some(EscalateReason::UnmeasuredModel));
+    }
+
+    #[test]
+    fn a_config_error_with_an_unmeasured_model_does_not_score() {
+        let (config, _) = resolved_with(&unmeasured_with("exclude_label_phases = \"53.1\"\n"), &[]);
+        assert!(config.config_error);
+        assert_eq!(config.shadow_scoring, None);
+        assert_eq!(config.threshold_source, unavailable_config_error());
+        assert_eq!(config.pre_check_source, unavailable_config_error());
+    }
+
+    #[test]
+    fn an_unmeasured_model_keeps_an_unreadable_history_as_the_reason() {
+        let (config, _) = resolved_with_a_history_directory(&unmeasured_with(""));
+        let unavailable = ThresholdSource::Unavailable {
+            reason: crate::auto_answer::UNAVAILABLE_HISTORY,
+        };
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert_eq!(config.shadow_scoring, None);
+
+        // An approved escalate-all for the unmeasured model keeps its source.
+        let mut escalate_all = escalate_all_line();
+        escalate_all["model"] = json!(UNMEASURED_MODEL);
+        let (config, _) = resolved_with(&unmeasured_with(""), &[escalate_all, approval_line()]);
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+        assert_eq!(
+            config.shadow_scoring,
+            Some(EscalateReason::CalibratedEscalateAll)
+        );
+    }
+
+    // --- Calibration epochs (#386, R1-C2) ---
+
+    /// A `question_asked` event scored by `model`.
+    fn scored_question(qid: &str, ts: u64, model: &str) -> Value {
+        json!({
+            "v": 1, "ts": ts, "phase": 54, "event": "question_asked",
+            "stage": "plan", "question_id": qid, "gate_id": format!("g-{qid}"),
+            "kind": "decision", "question": "Pick a budget",
+            "options": [{"id": "a", "label": "a"}, {"id": "b", "label": "b"}],
+            "auto_answer": {"outcome": "escalated", "reason": "top_probability_below_threshold",
+                            "pre_check": 0.99, "top_option": "a", "top_probability": 0.99,
+                            "model": model},
+        })
+    }
+
+    /// [`resolved_with`] whose event log holds `events`, or is a directory
+    /// when `events` is `None`.
+    fn resolved_with_events(
+        toml: &str,
+        history: &[Value],
+        events: Option<&[Value]>,
+    ) -> (AutoAnswerConfig, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), toml).unwrap();
+        std::fs::create_dir_all(dir.path().join(".devflow")).unwrap();
+        let text: String = history.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(crate::calibration::calibration_path(dir.path()), text).unwrap();
+        let log = crate::events::events_path(dir.path());
+        match events {
+            Some(events) => {
+                let text: String = events.iter().map(|event| format!("{event}\n")).collect();
+                std::fs::write(log, text).unwrap();
+            }
+            None => std::fs::create_dir_all(log).unwrap(),
+        }
+        let mut sink = Vec::new();
+        let config = auto_answer_config_to(dir.path(), &mut sink);
+        (config, String::from_utf8(sink).unwrap())
+    }
+
+    #[test]
+    fn an_unreadable_event_log_names_no_threshold_source() {
+        let approved = [default_model_line(0.35, 0.90), approval_line()];
+        let (config, warnings) = resolved_with_events(&enabled_with(""), &approved, None);
+        assert_eq!(warnings.lines().count(), 1, "{warnings}");
+        assert!(
+            warnings.contains("could not read .devflow/events.jsonl"),
+            "{warnings}"
+        );
+        let unavailable = ThresholdSource::Unavailable {
+            reason: "the event log is unreadable",
+        };
+        assert_eq!(config.threshold, None);
+        assert_eq!(config.pre_check_threshold, None);
+        assert_eq!(config.threshold_source, unavailable);
+        assert_eq!(config.pre_check_source, unavailable);
+        assert_eq!(config.shadow_scoring, None);
+
+        let (config, _) =
+            resolved_with_events(&enabled_with("threshold = 0.95\n"), &approved, None);
+        assert_eq!(config.threshold, Some(0.95));
+        assert_eq!(config.threshold_source, ThresholdSource::Explicit);
+        assert_eq!(config.pre_check_source, unavailable);
+
+        // A readable log with no other model's question applies the approval.
+        let (config, _) = resolved_with_events(
+            &enabled_with(""),
+            &approved,
+            Some(&[scored_question("q1", 1, crate::auto_answer::DEFAULT_MODEL)]),
+        );
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
+    }
+
+    #[test]
+    fn switching_models_back_revives_no_approval() {
+        let approved = [default_model_line(0.35, 0.90), approval_line()];
+        let default_model = scored_question("q1", 1, crate::auto_answer::DEFAULT_MODEL);
+        let other_model = scored_question("q2", 11, UNMEASURED_MODEL);
+
+        let (config, _) = resolved_with_events(
+            &enabled_with(""),
+            &approved,
+            Some(&[default_model.clone(), other_model]),
+        );
+        assert_eq!(config.threshold_source, ThresholdSource::Default);
+        assert_eq!(config.pre_check_source, ThresholdSource::Default);
+        assert_eq!(config.threshold, crate::auto_answer::DEFAULT_THRESHOLD);
+
+        // Without the other model's question the approval is in force.
+        let (config, _) =
+            resolved_with_events(&enabled_with(""), &approved, Some(&[default_model]));
+        assert_eq!(config.threshold_source, calibrated());
+        assert_eq!(config.pre_check_source, calibrated());
     }
 }

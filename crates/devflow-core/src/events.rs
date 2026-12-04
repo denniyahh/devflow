@@ -39,7 +39,7 @@ pub fn emit(project_root: &Path, phase: PhaseId, event: &str, fields: serde_json
 
 /// Append one event line exactly as [`emit`] does, returning the append's
 /// error instead of warning. A caller whose outcome depends on the record
-/// (a triage decision, an override, a discard) uses this and fails closed.
+/// (an auto-answer decision, an override, a discard) uses this and fails closed.
 pub fn try_emit(
     project_root: &Path,
     phase: PhaseId,
@@ -265,13 +265,14 @@ pub fn has_event_for_phase(project_root: &Path, phase: PhaseId, event: &str) -> 
 ///   (`decision` | `blocking-human` | `discuss`), `question`, `options`
 ///   (array of `{id, label, description?}` in payload order), `context`
 ///   (string or null), `recommended` (option id or null), `run_started_at`
-///   (the run's `started_at`) and, when triage ran, `triage` (the object
-///   [`crate::triage::TriageOutcome::event_fields`] renders). `gate_id` is
-///   absent for a question triage decided, since no gate was written.
+///   (the run's `started_at`) and, when auto-answer ran, [`AUTO_ANSWER_KEY`]
+///   (the object [`crate::auto_answer::AutoAnswerOutcome::event_fields`] renders).
+///   `gate_id` is absent for a question auto-answer decided, since no gate
+///   was written.
 /// - `question_answered`: `stage`, `question_id`, `gate_id`, `answer`
 ///   (`{option_id}` or `{text}`), `policy`
-///   ([`ANSWERING_POLICY_OPERATOR_VIA_GATE`], or [`ANSWERING_POLICY_TRIAGE`]
-///   with `answered_by` [`crate::triage::TRIAGE_ANSWERER`]), `answered_by`.
+///   ([`ANSWERING_POLICY_OPERATOR_VIA_GATE`], or [`ANSWERING_POLICY_AUTO_ANSWER`]
+///   with `answered_by` [`crate::auto_answer::AUTO_ANSWERER`]), `answered_by`.
 /// - `question_closed`: `stage`, `question_id`, `gate_id`, `reason` (one of
 ///   `cancelled_by_client`, `client_disconnected`, `terminated`,
 ///   `run_stopped`, `runner_gone`, `timed_out`, `aborted_by_operator`,
@@ -284,18 +285,69 @@ pub const QUESTION_CLOSED: &str = "question_closed";
 /// The `policy` value of a `question_answered` event: the operator answered
 /// the question gate.
 pub const ANSWERING_POLICY_OPERATOR_VIA_GATE: &str = "operator_via_gate";
-/// The `policy` value of a `question_answered` event: triage answered the
-/// question.
-pub const ANSWERING_POLICY_TRIAGE: &str = "triage";
-/// Triage could not score a question, so it went to the operator. Fields:
+/// The `policy` value of a `question_answered` event: auto-answer answered
+/// the question.
+pub const ANSWERING_POLICY_AUTO_ANSWER: &str = "auto_answer";
+/// The `question_asked` key holding the object auto-answer scored.
+pub const AUTO_ANSWER_KEY: &str = "auto_answer";
+/// The `policy` value of a `question_answered` event: an operator standing
+/// answer (`[[standing_answer]]` in devflow.toml) answered the question, with
+/// `answered_by` `rule:<name>` and no `gate_id` (#379).
+pub const ANSWERING_POLICY_STANDING_ANSWER: &str = "standing_answer";
+/// The `question_asked` key of a question a standing answer answered:
+/// `{name, option_id}`, the rule's name and the option it chose. Such a
+/// `question_asked` has no `gate_id`.
+pub const STANDING_ANSWER_KEY: &str = "standing_answer";
+/// Standing answers matched a question but did not answer it: `stage`,
+/// `question_id`, `reason` ([`crate::standing_answer::SkipReason::as_str`]:
+/// `conflict`, `option_not_offered` or `recommendation_differs`) and `rules`
+/// (rule names in file order: for `recommendation_differs`,
+/// the rules whose recommended option differs; otherwise every matching rule).
+/// Written only after the question's `question_asked`, at gate open or after
+/// the auto-answer it led to.
+pub const STANDING_ANSWER_SKIPPED: &str = "standing_answer_skipped";
+/// Auto-answer could not score a question, so it went to the operator. Fields:
 /// `question_id`, `run_started_at`, `reason`
-/// ([`crate::triage::FallbackReason::as_str`]), `detail`. `detail` never
+/// ([`crate::auto_answer::FallbackReason::as_str`]), `detail`. `detail` never
 /// carries response-body text or the API key: an HTTP failure is
 /// `HTTP <code> <fixed reason>`.
-pub const TRIAGE_FALLBACK: &str = "triage_fallback";
-/// The operator replaced an answer triage gave. Fields: `question_id`,
+pub const AUTO_ANSWER_FALLBACK: &str = "auto_answer_fallback";
+/// The [`AUTO_ANSWER_KEY`] object a binary before the auto-answer rename
+/// recorded on `question_asked`. Read only, to fold event logs that binary
+/// wrote; never written.
+pub const LEGACY_AUTO_ANSWER_KEY: &str = "triage";
+/// The [`AUTO_ANSWER_FALLBACK`] event name a binary before the auto-answer rename
+/// wrote. Read only, to fold event logs that binary wrote; never written.
+pub const LEGACY_AUTO_ANSWER_FALLBACK: &str = "triage_fallback";
+/// The `policy` a binary before the auto-answer rename recorded for an
+/// auto-answer ([`ANSWERING_POLICY_AUTO_ANSWER`] today). Read only, to fold event
+/// logs that binary wrote; never written.
+pub const LEGACY_ANSWERING_POLICY: &str = "triage";
+
+/// The object auto-answer scored for a `question_asked` event: the
+/// [`AUTO_ANSWER_KEY`] object, else the [`LEGACY_AUTO_ANSWER_KEY`] one. A
+/// value that is not an object counts as absent.
+#[must_use]
+pub fn auto_answer_object(event: &serde_json::Value) -> Option<&serde_json::Value> {
+    [AUTO_ANSWER_KEY, LEGACY_AUTO_ANSWER_KEY]
+        .iter()
+        .find_map(|key| event.get(*key).filter(|object| object.is_object()))
+}
+
+/// Whether `event` is an auto-answer fallback, under its current
+/// ([`AUTO_ANSWER_FALLBACK`]) or its recorded ([`LEGACY_AUTO_ANSWER_FALLBACK`])
+/// name.
+#[must_use]
+pub fn is_auto_answer_fallback(event: &serde_json::Value) -> bool {
+    matches!(
+        event.get("event").and_then(|kind| kind.as_str()),
+        Some(AUTO_ANSWER_FALLBACK | LEGACY_AUTO_ANSWER_FALLBACK)
+    )
+}
+
+/// The operator replaced an answer auto-answer gave. Fields: `question_id`,
 /// `override_id` (a fresh [`crate::question::new_question_id`]), `answer`,
-/// `was` (the triage answer it replaces), `overridden_by`, `run_started_at`.
+/// `was` (the auto-answer it replaces), `overridden_by`, `run_started_at`.
 pub const QUESTION_OVERRIDDEN: &str = "question_overridden";
 /// A launched agent's prompt carried these overrides. Fields:
 /// `run_started_at`, `override_ids` (array of `override_id`).
@@ -304,11 +356,13 @@ pub const OVERRIDES_DELIVERED: &str = "overrides_delivered";
 pub const RUN_DISCARDED: &str = "run_discarded";
 
 /// Render an event as a short human-readable summary ("gate_fired (ship)").
+/// A fallback recorded under its old name is shown by its current one.
 pub fn describe(event: &serde_json::Value) -> String {
-    let kind = event
-        .get("event")
-        .and_then(|e| e.as_str())
-        .unwrap_or("unknown");
+    let kind = match event.get("event").and_then(|e| e.as_str()) {
+        Some(LEGACY_AUTO_ANSWER_FALLBACK) => AUTO_ANSWER_FALLBACK,
+        Some(kind) => kind,
+        None => "unknown",
+    };
     let detail = ["to", "stage", "status", "hook", "reason"]
         .iter()
         .find_map(|key| event.get(*key).and_then(|v| v.as_str()));
@@ -318,7 +372,7 @@ pub fn describe(event: &serde_json::Value) -> String {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -673,6 +727,48 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_answer_object_is_read_under_either_name() {
+        use serde_json::json;
+        let decided = json!({"outcome": "decided"});
+        let escalated = json!({"outcome": "escalated"});
+        let new_name = json!({"event": QUESTION_ASKED, "auto_answer": decided});
+        assert_eq!(auto_answer_object(&new_name), Some(&decided));
+        let old_name = json!({"event": QUESTION_ASKED, "triage": escalated});
+        assert_eq!(auto_answer_object(&old_name), Some(&escalated));
+        let both = json!({"auto_answer": decided, "triage": escalated});
+        assert_eq!(auto_answer_object(&both), Some(&decided));
+        assert_eq!(auto_answer_object(&json!({"event": QUESTION_ASKED})), None);
+        assert_eq!(auto_answer_object(&json!({"auto_answer": "x"})), None);
+        assert_eq!(auto_answer_object(&json!({"triage": "x"})), None);
+    }
+
+    #[test]
+    fn both_fallback_names_are_auto_answer_fallbacks() {
+        use serde_json::json;
+        assert!(is_auto_answer_fallback(
+            &json!({"event": "auto_answer_fallback"})
+        ));
+        assert!(is_auto_answer_fallback(
+            &json!({"event": "triage_fallback"})
+        ));
+        // Control: another question event is not a fallback.
+        assert!(!is_auto_answer_fallback(&json!({"event": QUESTION_ASKED})));
+    }
+
+    #[test]
+    fn describe_names_a_legacy_fallback_by_its_current_name() {
+        assert_eq!(
+            describe(&serde_json::json!({"event": "triage_fallback", "reason": "timeout"})),
+            "auto_answer_fallback (timeout)"
+        );
+        // Control: any other event keeps its recorded name.
+        assert_eq!(
+            describe(&serde_json::json!({"event": "gate_fired", "stage": "validate"})),
+            "gate_fired (validate)"
+        );
+    }
+
+    #[test]
     fn describe_names_a_question_event_by_its_stage() {
         assert_eq!(
             describe(&serde_json::json!({
@@ -685,6 +781,9 @@ mod tests {
         assert_eq!(QUESTION_ANSWERED, "question_answered");
         assert_eq!(QUESTION_CLOSED, "question_closed");
         assert_eq!(ANSWERING_POLICY_OPERATOR_VIA_GATE, "operator_via_gate");
+        assert_eq!(ANSWERING_POLICY_AUTO_ANSWER, "auto_answer");
+        assert_eq!(AUTO_ANSWER_KEY, "auto_answer");
+        assert_eq!(AUTO_ANSWER_FALLBACK, "auto_answer_fallback");
         // Control: a gate event still describes by its stage.
         assert_eq!(
             describe(&serde_json::json!({"event": "gate_fired", "stage": "validate"})),
