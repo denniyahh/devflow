@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::auto_answer::{
     AutoAnswerConfig, DEFAULT_AUDIT_RATE, DEFAULT_MODEL, DEFAULT_PRE_CHECK_THRESHOLD,
     DEFAULT_THRESHOLD, DEFAULT_TIMEOUT_SECS, EscalateReason, ThresholdSource,
-    UNAVAILABLE_CONFIG_ERROR, UNAVAILABLE_HISTORY,
+    UNAVAILABLE_CONFIG_ERROR, UNAVAILABLE_EVENT_LOG, UNAVAILABLE_HISTORY,
 };
 use crate::calibration::{self, ProposedThresholds};
 use crate::phase_id::PhaseId;
@@ -727,7 +727,10 @@ fn auto_answer_from_table(table: &toml::Table, err: &mut dyn std::io::Write) -> 
 /// `devflow.toml` keeps its own value (R3-C1). An approved escalate-all
 /// clears each free key and keeps Jev scoring every question so the window
 /// can refill (OQ1 outcome c). An unreadable history clears each free key
-/// with no scoring: which calibration was approved is unknown (R2-C5).
+/// with no scoring: which calibration was approved is unknown (R2-C5). So
+/// does an unreadable event log: the model's calibration epoch, and with it
+/// whether an approval may apply, is unknown (R2-C1). Only an approval of
+/// the current epoch applies (R1-C2).
 fn apply_calibration(
     project_root: &Path,
     config: &mut AutoAnswerConfig,
@@ -747,21 +750,25 @@ fn apply_calibration(
                 err,
                 &format!("could not read .devflow/calibration.jsonl ({error}); {ESCALATE_ALL}"),
             );
-            let unavailable = ThresholdSource::Unavailable {
-                reason: UNAVAILABLE_HISTORY,
-            };
-            if free_threshold {
-                config.threshold = None;
-                config.threshold_source = unavailable.clone();
-            }
-            if free_pre_check {
-                config.pre_check_threshold = None;
-                config.pre_check_source = unavailable;
-            }
+            clear_free_keys(config, UNAVAILABLE_HISTORY);
             return;
         }
     };
-    let Some(proposal) = calibration::approved(&history, &config.model, None) else {
+    let epoch = match calibration::current_epoch(project_root, &config.model) {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            calibration_warning(
+                err,
+                &format!(
+                    "could not read .devflow/events.jsonl to find the model's calibration \
+                     epoch ({error}); {ESCALATE_ALL}"
+                ),
+            );
+            clear_free_keys(config, UNAVAILABLE_EVENT_LOG);
+            return;
+        }
+    };
+    let Some(proposal) = calibration::approved(&history, &config.model, epoch.as_deref()) else {
         return;
     };
     // An approval applies only beside the devflow.toml keys it was measured
@@ -825,6 +832,20 @@ fn apply_calibration(
                 config.shadow_scoring = Some(EscalateReason::CalibratedEscalateAll);
             }
         }
+    }
+}
+
+/// Clear each key `devflow.toml` does not set, with no scoring, naming
+/// `reason` as its source.
+fn clear_free_keys(config: &mut AutoAnswerConfig, reason: &'static str) {
+    let unavailable = ThresholdSource::Unavailable { reason };
+    if config.threshold_source != ThresholdSource::Explicit {
+        config.threshold = None;
+        config.threshold_source = unavailable.clone();
+    }
+    if config.pre_check_source != ThresholdSource::Explicit {
+        config.pre_check_threshold = None;
+        config.pre_check_source = unavailable;
     }
 }
 

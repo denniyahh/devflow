@@ -113,6 +113,44 @@ fn jev_scores(question: &Value, model: &str) -> Option<JevScores> {
     })
 }
 
+/// The model whose complete scores a `question_asked` event carries, when
+/// it carries them: the same test [`jev_scores`] applies.
+fn scoring_model(question: &Value) -> Option<&str> {
+    let object = events::auto_answer_object(question)?;
+    let model = object.get("model")?.as_str()?;
+    jev_scores(question, model).map(|_| model)
+}
+
+/// The start of `model`'s calibration epoch in the sorted `log`: the
+/// position and `"{ts}:{question_id}"` of the last `question_asked` another
+/// model scored; `None` when no other model ever scored a question.
+fn epoch_boundary(log: &[Value], model: &str) -> Option<(usize, String)> {
+    log.iter().enumerate().rev().find_map(|(position, event)| {
+        if event.get("event").and_then(Value::as_str) != Some(events::QUESTION_ASKED) {
+            return None;
+        }
+        if scoring_model(event)? == model {
+            return None;
+        }
+        let qid = event.get("question_id")?.as_str()?;
+        let ts = event.get("ts").and_then(Value::as_u64).unwrap_or(0);
+        Some((position, format!("{ts}:{qid}")))
+    })
+}
+
+/// `model`'s calibration epoch (R1-C2): the `"{ts}:{question_id}"` of the
+/// last question in `.devflow/events.jsonl` that Jev scored under another
+/// model, after which the epoch begins; `None` when no other model ever
+/// scored a question. A model change is observed from the first question
+/// the new model scores: devflow.toml keeps no history of earlier values,
+/// so switching to B and back before B scores anything changes no epoch.
+/// The log is read strictly: a missing log has no boundary, any other read
+/// error is returned, never read as an empty log (R2-C1).
+pub fn current_epoch(project_root: &Path, model: &str) -> std::io::Result<Option<String>> {
+    let (log, _unreadable) = corpus::read_events_strict(project_root)?;
+    Ok(epoch_boundary(&log, model).map(|(_, key)| key))
+}
+
 /// A question's events as the window pairs them: its last `question_asked`
 /// scored by the model, its first answer or close, its last operator
 /// override, with each event's position in the sorted log.
@@ -129,15 +167,22 @@ struct QuestionEvents<'a> {
 /// Rule, auto, agent and unknown answers, closed questions, unscored
 /// questions, other models' scores and `exclude_label_phases` give no label.
 /// Labels are ordered by the labelling event's place in the log (the
-/// override's for an overridden question), ties in log order.
+/// override's for an overridden question), ties in log order. Only questions
+/// asked in the model's current epoch ([`current_epoch`]) count, so neither
+/// the labels nor `labels_total` carry an earlier epoch's (R1-C2).
 pub fn window(project_root: &Path, config: &AutoAnswerConfig) -> std::io::Result<Window> {
     let (log, _unreadable) = corpus::read_events_strict(project_root)?;
+    let boundary = epoch_boundary(&log, &config.model);
     let mut questions: HashMap<&str, QuestionEvents> = HashMap::new();
     for (position, event) in log.iter().enumerate() {
         let Some(qid) = event.get("question_id").and_then(Value::as_str) else {
             continue;
         };
         match event.get("event").and_then(Value::as_str) {
+            Some(events::QUESTION_ASKED)
+                if boundary
+                    .as_ref()
+                    .is_some_and(|(start, _)| position <= *start) => {}
             Some(events::QUESTION_ASKED) => {
                 if let Some(scores) = jev_scores(event, &config.model) {
                     questions.entry(qid).or_default().asked = Some((event, scores));
@@ -172,7 +217,7 @@ pub fn window(project_root: &Path, config: &AutoAnswerConfig) -> std::io::Result
         labels_total,
         labels,
         last_label,
-        epoch: None,
+        epoch: boundary.map(|(_, key)| key),
     })
 }
 
@@ -868,45 +913,50 @@ fn read_record(line: &str, history: &mut CalibrationHistory) -> bool {
 }
 
 /// Whether a proposal is due: the window has [`TRIGGER_LABELS`] labels and
-/// either no proposal exists for its model or [`TRIGGER_LABELS`] labels have
-/// come since the latest one (D-15). A total that shrank below the last
-/// proposal's (a phase newly excluded) is not due and never underflows
-/// (R1-M4); a model change restarts the count.
+/// either no proposal exists for its model in its epoch or
+/// [`TRIGGER_LABELS`] labels have come since the latest one (D-15). A total
+/// that shrank below the last proposal's (a phase newly excluded) is not due
+/// and never underflows (R1-M4); a model change starts a new epoch, whose
+/// first proposal is due at its own [`TRIGGER_LABELS`]th label.
 pub fn due(window: &Window, history: &CalibrationHistory) -> bool {
-    due_for(&window.model, window.labels_total, history)
+    due_for(
+        &window.model,
+        window.epoch.as_deref(),
+        window.labels_total,
+        history,
+    )
 }
 
-fn due_for(model: &str, labels_total: usize, history: &CalibrationHistory) -> bool {
+fn due_for(
+    model: &str,
+    epoch: Option<&str>,
+    labels_total: usize,
+    history: &CalibrationHistory,
+) -> bool {
     if labels_total < TRIGGER_LABELS {
         return false;
     }
-    latest_proposal(history, model, None)
+    latest_proposal(history, model, epoch)
         .is_none_or(|last| labels_total.saturating_sub(last.labels_total) >= TRIGGER_LABELS)
 }
 
-/// Stand-in: the calibration epoch of `model` (RED scaffolding).
-pub fn current_epoch(project_root: &Path, model: &str) -> std::io::Result<Option<String>> {
-    let _ = (project_root, model);
-    Ok(None)
-}
-
-/// The latest proposal for `model` in `epoch` (RED scaffolding: the epoch
-/// is not yet compared).
+/// The last proposal in file order for `model` in `epoch`: the one lookup
+/// [`due`] and status share, so they never disagree on which proposal the
+/// count runs from (R3-M2).
 pub fn latest_proposal<'a>(
     history: &'a CalibrationHistory,
     model: &str,
     epoch: Option<&str>,
 ) -> Option<&'a Proposal> {
-    let _ = epoch;
     history
         .proposals
         .iter()
         .rev()
-        .find(|proposal| proposal.model == model)
+        .find(|proposal| proposal.model == model && proposal.epoch.as_deref() == epoch)
 }
 
-/// The model's latest proposal, unless an approval names it: a later
-/// proposal supersedes an earlier one, so only one is ever pending.
+/// The model's latest proposal in `epoch`, unless an approval names it: a
+/// later proposal supersedes an earlier one, so only one is ever pending.
 pub fn pending<'a>(
     history: &'a CalibrationHistory,
     model: &str,
@@ -920,16 +970,18 @@ pub fn pending<'a>(
     })
 }
 
-/// The proposal named by the latest approval whose proposal is for `model`.
+/// The proposal named by the latest approval whose proposal is for `model`
+/// in `epoch`: an approval from an earlier epoch never comes back (R1-C2).
 pub fn approved<'a>(
     history: &'a CalibrationHistory,
     model: &str,
     epoch: Option<&str>,
 ) -> Option<&'a Proposal> {
-    let _ = epoch;
     history.approvals.iter().rev().find_map(|approval| {
         history.proposals.iter().find(|proposal| {
-            proposal.proposal_id == approval.proposal_id && proposal.model == model
+            proposal.proposal_id == approval.proposal_id
+                && proposal.model == model
+                && proposal.epoch.as_deref() == epoch
         })
     })
 }
@@ -965,7 +1017,8 @@ pub(crate) fn commit_proposal_with(
         let repeated = history.proposals.iter().any(|existing| {
             existing.model == proposal.model && existing.last_label == proposal.last_label
         });
-        if repeated || !due_for(&proposal.model, proposal.labels_total, &history) {
+        let epoch = proposal.epoch.as_deref();
+        if repeated || !due_for(&proposal.model, epoch, proposal.labels_total, &history) {
             return Ok(false);
         }
         // A proposal is prepared before this lock, and an approval that lands
