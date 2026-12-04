@@ -25,11 +25,13 @@ use crate::staleness::{enforce_build_staleness, run_git_stdout};
 use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
-use devflow_core::auto_answer::AutoAnswerConfig;
+use devflow_core::auto_answer::{AutoAnswerConfig, ThresholdSource, UNAVAILABLE_CONFIG_ERROR};
 use devflow_core::calibration::{
-    self, Assessment, CalibrationHistory, InForce, TRIGGER_LABELS, Window,
+    self, Assessment, CalibrationHistory, InForce, Proposal, ProposedThresholds, TRIGGER_LABELS,
+    Window,
 };
 use devflow_core::config::{self, DEVELOP, FEATURE_PREFIX, MAIN};
+use devflow_core::corpus::{MIN_AGREEMENT_PERCENT, MIN_ANSWERED};
 use devflow_core::events;
 use devflow_core::gates::{
     AnswerRead, GateError, GateFile, GateId, GateKind, GateResponse, Gates, OpenGate,
@@ -3779,6 +3781,12 @@ fn project_auto_answer_line(
         StatusAutoAnswer::Configured(config) if !config.enabled => {
             "  auto-answer: off (enabled = false in devflow.toml)".into()
         }
+        StatusAutoAnswer::Configured(config) if config.shadow_scoring.is_some() => {
+            format!(
+                "  auto-answer: on (Jev), escalating every question and scoring each for \
+                 calibration{via}"
+            )
+        }
         StatusAutoAnswer::Configured(config) => {
             match (config.threshold, config.pre_check_threshold) {
                 (Some(threshold), Some(pre_check)) => format!(
@@ -3833,30 +3841,140 @@ fn auto_answer_line(
 }
 
 /// `status`'s project-level thresholds line (D-17, R2-C5): where each
-/// threshold in force came from.
+/// threshold in force came from, never contradicting the values. A key an
+/// approved escalate-all cleared reads `(escalate all)`; two keys with no
+/// value for one reason read `none in force (<reason>)`.
 fn thresholds_line(config: &AutoAnswerConfig) -> String {
+    if let (
+        ThresholdSource::Unavailable { reason },
+        ThresholdSource::Unavailable {
+            reason: pre_check_reason,
+        },
+    ) = (&config.threshold_source, &config.pre_check_source)
+        && reason == pre_check_reason
+    {
+        return format!("  auto-answer thresholds: none in force ({reason})");
+    }
     format!(
-        "  auto-answer thresholds: option from {}, pre-check from {}",
-        config.threshold_source.label(),
-        config.pre_check_source.label()
+        "  auto-answer thresholds: option {}, pre-check {}",
+        threshold_source_text(&config.threshold_source, config.threshold),
+        threshold_source_text(&config.pre_check_source, config.pre_check_threshold)
     )
 }
 
-/// `status`'s project-level calibration line (D-16): how far the next
-/// proposal is. `window` is `None` when it was not computed.
+/// One key's source as the thresholds line names it, given its value.
+fn threshold_source_text(source: &ThresholdSource, value: Option<f64>) -> String {
+    match source {
+        ThresholdSource::Unavailable { .. } => source.label(),
+        ThresholdSource::Calibrated { .. } if value.is_none() => {
+            format!("from {} (escalate all)", source.label())
+        }
+        _ => format!("from {}", source.label()),
+    }
+}
+
+/// `status`'s project-level calibration line (D-16, R2-M5), the first form
+/// that applies: an error (a config error, an unreadable history or event
+/// log; the log is read strictly, so it is never shown as zero labels), a
+/// pending proposal, the count since the latest proposal for the model
+/// while under [`TRIGGER_LABELS`], else what [`calibration::assess`] makes
+/// of the window. `window` is `None` when it was not computed.
 fn calibration_line(
     config: &AutoAnswerConfig,
     window: Option<Result<&Window, &std::io::Error>>,
-    _history: Result<&CalibrationHistory, &std::io::Error>,
+    history: Result<&CalibrationHistory, &std::io::Error>,
 ) -> String {
-    let Some(Ok(window)) = window else {
-        return "  calibration: not computed".to_string();
+    let text = match (config.config_error, history, window) {
+        (true, _, _) => format!("not computed ({UNAVAILABLE_CONFIG_ERROR})"),
+        (_, Err(error), _) => format!("history unreadable ({error})"),
+        (_, _, Some(Err(error))) => format!("event log unreadable ({error})"),
+        (_, Ok(history), window) => match calibration::pending(history, &config.model) {
+            Some(proposal) => pending_proposal_text(proposal),
+            None => match window {
+                Some(Ok(window)) => window_progress_text(config, window, history),
+                _ => "not computed".to_string(),
+            },
+        },
     };
-    match calibration::assess(window, &InForce::of(config)) {
-        Assessment::TooFewLabels { labels } => {
-            format!("  calibration: {labels} of {TRIGGER_LABELS} labels")
+    format!("  calibration: {text}")
+}
+
+/// A pending proposal as the calibration line shows it.
+fn pending_proposal_text(proposal: &Proposal) -> String {
+    let id = &proposal.proposal_id;
+    let window = proposal.window_labels;
+    match (
+        proposal.proposed(),
+        &proposal.proposed_option,
+        &proposal.proposed_pre_check,
+    ) {
+        (ProposedThresholds::Thresholds { pre_check, option }, Some(o), Some(p)) => format!(
+            "proposal {id} pending: option threshold {option}, pre-check {pre_check} (option \
+             {} of {} agree, pre-check {} of {} agree; window of {window} labels)",
+            o.agreeing, o.answered, p.agreeing, p.answered
+        ),
+        _ => format!(
+            "proposal {id} pending: send every question to you while Jev keeps scoring \
+             (window of {window} labels)"
+        ),
+    }
+}
+
+/// With no proposal pending: the count since the latest proposal for the
+/// model while under [`TRIGGER_LABELS`] (never negative when the total
+/// shrank, R1-M4), else what the rule makes of the window.
+fn window_progress_text(
+    config: &AutoAnswerConfig,
+    window: &Window,
+    history: &CalibrationHistory,
+) -> String {
+    let latest = history
+        .proposals
+        .iter()
+        .rev()
+        .find(|proposal| proposal.model == config.model);
+    if let Some(latest) = latest {
+        let since = window.labels_total.saturating_sub(latest.labels_total);
+        if since < TRIGGER_LABELS {
+            return format!(
+                "{since} of {TRIGGER_LABELS} new labels since proposal {}",
+                latest.proposal_id
+            );
         }
-        _ => format!("  calibration: {} labels", window.labels_total),
+    }
+    match calibration::assess(window, &InForce::of(config)) {
+        Assessment::TooFewLabels { labels } => format!("{labels} of {TRIGGER_LABELS} labels"),
+        Assessment::Held {
+            pre_check,
+            option,
+            pre_check_answered,
+            pre_check_agreeing,
+            option_answered,
+            option_agreeing,
+            pre_check_meets_rule,
+            option_meets_rule,
+        } => {
+            let failing: Vec<&str> = [
+                (!option_meets_rule, "option"),
+                (!pre_check_meets_rule, "pre-check"),
+            ]
+            .into_iter()
+            .filter_map(|(fails, key)| fails.then_some(key))
+            .collect();
+            format!(
+                "no proposal at {} labels (failing: {}): at the lowest allowed pair, option \
+                 {option} has {option_answered} answered and {option_agreeing} agreeing, \
+                 pre-check {pre_check} has {pre_check_answered} answered and \
+                 {pre_check_agreeing} agreeing; the rule needs {MIN_ANSWERED} answered with \
+                 {MIN_AGREEMENT_PERCENT}% agreeing",
+                window.labels_total,
+                failing.join(", ")
+            )
+        }
+        _ => format!(
+            "{} labels; the next label writes a proposal",
+            window.labels_total
+        ),
     }
 }
 
@@ -20037,6 +20155,9 @@ mod tests {
         dir
     }
 
+    /// One key's `(threshold, answered, agreeing)` in a proposal fixture.
+    type KeyCounts = (f64, usize, usize);
+
     /// A proposal line for [`CALIBRATION_MODEL`]: `thresholds` when both
     /// `(threshold, answered, agreeing)` triples are given, else
     /// `escalate_all`; recorded with no devflow.toml keys.
@@ -20044,7 +20165,7 @@ mod tests {
         id: &str,
         labels_total: usize,
         window_labels: usize,
-        pair: Option<((f64, usize, usize), (f64, usize, usize))>,
+        pair: Option<(KeyCounts, KeyCounts)>,
     ) -> serde_json::Value {
         let counts = |(threshold, answered, agreeing): (f64, usize, usize)| serde_json::json!({"threshold": threshold, "answered": answered, "agreeing": agreeing});
         let rule = |(threshold, answered, agreeing): (f64, usize, usize)| {
