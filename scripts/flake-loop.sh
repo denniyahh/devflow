@@ -209,7 +209,10 @@ print_stats() {
 # `result`, prints the summary and exits.
 finish() {
     local code=$1 result=$2
-    trap - EXIT INT TERM
+    # A second TERM (timeout(1) signals its child and then the child's group)
+    # must not cut the cleanup short, so INT and TERM are ignored from here.
+    trap - EXIT
+    trap '' INT TERM
     # The exit code is chosen above; a failing step below must not replace it.
     set +e
     [ -z "${3:-}" ] || echo "flake-loop: $3" >&2
@@ -226,6 +229,7 @@ finish() {
 
 # shellcheck disable=SC2329  # invoked by the INT/TERM trap
 on_signal() {
+    trap '' INT TERM
     if [ "$stage" = setup ]; then
         finish 130 "interrupted during setup" "interrupted during setup"
     fi

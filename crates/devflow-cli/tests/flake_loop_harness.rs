@@ -656,10 +656,19 @@ impl Drop for CampaignGuard {
             return;
         };
         for run in runs.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
-            let mut pids: Vec<u32> = recorded_pid(&run, "campaign").into_iter().collect();
-            for row in fs::read_dir(&run).into_iter().flatten().flatten() {
-                for label in ["row", "setup", "load", "loop"] {
-                    pids.extend(recorded_pid(&row.path(), label));
+            let mut pids = Vec::new();
+            for entry in fs::read_dir(&run).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    for label in ["setup", "load", "loop"] {
+                        pids.extend(recorded_pid(&path, label));
+                    }
+                } else if let Some(label) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".pid"))
+                {
+                    pids.extend(recorded_pid(&run, label));
                 }
             }
             for pid in pids {
