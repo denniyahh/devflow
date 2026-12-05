@@ -11,9 +11,10 @@ Deliberately minimal. Global agent rules live in `~/.config/agents/AGENTS.md`; t
 
 ## Canonical Verification & Test Commands
 Always run targeted package tests first, then full workspace validation:
-- Test `devflow-core` library: `cargo test -p devflow-core --lib`
-- Test `devflow` CLI binary: `cargo test -p devflow --bin devflow`
-  *(Note: `devflow` is binary-only; running `cargo test -p devflow --lib` verifies nothing and fails).*
+- Test `devflow-core` library: `cargo nextest run -p devflow-core --lib`
+- Test `devflow` CLI binary: `cargo nextest run -p devflow --bin devflow`
+  *(Note: `devflow` is binary-only; `cargo nextest run -p devflow --lib` matches nothing and fails under `--no-tests=fail`).*
+- The gate's test runner is cargo-nextest (install it with `scripts/install-nextest.sh`): `scripts/check.sh test` runs `cargo nextest run --workspace` (a process per test, `--retries 0`) plus the doctests (`cargo test --workspace --doc`). Plain `cargo test` still works locally but is not the gate.
 - Full check suite (formatting, clippy, tests): `scripts/check.sh all`
 - Container parity check: `scripts/check-in-container.sh`
 

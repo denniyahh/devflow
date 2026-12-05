@@ -16,7 +16,7 @@ usage: scripts/check.sh [all|fmt|clippy|test|build|deps|service]
   build   compile workspace and tests only
   fmt     cargo fmt --check
   clippy  cargo clippy --workspace --all-targets -- -D warnings
-  test    cargo test --workspace
+  test    cargo nextest run --workspace + cargo test --doc
   deps    cargo deny check + cargo machete (not in `all`; install the tools
           with scripts/install-dep-tools.sh)
   service the host-only systemd user-unit tests (service_e2e, --run-ignored

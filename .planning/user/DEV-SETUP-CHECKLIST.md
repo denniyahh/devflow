@@ -211,7 +211,10 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   the gate's test runner: `scripts/install-nextest.sh` installs the checksum-verified 0.9.152 in
   every gate path (CI's `Test`, `Sequential 2-CPU check` and `Service tests` jobs, the devcontainer
   runCmd, and the pre-push container gate), and a missing nextest fails `scripts/check.sh test`
-  with a message naming that installer. Two awks are in use: gawk on the host and **mawk 1.3.4** in
+  with a message naming that installer. The documented local test commands (`AGENTS.md`,
+  `CONTRIBUTING.md`, `check.sh`'s usage text) are nextest too, so a fresh machine runs
+  `scripts/install-nextest.sh` before following them; plain `cargo test` stays a valid local
+  runner but is not the gate. Two awks are in use: gawk on the host and **mawk 1.3.4** in
   the pinned devcontainer image, which runs this suite in CI. Keep the awk program to what both
   accept; on 2026-10-16 the suite ran under gawk and the same inputs were probed under mawk.
   `CLAUDE.md` § Repo Traps lists the rules for planners and the plan checker.
