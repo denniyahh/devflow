@@ -2209,7 +2209,6 @@ mod tests {
             std::env::var_os(devflow_core::test_support::CHILD_TEST_ENV).is_some(),
             "abort-fixture test must run in a child with an agent-free PATH (999.80)"
         );
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2257,7 +2256,6 @@ mod tests {
     fn repeated_code_to_validate_transition_is_idempotent_on_the_counter() {
         const NAME: &str = "pipeline_gate::tests::repeated_code_to_validate_transition_is_idempotent_on_the_counter";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2340,7 +2338,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::consecutive_failures_are_independent_across_phases";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -3365,7 +3362,6 @@ mod tests {
     fn transition_commits_only_its_fields() {
         const NAME: &str = "pipeline_gate::tests::transition_commits_only_its_fields";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -3427,7 +3423,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::a_pause_committed_after_the_copy_loaded_halts_the_transition";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5411);
@@ -3467,7 +3462,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::without_a_pause_the_transition_enters_the_next_stage";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -3549,7 +3543,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::a_pause_halts_the_gap_closure_move_from_validate_to_plan";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5414);
@@ -3634,7 +3627,6 @@ mod tests {
     fn a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix() {
         const NAME: &str = "pipeline_gate::tests::a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5421);
@@ -3706,7 +3698,6 @@ mod tests {
     fn without_a_pause_the_auto_loop_back_launches_code() {
         const NAME: &str = "pipeline_gate::tests::without_a_pause_the_auto_loop_back_launches_code";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5422);
@@ -3765,7 +3756,6 @@ mod tests {
     fn a_transition_clears_the_persisted_code_fix() {
         const NAME: &str = "pipeline_gate::tests::a_transition_clears_the_persisted_code_fix";
         enter_path_isolated_child!(NAME, waiting_codex_dir());
-        let _guard = env_lock();
         let code_state = |root: &Path, phase: PhaseId| {
             init_repo(root);
             let mut state =
@@ -3892,7 +3882,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::leaving_the_relaunched_stage_clears_the_relaunch_note";
         enter_path_isolated_child!(NAME, waiting_codex_dir());
-        let _guard = env_lock();
 
         // `transition` out of Plan and out of Code, each launching the next stage.
         for (number, from, to) in [
