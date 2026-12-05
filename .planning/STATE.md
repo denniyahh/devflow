@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-01-PLAN.md
-last_updated: "2026-12-05T17:41:46.632Z"
+stopped_at: Completed 54.5-02-PLAN.md
+last_updated: "2026-12-05T18:14:17.530Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: 249fa8822e3a67418c9fadea9fbb5cf886b12583
+state_head: 8b4242cb25f08dfc9280b352bc487bb4be5e6131
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 168
+  completed_plans: 169
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 2 of 15
+Plan: 3 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1195,6 +1195,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: Interim bug phases 54.5-54.8 run before 55/56 (operator 2026-12-05): 54.5 test isolation + flakes first (#314 before any flake fix), 54.6 auto-answer + close-out tooling, 54.7 unattended dead ends, 54.8 stop/state integrity.
 - [Phase 54.5]: Push CI runs only for main and develop; PRs to them unchanged (D-01, #263)
 - [Phase 54.5]: Both rulesets require five contexts (gh api 2026-12-05); Service tests (host user manager) is required, not advisory
+- [Phase 54.5]: Notify runs only in a process that called gate_notify::arm(); main() arms the shipped binary, in-process tests are unarmed whatever the host exports (#372)
 
 ## Roadmap Evolution
 
@@ -1472,11 +1473,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P18 | 28min | 3 tasks | 4 files |
 | Phase 54.4 P19 | 31min | 3 tasks | 4 files |
 | Phase 54.5 P01 | 75 min | 2 tasks | 5 files |
+| Phase 54.5 P02 | 35min | 3 tasks | 6 files |
 
 ## Session
 
-**Last session:** 2026-12-05T17:41:42.544Z
-**Stopped at:** Completed 54.5-01-PLAN.md
+**Last session:** 2026-12-05T18:14:13.892Z
+**Stopped at:** Completed 54.5-02-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
