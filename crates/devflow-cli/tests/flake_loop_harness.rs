@@ -857,3 +857,142 @@ fn campaign_caps_a_row_stalled_in_setup() {
     assert_eq!(status.status.code(), Some(0), "{}", describe(&status));
     assert_eq!(row_result(&run_dir, 2), CLEAN_TWO, "row 2");
 }
+
+// Campaign result gates: `measured`, `zero-failures` and `rerun-of` (54.5-07).
+
+const CLEAN_ONE_OF_TWO_FAILED: &str =
+    "passed 1 of 2; named failures 1; sibling failures 0; runner errors 0";
+
+/// Writes a finished (`done`) campaign for the fixture's queue whose row
+/// results are `results`, as `start` and the runner would have left it.
+fn write_finished_campaign(campaign: &Campaign, results: &[&str]) {
+    let run_dir = campaign.scratch().join("queue-finished");
+    fs::create_dir(&run_dir).expect("create run dir");
+    fs::copy(&campaign.queue, run_dir.join("queue.tsv")).expect("copy queue");
+    fs::write(run_dir.join("state"), "done\n").expect("write state");
+    for (i, result) in results.iter().enumerate() {
+        let row_dir = run_dir.join(format!("row-{}", i + 1));
+        fs::create_dir(&row_dir).expect("create row dir");
+        fs::write(row_dir.join("result"), format!("{result}\n")).expect("write result");
+    }
+    fs::write(
+        campaign.scratch().join("queue.latest"),
+        format!("{}\n", run_dir.display()),
+    )
+    .expect("write latest record");
+}
+
+fn two_row_campaign() -> Campaign {
+    Campaign::new(
+        "exit 0",
+        &[host_row("-p stub", 2, 60), host_row("-p other", 2, 60)],
+    )
+}
+
+#[test]
+fn campaign_measured_refuses_a_capped_row() {
+    let campaign = two_row_campaign();
+    write_finished_campaign(
+        &campaign,
+        &[
+            CLEAN_TWO,
+            "capped after 1 of 2; passed 1; named failures 0; sibling failures 0; runner errors 0",
+        ],
+    );
+    let out = campaign.run(&["measured", campaign.queue_arg()]);
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(
+        stderr(&out).contains("row 2: capped after 1 of 2"),
+        "{}",
+        describe(&out)
+    );
+    assert!(!stderr(&out).contains("row 1:"), "{}", describe(&out));
+}
+
+#[test]
+fn campaign_zero_failures_refuses_a_row_with_a_named_failure() {
+    let campaign = two_row_campaign();
+    write_finished_campaign(&campaign, &[CLEAN_TWO, CLEAN_ONE_OF_TWO_FAILED]);
+    let measured = campaign.run(&["measured", campaign.queue_arg()]);
+    assert_eq!(measured.status.code(), Some(0), "{}", describe(&measured));
+    let zero = campaign.run(&["zero-failures", campaign.queue_arg()]);
+    assert_eq!(zero.status.code(), Some(1), "{}", describe(&zero));
+    assert!(
+        stderr(&zero).contains(&format!("row 2: {CLEAN_ONE_OF_TWO_FAILED}")),
+        "{}",
+        describe(&zero)
+    );
+}
+
+#[test]
+fn campaign_measured_and_zero_failures_accept_a_clean_finished_campaign() {
+    let campaign = two_row_campaign();
+    write_finished_campaign(&campaign, &[CLEAN_TWO, CLEAN_TWO]);
+    for verb in ["measured", "zero-failures"] {
+        let out = campaign.run(&[verb, campaign.queue_arg()]);
+        assert_eq!(out.status.code(), Some(0), "{verb}: {}", describe(&out));
+    }
+}
+
+/// An image nextest queue row for [`NAMED`].
+fn image_row(count: u32, cap_s: u32) -> String {
+    format!("image\tstub\tnextest\t-p stub\t-\t{NAMED}\t{count}\t-\t1\t{cap_s}")
+}
+
+/// Runs `rerun-of before after [names]` over two queues written in the stub.
+fn rerun_of(before: &[String], after: &[String], names: &[&str]) -> Output {
+    let campaign = Campaign::new("exit 0", before);
+    let after = campaign.write_queue("after.tsv", after);
+    let mut args = vec![
+        "rerun-of",
+        campaign.queue_arg(),
+        after.to_str().expect("utf-8 path"),
+    ];
+    args.extend_from_slice(names);
+    campaign.run(&args)
+}
+
+#[test]
+fn rerun_of_refuses_a_changed_count() {
+    let out = rerun_of(
+        &[host_row("-p stub", 50, 900)],
+        &[host_row("-p stub", 40, 900)],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(stderr(&out).contains("after row 1"), "{}", describe(&out));
+}
+
+#[test]
+fn rerun_of_refuses_a_missing_named_row() {
+    let out = rerun_of(
+        &[host_row("-p stub", 50, 900), image_row(50, 900)],
+        &[host_row("-p stub", 50, 900)],
+        &[NAMED],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(
+        stderr(&out).contains(&format!("before row 2 (image {NAMED})")),
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn rerun_of_accepts_a_faithful_rerun() {
+    let before = [host_row("-p stub", 50, 900), image_row(50, 900)];
+    // Estimates and caps differ; every other column is the same.
+    let after = [
+        host_row("-p stub", 50, 1200).replace("\t-\t1\t", "\t-\t7\t"),
+        image_row(50, 2000).replace("\t-\t1\t", "\t-\t9\t"),
+    ];
+    for names in [&[][..], &[NAMED][..]] {
+        let out = rerun_of(&before, &after, names);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "names {names:?}: {}",
+            describe(&out)
+        );
+    }
+}
