@@ -314,6 +314,12 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   checks` and `Service tests (host user manager)` are **advisory**. The **fourth required
   context is `Build + test in devcontainer`, which lives in `devcontainer.yml`, not here** — so
   the required set spans two workflow files, and reading only this one under-counts it.
+- [ ] **[PROJECT]** `ci.yml` and `devcontainer.yml` run on `push` only for `main` and `develop`
+  (`push: branches: [main, develop]`) and on every PR to them, so a commit to a branch with an
+  open PR runs each workflow once, not twice. A branch with no open PR gets no CI run (the
+  pre-push container gate still runs), and tag pushes no longer trigger CI (54.5 #263, D-01).
+  `ci_parity_guards::ci_and_devcontainer_push_triggers_are_filtered_to_main_and_develop` fails
+  if either `push:` loses or widens its filter.
 - [ ] **[PROJECT]** `Dependency checks` runs `scripts/check.sh deps`: `cargo deny check` plus
   `cargo machete`. Neither tool ships in the pinned image, so the job first runs
   `scripts/install-dep-tools.sh`, the one place their versions are pinned, and `deps` is
