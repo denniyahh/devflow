@@ -3108,6 +3108,30 @@ mod tests {
         );
     }
 
+    /// #372: an in-process test never runs `main()`, so it is unarmed, and a refused
+    /// relaunch in it runs no notify command even with the variable set in its
+    /// environment. The child half is the armed test's child half without arming.
+    #[test]
+    fn an_unarmed_refused_relaunch_never_runs_the_notify_command() {
+        const NAME: &str =
+            "pipeline_outcomes::tests::an_unarmed_refused_relaunch_never_runs_the_notify_command";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert!(
+                lines.is_empty(),
+                "an unarmed process ran the notify command: {lines:?}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, phase) = (dir.path(), PhaseId::new(5569));
+        let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        refuse_relaunch(root, &mut state, Stage::Code, "the canary refused").unwrap();
+    }
+
     /// D-10: approve and reject on a question gate are refused by the screen,
     /// before anything is written, each refusal naming `devflow gate answer`.
     /// Control: an abort on the same kind is accepted.
