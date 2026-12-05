@@ -3993,6 +3993,194 @@ mod tests {
         );
     }
 
+    /// The core notify runners and the variable they read, spelled through `concat!` so
+    /// this file adds nothing to its own scan.
+    const NOTIFY_BYPASS_IDENTIFIERS: [&str; 4] = [
+        concat!("fire_gate", "_notify"),
+        concat!("fire_gate", "_notify_with_fallback"),
+        concat!("fire_gate", "_notify_with_fallback_cancellable"),
+        concat!("GATE_NOTIFY", "_CMD_ENV"),
+    ];
+
+    /// Each whole-identifier use of [`NOTIFY_BYPASS_IDENTIFIERS`] in comment-stripped
+    /// `source` before its top-level `mod tests {` line. A match is whole when the
+    /// characters on both sides are not `[A-Za-z0-9_]`, so `fire_gate_notify_events`
+    /// is not a use of `fire_gate_notify`.
+    fn notify_bypasses(source: &str) -> Vec<&'static str> {
+        let production = code_lines(source)
+            .take_while(|line| *line != "mod tests {")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut found = Vec::new();
+        for identifier in NOTIFY_BYPASS_IDENTIFIERS {
+            for (at, _) in production.match_indices(identifier) {
+                let before = production[..at].chars().next_back();
+                let after = production[at + identifier.len()..].chars().next();
+                if !before.is_some_and(is_ident) && !after.is_some_and(is_ident) {
+                    found.push(identifier);
+                }
+            }
+        }
+        found
+    }
+
+    /// #372: CLI production code reaches the operator's notify command only through
+    /// `gate_notify::fire`, which runs nothing in an unarmed process, and reads the
+    /// variable only in `gate_notify.rs`.
+    #[test]
+    fn cli_production_code_runs_the_notify_hook_only_through_gate_notify() {
+        let planted = concat!(
+            "    devflow_core::gates::fire_gate",
+            "_notify_with_fallback(phase, stage, context, false, None);\n"
+        );
+        assert_eq!(
+            notify_bypasses(planted).len(),
+            1,
+            "planted control: a direct core notify call must be flagged"
+        );
+        let look_alike = concat!("    fire_gate", "_notify_events(root, phase, stage);\n");
+        assert!(
+            notify_bypasses(look_alike).is_empty(),
+            "planted control: fire_gate_notify_events is not a core notify call"
+        );
+
+        let mut offenders = Vec::new();
+        for path in cli_source_files() {
+            if path.ends_with("src/gate_notify.rs") || path.ends_with("src/test_support.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for identifier in notify_bypasses(&source) {
+                offenders.push(format!("{}: {identifier}", path.display()));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "CLI production code must run the notify hook only through gate_notify: {offenders:#?}"
+        );
+    }
+
+    /// The helpers that set or clear the notify variable on a child test's `Command`,
+    /// spelled through `concat!` so this file adds nothing to its own scan.
+    const NOTIFY_CHILD_HELPERS: [&str; 4] = [
+        concat!("notify_lines_from", "_a_child"),
+        concat!("run_in_a", "_child("),
+        concat!("run_with_an", "_appending_hook("),
+        concat!("the_finish_notify", "_context_from_a_child("),
+    ];
+
+    /// The child tests that stay unarmed: they prove an unarmed process runs nothing.
+    const UNARMED_NOTIFY_CHILD_TESTS: [&str; 2] = [
+        "an_unarmed_refused_relaunch_never_runs_the_notify_command",
+        "an_unarmed_staleness_refusal_never_runs_the_notify_command",
+    ];
+
+    /// Each test in comment-stripped `source` that calls one of
+    /// [`NOTIFY_CHILD_HELPERS`], by name, with whether it arms. A test runs from its
+    /// `#[test]` line to its function's closing `    }`, so a helper defined after it
+    /// is not part of it.
+    fn notify_child_tests(source: &str) -> Vec<(String, bool)> {
+        let arm = concat!("gate_notify::", "arm()");
+        let mut tests = Vec::new();
+        let mut lines = code_lines(source);
+        while let Some(line) = lines.next() {
+            if line.trim() != "#[test]" {
+                continue;
+            }
+            let body: Vec<&str> = lines.by_ref().take_while(|line| *line != "    }").collect();
+            let calls_a_helper = body
+                .iter()
+                .any(|line| NOTIFY_CHILD_HELPERS.iter().any(|h| line.contains(h)));
+            if !calls_a_helper {
+                continue;
+            }
+            let name = body
+                .iter()
+                .find_map(|line| line.trim_start().strip_prefix("fn "))
+                .and_then(|rest| rest.split('(').next())
+                .unwrap_or("<unnamed>");
+            let arms = body.iter().any(|line| line.contains(arm));
+            tests.push((name.to_string(), arms));
+        }
+        tests
+    }
+
+    /// The tests [`notify_child_tests`] finds unarmed, less the exempt regression tests.
+    fn unarmed_notify_child_tests(source: &str) -> Vec<String> {
+        notify_child_tests(source)
+            .into_iter()
+            .filter(|(name, arms)| !arms && !UNARMED_NOTIFY_CHILD_TESTS.contains(&name.as_str()))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// #372 (R1-C4): a child test whose parent sets or clears the notify variable arms
+    /// its child branch, or a negative child would pass without reaching the logic it
+    /// guards; only the two regression tests that prove an unarmed process runs
+    /// nothing stay unarmed.
+    #[test]
+    fn every_notify_child_test_arms_its_child_branch() {
+        let chunk = |name: &str, arming: &str| {
+            format!(
+                "    #[test]\n    fn {name}() {{\n        if !in_child_test(NAME) {{\n            \
+                 {}NAME, None);\n            return;\n        }}\n{arming}        work();\n    }}\n",
+                NOTIFY_CHILD_HELPERS[1]
+            )
+        };
+        assert_eq!(
+            unarmed_notify_child_tests(&chunk("a_child", "")),
+            vec!["a_child".to_string()],
+            "planted control: an unarmed child calling the helper must be reported"
+        );
+        let arming = concat!("        crate::gate_notify::", "arm();\n");
+        assert!(
+            unarmed_notify_child_tests(&chunk("a_child", arming)).is_empty(),
+            "planted control: an armed child must not be reported"
+        );
+        assert!(
+            unarmed_notify_child_tests(&chunk(UNARMED_NOTIFY_CHILD_TESTS[0], "")).is_empty(),
+            "planted control: an exempt regression test must not be reported"
+        );
+
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut seen = Vec::new();
+        for file in [
+            "pipeline_gate.rs",
+            "pipeline_launch.rs",
+            "pipeline_outcomes.rs",
+            "staleness.rs",
+        ] {
+            let source = std::fs::read_to_string(src.join(file)).unwrap();
+            seen.extend(
+                notify_child_tests(&source)
+                    .into_iter()
+                    .map(|(name, _)| name),
+            );
+            for name in unarmed_notify_child_tests(&source) {
+                offenders.push(format!("{file}: {name}"));
+            }
+        }
+        // The live scan must reach the real child tests: both exempt tests (one in
+        // pipeline_outcomes.rs, one in staleness.rs) and the 18 armed callers counted
+        // when this scan was written.
+        for exempt in UNARMED_NOTIFY_CHILD_TESTS {
+            assert!(
+                seen.iter().any(|name| name == exempt),
+                "{exempt} not seen: {seen:?}"
+            );
+        }
+        assert!(
+            seen.len() >= 20,
+            "too few notify child tests seen: {seen:?}"
+        );
+        assert!(
+            offenders.is_empty(),
+            "every notify child test arms its child branch: {offenders:#?}"
+        );
+    }
+
     /// The 48-09 D-09 ENV_MUTEX-guarded `set_var`/`remove_var` calls already
     /// in this crate's tests (preflight 19, pipeline_launch 7, pipeline_gate
     /// 6, pipeline_outcomes 4; counted 2026-10-14 and again 2026-10-16).
