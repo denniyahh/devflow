@@ -15885,13 +15885,23 @@ mod tests {
     /// matches, crossing the exec-visibility barrier before returning
     /// (999.47/25-11) so every caller of this helper is guaranteed the
     /// fixture's own `execve()` has completed before any census read.
-    fn spawn_wrapper_shaped_fixture() -> std::process::Child {
+    ///
+    /// The fixture runs in a process group of its own, and the returned guard
+    /// kills and reaps that whole group on drop: the shell's `sleep` child
+    /// otherwise outlives the test holding its stdout and stderr.
+    fn spawn_wrapper_shaped_fixture() -> WrapperFixture {
+        use std::os::unix::process::CommandExt;
         let child = std::process::Command::new("sh")
             .arg("-c")
             .arg("trap cleanup TERM INT; sleep 30")
+            .process_group(0)
             .spawn()
             .expect("spawn monitor-wrapper-shaped fixture");
         let pid = child.id();
+        let fixture = WrapperFixture {
+            pgid: libc::pid_t::try_from(pid).expect("pid fits pid_t"),
+            child,
+        };
         assert!(
             devflow_core::test_support::wait_for_exec_visibility(
                 pid,
@@ -15901,7 +15911,40 @@ mod tests {
             ),
             "pid {pid}: exec visibility timed out before the fixture became discoverable"
         );
-        child
+        fixture
+    }
+
+    /// A wrapper-shaped fixture leading its own process group; dropping it
+    /// kills and reaps every process in that group.
+    struct WrapperFixture {
+        child: std::process::Child,
+        pgid: libc::pid_t,
+    }
+
+    impl WrapperFixture {
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    impl Drop for WrapperFixture {
+        fn drop(&mut self) {
+            // SAFETY: `pgid` is the group `spawn_wrapper_shaped_fixture`
+            // created for this test's own fixture with `process_group(0)`,
+            // never 0, 1 or the test's own group.
+            unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+            let _ = self.child.wait();
+            // A second panic while the test is already unwinding would abort
+            // the whole test binary, hiding the first failure.
+            if !std::thread::panicking() {
+                let pid = self.child.id();
+                devflow_core::test_support::wait_until(
+                    std::time::Duration::from_secs(5),
+                    "the fixture's process group to exit",
+                    || devflow_core::test_support::live_group_members(pid).is_empty(),
+                );
+            }
+        }
     }
 
     /// Task 1's tracer (CR-01, 999.44/DEN-68): one discovery pass names
@@ -15917,8 +15960,8 @@ mod tests {
     /// supervisor (`agent::tests::the_stray_census_matches_only_the_2x_process_shapes`).
     #[test]
     fn reachable_pids_are_excluded_from_the_stray_findings() {
-        let mut lock_child = spawn_wrapper_shaped_fixture();
-        let mut orphan_child = spawn_wrapper_shaped_fixture();
+        let lock_child = spawn_wrapper_shaped_fixture();
+        let orphan_child = spawn_wrapper_shaped_fixture();
         let lock_pid = lock_child.id();
         let orphan_pid = orphan_child.id();
 
@@ -16001,8 +16044,8 @@ mod tests {
             "the holder's pid must produce no finding"
         );
 
-        // End both with a VERIFIED signal, never a bare one, plus a final
-        // `wait()` on each to reclaim the zombie regardless.
+        // End both with a VERIFIED signal, never a bare one; dropping each
+        // guard then reaps its shell and the rest of its group.
         for pid in [lock_pid, orphan_pid] {
             agent::terminate_and_verify(
                 pid,
@@ -16010,8 +16053,8 @@ mod tests {
                 agent::TERMINATE_VERIFY_POLL,
             );
         }
-        let _ = lock_child.wait();
-        let _ = orphan_child.wait();
+        drop(lock_child);
+        drop(orphan_child);
     }
 
     /// 999.44's originating case, as an executable assertion rather than
@@ -16027,7 +16070,7 @@ mod tests {
         let root = outer.path().join("project-root");
         std::fs::create_dir_all(&root).unwrap();
 
-        let mut child = spawn_wrapper_shaped_fixture();
+        let child = spawn_wrapper_shaped_fixture();
         let pid = child.id();
 
         let state = State::new(PhaseId::new(1), AgentKind::Claude, Mode::Auto, root.clone());
@@ -16068,14 +16111,14 @@ mod tests {
             "with the reachable set empty, the pid must still be treated as a stray"
         );
 
-        // End it with a verified signal, plus a final `wait()` to reclaim
-        // the zombie regardless.
+        // End it with a verified signal; dropping the guard then reaps the
+        // shell and the rest of its group.
         agent::terminate_and_verify(
             pid,
             agent::TERMINATE_VERIFY_WAIT,
             agent::TERMINATE_VERIFY_POLL,
         );
-        let _ = child.wait();
+        drop(child);
     }
 
     /// Unit tests for the pure planning-doc staleness core (21b, D-04/D-05).
