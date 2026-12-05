@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-05-PLAN.md
-last_updated: "2026-12-05T20:43:54.549Z"
+stopped_at: Completed 54.5-06-PLAN.md
+last_updated: "2026-12-05T21:03:32.343Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: 2cc513f6ed12603eac1ea0d5dd98f04ad4bf7c62
+state_head: ed0d8d56e0b44a8ac7e707eb3fa6b1fd11940876
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 172
+  completed_plans: 173
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 6 of 15
+Plan: 7 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1202,6 +1202,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: 54.5-05: four tests leaked a forked sleep holding the test's stdio (two found only in the pinned container); each fixture now runs in its own process group and is killed and reaped as a group
 - [Phase 54.5]: 54.5-05: nextest leak-timeout 1s result fail is on in [profile.default]; it does not see fake-systemd-run runners (detached stdio), and no recorded-PID runner leak check is claimed
 - [Phase 54.5]: 54.5-05: D-15 fallback not triggered; the container gate stood in for CI and passed at the plan head
+- [Phase 54.5]: 54.5-06: CLI test env values go on the child Command via extra_env; an empty DEVFLOW_BASE_BRANCH shields a child because env_value reads empty as unset
+- [Phase 54.5]: 54.5-06: ENV_MUTEX and env_lock() deleted (115 calls); GUARDED_ENV_MUTATION_CEILING is 0 via assert_eq!
+- [Phase 54.5]: 54.5-06: test_home_isolation.rs guards both crates' src and tests for set_var, remove_var, ENV_MUTEX and env_lock with comments and literals stripped
 
 ## Roadmap Evolution
 
@@ -1483,11 +1486,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P03 | 67 min | 3 tasks | 10 files |
 | Phase 54.5 P04 | 14min | 3 tasks | 3 files |
 | Phase 54.5 P05 | 65min | 2 tasks | 3 files |
+| Phase 54.5 P06 | 45 min | 2 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-05T20:43:49.522Z
-**Stopped at:** Completed 54.5-05-PLAN.md
+**Last session:** 2026-12-05T21:03:27.454Z
+**Stopped at:** Completed 54.5-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
