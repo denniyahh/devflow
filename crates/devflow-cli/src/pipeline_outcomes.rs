@@ -6441,6 +6441,7 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&out, NAME);
             return;
         }
+        crate::gate_notify::arm();
 
         let _guard = env_lock();
 
