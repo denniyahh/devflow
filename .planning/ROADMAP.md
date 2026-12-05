@@ -726,6 +726,11 @@ fixed at its cause or closed with the conditions under which it no longer reprod
 - Isolation: #314 (nextest for the whole suite), #286 (convert remaining env mutations)
 - Flakes, by observed rate: #333 (4 in 40 runs), #414 (possible non-atomic gate-file write, a real defect if
   confirmed), #422, #408, #383 (with #334, duplicate), #310, #354, #265 (likely already fixed)
+**Sequencing** (operator 2026-12-05): #263 and #372 first (small); then #314 and #286, so every flaky test is
+reproduced on the runner the project keeps (a reproduction under `cargo test` would have to be redone after the switch);
+then re-measure every flaky test under nextest and close the ones that no longer reproduce. Expectation, not measured:
+shared-process flakes (#310, #372) may vanish with per-test processes; load-bound ones (#333, #422, #408, #354) will
+not, since nextest still runs tests in parallel. Fallback only if CI noise blocks #314: fix #333 and #414 in parallel.
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
