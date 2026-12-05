@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-04-PLAN.md
-last_updated: "2026-12-05T19:39:58.631Z"
+stopped_at: Completed 54.5-05-PLAN.md
+last_updated: "2026-12-05T20:43:54.549Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: ad5a568dc438038d322a2cfdd75ad2aacd474fa0
+state_head: 2cc513f6ed12603eac1ea0d5dd98f04ad4bf7c62
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 171
+  completed_plans: 172
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 5 of 15
+Plan: 6 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1199,6 +1199,9 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: The gate runs cargo nextest with --retries 0 on the command line; cargo test runs only the doctests (D-07, D-08)
 - [Phase 54.5]: slow-timeout terminate-after is 5 (300 s): the profile rerun measured 81.4 s, and 3 x 81.4 s exceeds 240 s
 - [Phase 54.5]: Core env-reading tests use private seams; tests reaching the var through a pub fn (empty-env filter, git_flow_*) run as children with the var on the child Command
+- [Phase 54.5]: 54.5-05: four tests leaked a forked sleep holding the test's stdio (two found only in the pinned container); each fixture now runs in its own process group and is killed and reaped as a group
+- [Phase 54.5]: 54.5-05: nextest leak-timeout 1s result fail is on in [profile.default]; it does not see fake-systemd-run runners (detached stdio), and no recorded-PID runner leak check is claimed
+- [Phase 54.5]: 54.5-05: D-15 fallback not triggered; the container gate stood in for CI and passed at the plan head
 
 ## Roadmap Evolution
 
@@ -1479,11 +1482,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P02 | 35min | 3 tasks | 6 files |
 | Phase 54.5 P03 | 67 min | 3 tasks | 10 files |
 | Phase 54.5 P04 | 14min | 3 tasks | 3 files |
+| Phase 54.5 P05 | 65min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-05T19:39:54.654Z
-**Stopped at:** Completed 54.5-04-PLAN.md
+**Last session:** 2026-12-05T20:43:49.522Z
+**Stopped at:** Completed 54.5-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
