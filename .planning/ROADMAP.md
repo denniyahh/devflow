@@ -725,7 +725,8 @@ before Phase 55 builds on that code. Scope set by the operator 2026-12-05.
 auto-answer and calibration #425, #426, #427, #428, #429, #432, #424, #382, #374;
 triage text #355, #356, #357, #358, #359, #350;
 flaky tests #422, #414, #408, #383 (dup #334), #354, #333, #310, #265;
-close-out tooling #430, #360, #363
+close-out tooling #430, #360, #363, #177;
+prompt text #167
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
@@ -745,7 +746,7 @@ Plans:
 **Goal:** Every known run-control and state defect from Phases 50–54.4 is fixed with a regression test or closed with
 evidence that Phase 52's removals made it obsolete. Split from 54.5 by the operator 2026-12-05 for size.
 **Requirements**: GitHub issues #397, #421, #420, #370 (dup #349), #372, #319, #317, #315, #312, #306, #304, #303,
-#299, #293, #291, #270, #269, #254, #252, #200, #207
+#299, #293, #291, #270, #269, #254, #252, #215 (first check whether it is still live)
 **Success Criteria** (what must be TRUE):
 
   1. The first plan checks every listed issue against the current code and closes the obsolete ones with evidence
@@ -771,7 +772,7 @@ the question channel or the ledger. Sequenced last by the operator's shape.
 **Sequencing note**: FAIL-04 and FAIL-05 are classifier and fixture work with no dependency on the rotation; they can
 be the phase's first wave while the rotation and routing are designed. The live evidence to beat: one probe with a
 synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of a real denial (999.212).
-**Requirements**: FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06
+**Requirements**: FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06 (also folds in #169, settled with FAIL-04's torn-line work)
 **Success Criteria** (what must be TRUE):
 
   1. With a rotation configured as an ordered list (for example `claude, codex, antigravity`), a quota denial at
@@ -807,7 +808,7 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
 tree, checked by `doctor`), and an operator can wait on typed stop kinds and chain several phases in one run.
 Scope set by the operator 2026-12-05.
 **Requirements**: GitHub issues #261 (devflow init + doctor), #423 (typed stop kinds in `devflow wait`, `--through`
-multi-phase chaining)
+multi-phase chaining), #186 (`--base` override), #207 (base_branch validator vs the raw start point)
 **Depends on:** Phase 55
 **Plans:** 0 plans
 
