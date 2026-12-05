@@ -1441,9 +1441,7 @@ pub(crate) fn notify_within_stop_bound(
 ) {
     let started = std::time::Instant::now();
     let cancel = || started.elapsed() >= STOP_NOTIFY_BOUND;
-    devflow_core::gates::fire_gate_notify_with_fallback_cancellable(
-        phase, stage, context, false, None, &cancel,
-    );
+    crate::gate_notify::fire(phase, stage, context, false, None, &cancel);
     events::emit(
         project_root,
         phase,
@@ -6610,6 +6608,7 @@ mod tests {
         ) {
             return;
         }
+        crate::gate_notify::arm();
         let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -6654,6 +6653,7 @@ mod tests {
         ) {
             return;
         }
+        crate::gate_notify::arm();
         let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -11067,6 +11067,7 @@ mod tests {
             }
             return;
         }
+        crate::gate_notify::arm();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -13451,6 +13452,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5551);
@@ -13473,6 +13475,7 @@ mod tests {
             assert_eq!(notify_lines_from_a_child(NAME, ""), Vec::<String>::new());
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5552);
@@ -13498,6 +13501,7 @@ mod tests {
             assert_eq!(lines.len(), 1, "the hook started: {lines:?}");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5553);
@@ -13556,6 +13560,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5571);
@@ -13590,6 +13595,7 @@ mod tests {
             assert_eq!(notify_lines_from_a_child(NAME, "").len(), 1);
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5572);
@@ -13626,6 +13632,7 @@ mod tests {
             assert_eq!(notify_lines_from_a_child(NAME, "; sleep 600").len(), 1);
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5573);

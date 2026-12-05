@@ -1047,9 +1047,7 @@ pub(crate) fn fire_gate_notify_events(
             "gate_id": gate_id,
         }),
     );
-    gates::fire_gate_notify_with_fallback_cancellable(
-        phase, stage, context, unexpected, notify_cmd, cancel,
-    );
+    crate::gate_notify::fire(phase, stage, context, unexpected, notify_cmd, cancel);
     events::emit(
         project_root,
         phase,
@@ -1084,12 +1082,14 @@ pub(crate) struct QuestionNotifyWatch {
 }
 
 impl QuestionNotifyWatch {
-    /// Start watching `stage`'s question gate, or `None` when this process has no
-    /// notify command (unset or empty), so no thread runs for nothing. A thread that
+    /// Start watching `stage`'s question gate, or `None` when this process runs no
+    /// notify command (not armed, or the variable unset or empty), so no thread runs
+    /// for nothing. A thread that
     /// cannot be started is said on stderr and watches nothing.
     pub(crate) fn engage(project_root: &Path, phase: PhaseId, stage: Stage) -> Option<Self> {
-        let env = std::env::var_os(gates::GATE_NOTIFY_CMD_ENV);
-        gates::resolve_gate_notify_cmd(env.as_deref(), None)?;
+        if !crate::gate_notify::command_configured() {
+            return None;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let root = project_root.to_path_buf();
@@ -1188,7 +1188,7 @@ fn notify_question_gate(
         stop.load(Ordering::SeqCst)
             || !read_gate_file(root, phase, stage).is_some_and(|gate| gate.gate_id == gate_id)
     };
-    gates::fire_gate_notify_with_fallback_cancellable(phase, stage, &context, false, None, &cancel);
+    crate::gate_notify::fire(phase, stage, &context, false, None, &cancel);
     events::emit(
         root,
         phase,
@@ -2506,6 +2506,7 @@ mod tests {
             run_in_a_child(NAME, None);
             return;
         }
+        crate::gate_notify::arm();
         let sentinels = tempfile::tempdir().unwrap();
         let sentinel = sentinels.path().join("state-command-fired");
 
@@ -2536,6 +2537,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
 
         run_a_gate_entry(PhaseId::new(5193), None);
     }
@@ -2628,6 +2630,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5541), Stage::Code);
@@ -2666,6 +2669,7 @@ mod tests {
             run_in_a_child(NAME, None);
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5542), Stage::Code);
@@ -2688,6 +2692,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5543), Stage::Code);
@@ -2713,6 +2718,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "; sleep 600");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5544), Stage::Code);
@@ -2769,6 +2775,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5561);
@@ -2797,6 +2804,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5562);
@@ -2901,6 +2909,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5545), Stage::Code);
@@ -4823,6 +4832,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5433);
@@ -4860,6 +4870,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 

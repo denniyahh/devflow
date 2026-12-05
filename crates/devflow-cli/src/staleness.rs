@@ -8,7 +8,6 @@
 //! `pub(crate)` and adjusted `use` paths.
 
 use devflow_core::events;
-use devflow_core::gates;
 use devflow_core::git::git_command;
 use devflow_core::state::State;
 use std::path::Path;
@@ -483,7 +482,7 @@ fn enforce_build_staleness_to(
                     ""
                 }
             );
-            gates::fire_gate_notify_with_fallback(state.phase, state.stage, &message, true, None);
+            crate::gate_notify::fire(state.phase, state.stage, &message, true, None, &|| false);
             // WR-02 (18-fix): `message` embeds `execution_root.display()` —
             // an absolute filesystem path (and, on a typical Linux/macOS
             // path, the operator's OS username). `fire_gate_notify` and the
