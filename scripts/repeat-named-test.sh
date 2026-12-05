@@ -1,82 +1,151 @@
 #!/bin/sh
-# Repeat one named test N times under the runner that failed (52.1 D-08).
+# Repeat one named test N times under the runner that failed (52.1 D-08), and
+# count each run by the named test's own result (54.5 D-15, R1-C5).
 #
-#   nextest    cargo nextest run TARGET -E 'test(=NAME)'. A run counts only
-#              when cargo exits 0 and exactly one output line has PASS as its
-#              first field and NAME as its last: nextest's reporter line,
-#              `PASS [time] <binary-id> NAME`, which it writes to stderr.
+#   nextest    cargo nextest run TARGET --no-fail-fast -E 'test(=NAME)', or
+#              -E FILTERSET when one is given (several tests, as in #333's
+#              recipe). Result lines are nextest's reporter lines, which it
+#              writes to stderr: `PASS [time] <binary-id> NAME` for a pass, and
+#              FAIL, TIMEOUT, LEAK-FAIL, ABORT or a SIG... word as the first
+#              field for a failure. `--no-fail-fast` keeps a sibling that fails
+#              first from stopping nextest before the named test starts.
 #   inprocess  cargo test TARGET, unfiltered, so the test shares its process
 #              with its siblings (the races of 999.221, 999.222 and 999.232
-#              need them). A run counts only when cargo exits 0 and exactly
-#              one line reads `test NAME ... ok`.
+#              need them). Result lines are libtest's `test NAME ... ok` and
+#              `test NAME ... FAILED`.
+#   direct     TARGET is a built test binary, run as `TARGET --exact NAME`;
+#              libtest result lines as in inprocess.
 #
-# NAME is the full path as the runner prints it. A renamed or missing test
-# fails the run instead of passing on zero matches. N passes bound nothing
-# about a rate: report them as N runs.
+# Each run is classified from its log, not from the runner's exit code: a
+# sibling's failure fails the runner but is not the named test's failure.
+#   pass          exactly one pass line for NAME and no failure line for it,
+#                 whatever the exit code; a failure line for another test is a
+#                 sibling failure, tallied apart.
+#   named-fail    any failure line for NAME.
+#   runner-error  anything else: no result line for NAME (build error, runner
+#                 crash, renamed test) or two pass lines.
+# It prints one `run <i>: <ms> ms <class>` line per run, then
+# `passed X of N` and `named failures F; sibling failures S; runner errors E`,
+# and exits 0 only when F and E are both 0.
+#
+# NAME is the full path as the runner prints it. FILTERSET and RUNNER-ARGS are
+# optional (`-` for none); RUNNER-ARGS (e.g. `--test-threads 16`) go to
+# `cargo nextest run` only. REPEAT_KEEP_DIR, when set, receives a copy of each
+# named-fail and runner-error log. The work dir honours TMPDIR. N passes bound
+# nothing about a rate: report them as N runs.
 set -eu
 
 usage() {
-    echo "usage: scripts/repeat-named-test.sh nextest|inprocess '<cargo target args>' <test name> <count>" >&2
+    echo "usage: scripts/repeat-named-test.sh nextest|inprocess|direct '<target>' <test name> <count> ['<filterset>'|-] ['<runner args>'|-]" >&2
     exit 2
 }
 
-[ "$#" -eq 4 ] || usage
+[ "$#" -ge 4 ] && [ "$#" -le 6 ] || usage
 mode=$1
 target=$2
 name=$3
 count=$4
+filterset=${5:--}
+runner_args=${6:--}
 case "$mode" in
-    nextest | inprocess) ;;
+    nextest | inprocess | direct) ;;
     *) usage ;;
 esac
 case "$count" in
     '' | *[!0-9]*) usage ;;
 esac
 [ "$count" -ge 1 ] || usage
+if [ "$mode" != nextest ]; then
+    if [ "$filterset" != - ]; then
+        echo "a filterset ('$filterset') applies to nextest mode only, not $mode" >&2
+        exit 2
+    fi
+    if [ "$runner_args" != - ]; then
+        echo "runner arguments ('$runner_args') apply to nextest mode only, not $mode" >&2
+        exit 2
+    fi
+fi
+[ "$filterset" != - ] || filterset="test(=$name)"
+[ "$runner_args" != - ] || runner_args=
 
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
 trap 'exit 130' INT TERM
 
-# Runs the test once into $workdir/run-<i>.log; returns 0 only on a counted pass.
-run_once() {
-    log="$workdir/run-$1.log"
-    # $target is split on purpose: it holds several cargo arguments.
+# Runs the test once into $1, the log path; returns the runner's exit code.
+run_runner() {
+    # $target and $runner_args are split on purpose: each holds several arguments.
     # shellcheck disable=SC2086
+    case "$mode" in
+        nextest)
+            cargo nextest run $target --no-tests=fail --no-fail-fast --retries 0 \
+                --status-level pass --final-status-level none --color never \
+                $runner_args -E "$filterset" >"$1" 2>&1
+            ;;
+        inprocess) cargo test $target >"$1" 2>&1 ;;
+        direct) "$target" --exact "$name" >"$1" 2>&1 ;;
+    esac
+}
+
+# Prints `<passes> <named failures> <sibling failures>` counted in log $1.
+count_results() {
     if [ "$mode" = nextest ]; then
-        if cargo nextest run $target --no-tests=fail --retries 0 --status-level pass \
-            --final-status-level none --color never -E "test(=$name)" >"$log" 2>&1; then
-            rc=0
-        else
-            rc=$?
-        fi
-        matches=$(awk -v n="$name" '$1 == "PASS" && $NF == n { c++ } END { print c + 0 }' "$log")
+        awk -v n="$name" '
+            $1 == "PASS" && $NF == n { p++ }
+            $1 ~ /^(FAIL|TIMEOUT|LEAK-FAIL|ABORT|SIG[A-Z]+)$/ { if ($NF == n) f++; else s++ }
+            END { print p + 0, f + 0, s + 0 }' "$1"
     else
-        if cargo test $target >"$log" 2>&1; then
-            rc=0
-        else
-            rc=$?
-        fi
-        matches=$(awk -v l="test $name ... ok" '$0 == l { c++ } END { print c + 0 }' "$log")
+        awk -v n="$name" '
+            $0 == "test " n " ... ok" { p++ }
+            /^test .* \.\.\. FAILED$/ { if ($0 == "test " n " ... FAILED") f++; else s++ }
+            END { print p + 0, f + 0, s + 0 }' "$1"
     fi
-    if [ "$rc" -ne 0 ]; then
-        echo "run $1: cargo exited $rc" >&2
-    elif [ "$matches" -ne 1 ]; then
-        echo "run $1: named test $name matched $matches times" >&2
-    else
-        return 0
+}
+
+# Shows a failed run's log tail on stderr and keeps the log when asked.
+report_log() {
+    tail -n 20 "$2" >&2
+    if [ -n "${REPEAT_KEEP_DIR:-}" ]; then
+        mkdir -p "$REPEAT_KEEP_DIR"
+        cp "$2" "$REPEAT_KEEP_DIR/run-$1.log"
     fi
-    tail -n 20 "$log" >&2
-    return 1
 }
 
 passed=0
+named_failures=0
+sibling_failures=0
+runner_errors=0
 run=1
 while [ "$run" -le "$count" ]; do
-    if run_once "$run"; then
+    log="$workdir/run-$run.log"
+    start=$(date +%s%N)
+    if run_runner "$log"; then rc=0; else rc=$?; fi
+    elapsed_ms=$((($(date +%s%N) - start) / 1000000))
+    # shellcheck disable=SC2046  # three counts, split on purpose
+    set -- $(count_results "$log")
+    passes=$1 fails=$2 siblings=$3
+    sibling_failures=$((sibling_failures + siblings))
+    if [ "$fails" -gt 0 ]; then
+        class=named-fail
+        named_failures=$((named_failures + 1))
+        echo "run $run: named test $name failed; runner exited $rc" >&2
+        report_log "$run" "$log"
+    elif [ "$passes" -eq 1 ]; then
+        class=pass
         passed=$((passed + 1))
+    else
+        class=runner-error
+        runner_errors=$((runner_errors + 1))
+        echo "run $run: named test $name matched $passes times; runner exited $rc" >&2
+        report_log "$run" "$log"
+    fi
+    if [ "$siblings" -gt 0 ]; then
+        echo "run $run: $elapsed_ms ms $class (+$siblings sibling failures)"
+    else
+        echo "run $run: $elapsed_ms ms $class"
     fi
     run=$((run + 1))
 done
 echo "passed $passed of $count"
-[ "$passed" -eq "$count" ] || exit 1
+echo "named failures $named_failures; sibling failures $sibling_failures; runner errors $runner_errors"
+[ "$named_failures" -eq 0 ] && [ "$runner_errors" -eq 0 ] || exit 1
