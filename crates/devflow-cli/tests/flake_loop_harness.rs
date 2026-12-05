@@ -564,3 +564,287 @@ fn flake_loop_prebuilds_with_the_target_and_runs_with_the_runner_args() {
         assert!(run.contains(" --test-threads 16 "), "run call `{run}`");
     }
 }
+
+// ---------------------------------------------------------------------------
+// scripts/flake-campaign.sh: a detached queue of flake-loop.sh rows (54.5-07).
+// ---------------------------------------------------------------------------
+
+/// The campaign queue's header, tab-separated.
+const QUEUE_HEADER: &str =
+    "where\tpackage\tmode\ttarget\trunner_args\tname\tcount\tfilterset\testimate_s\tcap_s";
+
+/// A host nextest queue row for [`NAMED`] with the load package `stub`.
+fn host_row(target: &str, count: u32, cap_s: u32) -> String {
+    format!("host\tstub\tnextest\t{target}\t-\t{NAMED}\t{count}\t-\t1\t{cap_s}")
+}
+
+/// A stub fixture with a campaign scratch dir and a queue file.
+struct Campaign {
+    stub: Stub,
+    queue: PathBuf,
+}
+
+impl Campaign {
+    fn new(behavior: &str, rows: &[String]) -> Self {
+        let stub = Stub::new(behavior);
+        fs::create_dir(stub.path().join("scratch")).expect("create campaign scratch");
+        let campaign = Self {
+            queue: stub.path().join("queue.tsv"),
+            stub,
+        };
+        campaign.write_queue("queue.tsv", rows);
+        campaign
+    }
+
+    fn scratch(&self) -> PathBuf {
+        self.stub.path().join("scratch")
+    }
+
+    fn write_queue(&self, file: &str, rows: &[String]) -> PathBuf {
+        let path = self.stub.path().join(file);
+        fs::write(&path, format!("{QUEUE_HEADER}\n{}\n", rows.join("\n"))).expect("write queue");
+        path
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.stub
+            .command("scripts/flake-campaign.sh")
+            .args(args)
+            .env("FLAKE_SCRATCH", self.scratch())
+            .env("FLAKE_LOAD_TARGET_DIR", self.scratch().join("load-target"))
+            .env("DEVFLOW_CI_CPUS", "all")
+            .output()
+            .expect("spawn scripts/flake-campaign.sh")
+    }
+
+    fn queue_arg(&self) -> &str {
+        self.queue.to_str().expect("utf-8 queue path")
+    }
+
+    /// Polls `status` every 200 ms until it exits `want` or `within` passes;
+    /// returns the last output.
+    fn wait_status(&self, want: i32, within: std::time::Duration) -> Output {
+        let started = std::time::Instant::now();
+        loop {
+            let out = self.run(&["status", self.queue_arg()]);
+            if out.status.code() == Some(want) || started.elapsed() > within {
+                return out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    fn guard(&self) -> CampaignGuard {
+        CampaignGuard {
+            scratch: self.scratch(),
+        }
+    }
+}
+
+/// Kills, by recorded pid only, every campaign runner, row and loop session
+/// under the scratch dir if the test panics.
+struct CampaignGuard {
+    scratch: PathBuf,
+}
+
+impl Drop for CampaignGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let Ok(runs) = fs::read_dir(&self.scratch) else {
+            return;
+        };
+        for run in runs.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            let mut pids: Vec<u32> = recorded_pid(&run, "campaign").into_iter().collect();
+            for row in fs::read_dir(&run).into_iter().flatten().flatten() {
+                for label in ["row", "setup", "load", "loop"] {
+                    pids.extend(recorded_pid(&row.path(), label));
+                }
+            }
+            for pid in pids {
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .output();
+            }
+        }
+    }
+}
+
+/// The run directory `start` printed.
+fn started_run_dir(out: &Output) -> PathBuf {
+    stdout(out)
+        .lines()
+        .find_map(|l| l.strip_prefix("run directory: "))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("no run directory line\n{}", describe(out)))
+}
+
+fn row_result(run_dir: &Path, row: u32) -> String {
+    result_file(&run_dir.join(format!("row-{row}")))
+        .trim()
+        .to_owned()
+}
+
+const CLEAN_TWO: &str = "passed 2 of 2; named failures 0; sibling failures 0; runner errors 0";
+
+/// Behaviour where a counted run of target `-p slow` sleeps 30 s first.
+fn slow_run() -> String {
+    format!(
+        "case \" $* \" in *' -p slow '*) sleep 30 ;; esac\n{}",
+        named_pass_run()
+    )
+}
+
+#[test]
+fn campaign_start_returns_at_once_and_its_queue_runs_to_done() {
+    let campaign = Campaign::new(
+        &loop_behavior(LONG_LOAD, "exit 0", &named_pass_run()),
+        &[host_row("-p stub", 2, 60), host_row("-p stub", 2, 60)],
+    );
+    let _guard = campaign.guard();
+    let started = std::time::Instant::now();
+    let out = campaign.run(&["start", campaign.queue_arg()]);
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    assert!(took.as_secs() < 5, "start took {took:?}");
+    let run_dir = started_run_dir(&out);
+    let status = campaign.wait_status(0, std::time::Duration::from_secs(60));
+    assert_eq!(status.status.code(), Some(0), "{}", describe(&status));
+    assert!(stdout(&status).contains("done"), "{}", describe(&status));
+    for row in 1..=2 {
+        assert_eq!(row_result(&run_dir, row), CLEAN_TWO, "row {row}");
+    }
+}
+
+#[test]
+fn campaign_status_reports_running_before_the_queue_ends() {
+    let run = format!("sleep 2\n{}", named_pass_run());
+    let campaign = Campaign::new(
+        &loop_behavior(LONG_LOAD, "exit 0", &run),
+        &[host_row("-p stub", 1, 60), host_row("-p stub", 1, 60)],
+    );
+    let _guard = campaign.guard();
+    let out = campaign.run(&["start", campaign.queue_arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let status = campaign.run(&["status", campaign.queue_arg()]);
+    assert_eq!(status.status.code(), Some(3), "{}", describe(&status));
+    assert!(stdout(&status).contains("running"), "{}", describe(&status));
+    assert!(
+        stdout(&status).contains("current: row 1 of 2"),
+        "{}",
+        describe(&status)
+    );
+    let end = campaign.wait_status(0, std::time::Duration::from_secs(60));
+    assert_eq!(end.status.code(), Some(0), "{}", describe(&end));
+}
+
+#[test]
+fn campaign_refuses_a_second_start_while_one_runs() {
+    let campaign = Campaign::new(
+        &loop_behavior(LONG_LOAD, "exit 0", &slow_run()),
+        &[host_row("-p slow", 1, 60)],
+    );
+    let _guard = campaign.guard();
+    let first = campaign.run(&["start", campaign.queue_arg()]);
+    assert_eq!(first.status.code(), Some(0), "{}", describe(&first));
+    let run_dir = started_run_dir(&first);
+    let other = campaign.write_queue("other.tsv", &[host_row("-p stub", 1, 60)]);
+    let second = campaign.run(&["start", other.to_str().expect("utf-8 path")]);
+    assert_ne!(second.status.code(), Some(0), "{}", describe(&second));
+    let refusal = stderr(&second);
+    assert!(refusal.contains("campaign.lock"), "{}", describe(&second));
+    assert!(
+        refusal.contains(&run_dir.display().to_string()),
+        "{}",
+        describe(&second)
+    );
+    let stop = campaign.run(&["stop", campaign.queue_arg()]);
+    assert_eq!(stop.status.code(), Some(0), "{}", describe(&stop));
+}
+
+#[test]
+fn campaign_stop_leaves_no_process_and_reads_aborted() {
+    let campaign = Campaign::new(
+        &loop_behavior(LONG_LOAD, "exit 0", &slow_run()),
+        &[host_row("-p slow", 2, 120)],
+    );
+    let _guard = campaign.guard();
+    let out = campaign.run(&["start", campaign.queue_arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let run_dir = started_run_dir(&out);
+    let row_dir = run_dir.join("row-1");
+    let started = std::time::Instant::now();
+    while recorded_pid(&row_dir, "loop").is_none() && started.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let runner = recorded_pid(&run_dir, "campaign").expect("campaign.pid");
+    let sessions: Vec<u32> = ["load", "loop"]
+        .iter()
+        .map(|label| recorded_pid(&row_dir, label).unwrap_or_else(|| panic!("no {label}.pid")))
+        .collect();
+    let stop = campaign.run(&["stop", campaign.queue_arg()]);
+    assert_eq!(stop.status.code(), Some(0), "{}", describe(&stop));
+    for leader in std::iter::once(runner).chain(sessions) {
+        let members = live_members(leader);
+        assert!(
+            members.is_empty(),
+            "group {leader} has live members: {members:?}"
+        );
+    }
+    let stubs = live_stub_pids(&campaign.stub);
+    assert!(stubs.is_empty(), "stub processes still alive: {stubs:?}");
+    let status = campaign.run(&["status", campaign.queue_arg()]);
+    assert_eq!(status.status.code(), Some(4), "{}", describe(&status));
+    assert!(stdout(&status).contains("aborted"), "{}", describe(&status));
+}
+
+#[test]
+fn campaign_records_a_capped_entry_and_runs_the_next() {
+    let campaign = Campaign::new(
+        &loop_behavior(LONG_LOAD, "exit 0", &slow_run()),
+        &[host_row("-p slow", 2, 3), host_row("-p stub", 2, 60)],
+    );
+    let _guard = campaign.guard();
+    let out = campaign.run(&["start", campaign.queue_arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let run_dir = started_run_dir(&out);
+    let status = campaign.wait_status(0, std::time::Duration::from_secs(60));
+    assert_eq!(status.status.code(), Some(0), "{}", describe(&status));
+    let capped = row_result(&run_dir, 1);
+    assert!(
+        capped.starts_with("capped after 0 of 2; "),
+        "row 1: {capped}"
+    );
+    assert_eq!(row_result(&run_dir, 2), CLEAN_TWO, "row 2");
+}
+
+#[test]
+fn campaign_caps_a_row_stalled_in_setup() {
+    let prebuild = "case \" $* \" in *' -p slow '*) sleep 60 ;; esac; exit 0";
+    let campaign = Campaign::new(
+        &loop_behavior(LONG_LOAD, prebuild, &named_pass_run()),
+        &[host_row("-p slow", 2, 3), host_row("-p stub", 2, 60)],
+    );
+    let _guard = campaign.guard();
+    let started = std::time::Instant::now();
+    let out = campaign.run(&["start", campaign.queue_arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let run_dir = started_run_dir(&out);
+    let status_log = run_dir.join("status.log");
+    let row_one_ended = || {
+        fs::read_to_string(&status_log)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("row 1 "))
+    };
+    while !row_one_ended() && started.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "row 1 still running after {took:?}");
+    assert_eq!(row_result(&run_dir, 1), "capped during setup");
+    let status = campaign.wait_status(0, std::time::Duration::from_secs(60));
+    assert_eq!(status.status.code(), Some(0), "{}", describe(&status));
+    assert_eq!(row_result(&run_dir, 2), CLEAN_TWO, "row 2");
+}
