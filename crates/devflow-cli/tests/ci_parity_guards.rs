@@ -1387,3 +1387,124 @@ fn every_required_status_context_names_exactly_one_live_job() {
         );
     }
 }
+
+/// The single pin site for cargo-nextest (54.5 D-09).
+const NEXTEST_INSTALLER: &str = "scripts/install-nextest.sh";
+
+/// Code lines of `source` that re-pin cargo-nextest outside the installer:
+/// any line holding the pinned version, or a `cargo install` of cargo-nextest.
+fn retyped_nextest_pins<'a>(source: &'a str, version: &str) -> Vec<&'a str> {
+    code_lines(source)
+        .into_iter()
+        .filter(|l| {
+            l.contains(version) || (l.contains("cargo install") && l.contains("cargo-nextest"))
+        })
+        .collect()
+}
+
+/// cargo-nextest's version and release digest must have exactly ONE definition
+/// site, `scripts/install-nextest.sh` (54.5 D-09), and every gate path must run
+/// it: CI's `test`, `sequential` and `service` jobs, the devcontainer runCmd
+/// and the local container gate. Modelled on
+/// `cpu_pin_has_exactly_one_definition_site`: a second pin lets the gate paths
+/// run different runners while each reports green, and a `cargo install` of
+/// the same version skips the checksum the installer checks.
+///
+/// The version is read from the installer's assignment, never re-typed here,
+/// so bumping it does not need this test to change.
+#[test]
+fn nextest_pin_has_exactly_one_definition_site() {
+    let root = repo_root();
+
+    // Planted control first: an inline install of the pinned version must be
+    // reported, or an empty result below proves nothing.
+    let planted = "      - run: cargo install --locked cargo-nextest --version 0.9.152\n";
+    assert_eq!(
+        retyped_nextest_pins(planted, "0.9.152"),
+        vec!["- run: cargo install --locked cargo-nextest --version 0.9.152"],
+        "planted control: an inline `cargo install` of cargo-nextest was not \
+         reported as a retyped pin"
+    );
+
+    // (a) The installer pins the version and the digest exactly once each.
+    let installer_path = root.join(NEXTEST_INSTALLER);
+    let installer = read(&installer_path);
+    let assignments = |key: &str| -> Vec<&str> {
+        code_lines(&installer)
+            .into_iter()
+            .filter(|l| l.starts_with(key))
+            .collect()
+    };
+    let versions = assignments("NEXTEST_VERSION=");
+    assert_eq!(
+        versions.len(),
+        1,
+        "{} must contain exactly one `NEXTEST_VERSION=` line, the single pin \
+         site for cargo-nextest (54.5 D-09). Found: {versions:?}",
+        installer_path.display()
+    );
+    let digests = assignments("NEXTEST_SHA256=");
+    assert_eq!(
+        digests.len(),
+        1,
+        "{} must contain exactly one `NEXTEST_SHA256=` line: the release digest \
+         checked before extraction. Found: {digests:?}",
+        installer_path.display()
+    );
+    let version = versions[0].trim_start_matches("NEXTEST_VERSION=");
+    assert!(
+        !version.is_empty(),
+        "{}: `NEXTEST_VERSION=` has no value",
+        installer_path.display()
+    );
+
+    // (b) No other gate file re-types the version or installs nextest itself.
+    for rel in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/devcontainer.yml",
+        "scripts/check-in-container.sh",
+        "scripts/check.sh",
+    ] {
+        let source = read(&root.join(rel));
+        let retyped = retyped_nextest_pins(&source, version);
+        assert!(
+            retyped.is_empty(),
+            "{rel} re-pins cargo-nextest (version {version} or a `cargo install` \
+             of it) outside {NEXTEST_INSTALLER}, the single pin site (54.5 D-09). \
+             Found: {retyped:?}"
+        );
+    }
+
+    // (c) Every gate path runs the installer.
+    let ci = read(&root.join(".github/workflows/ci.yml"));
+    let jobs = split_jobs(&ci);
+    for key in ["test", "sequential", "service"] {
+        let body = &jobs
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("ci.yml has no `{key}` job"))
+            .1;
+        assert!(
+            code_lines(body)
+                .iter()
+                .any(|l| l.contains(NEXTEST_INSTALLER)),
+            "ci.yml job `{key}` runs the gate but never runs {NEXTEST_INSTALLER}, \
+             so its cargo-nextest is unpinned or missing"
+        );
+    }
+    let devcontainer = read(&root.join(".github/workflows/devcontainer.yml"));
+    assert!(
+        runcmd_code_lines(&devcontainer)
+            .iter()
+            .any(|l| l.contains(NEXTEST_INSTALLER)),
+        "devcontainer.yml's runCmd never runs {NEXTEST_INSTALLER} before \
+         scripts/check.sh all"
+    );
+    let gate = read(&root.join("scripts/check-in-container.sh"));
+    assert!(
+        code_lines(&gate)
+            .iter()
+            .any(|l| l.contains(NEXTEST_INSTALLER)),
+        "scripts/check-in-container.sh never runs {NEXTEST_INSTALLER} in the container"
+    );
+}
