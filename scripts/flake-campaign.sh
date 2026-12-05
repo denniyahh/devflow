@@ -7,6 +7,19 @@
 #   scripts/flake-campaign.sh status <queue>   done (exit 0), running (3),
 #                                              aborted or dead (4)
 #   scripts/flake-campaign.sh stop <queue>     stop the running campaign
+#   scripts/flake-campaign.sh measured <queue>        every row measured
+#   scripts/flake-campaign.sh zero-failures <queue>   measured, no named failure
+#   scripts/flake-campaign.sh rerun-of <before-queue> <after-queue> [<name>...]
+#
+# The three result gates read every row's result, never the done marker alone.
+# `measured` exits 0 only when the queue's latest campaign reads done, ran this
+# exact queue, and every row has a `passed X of N; named failures F; sibling
+# failures S; runner errors 0` result with N its count (no capped, interrupted
+# or harness-failed row). `zero-failures` also needs `named failures 0` on every
+# row. `rerun-of` exits 0 only when every after row equals exactly one before
+# row on every column except estimate_s and cap_s, and every before row of each
+# named test has its after row. They exit 1 listing each offending row, 2 when
+# a queue or the campaign record is missing.
 #
 # The queue is a tab-separated file with the header
 #   where package mode target runner_args name count filterset estimate_s cap_s
@@ -388,9 +401,91 @@ cmd_stop() {
     echo "stopped: $run_dir"
 }
 
+# measured_problems <queue>: one line per reason the queue's latest campaign
+# did not measure what it claims; nothing when it did.
+measured_problems() {
+    local queue run_dir state n result
+    queue=$(abs_path "$1")
+    check_queue "$queue"
+    run_dir=$(latest_run_dir "$queue")
+    state=$(cat "$run_dir/state" 2>/dev/null || echo missing)
+    [ "$state" = "done" ] || echo "campaign $run_dir: state $state, not done"
+    cmp -s "$queue" "$run_dir/queue.tsv" || echo "campaign $run_dir ran a different queue than $queue"
+    local -a counts
+    mapfile -t counts < <(awk -F'\t' 'NR > 1 { print $7 }' "$queue")
+    for n in "${!counts[@]}"; do
+        result=$(cat "$run_dir/row-$((n + 1))/result" 2>/dev/null || echo "no result")
+        if ! [[ "$result" =~ ^passed\ [0-9]+\ of\ ([0-9]+)\;\ named\ failures\ [0-9]+\;\ sibling\ failures\ [0-9]+\;\ runner\ errors\ ([0-9]+)$ ]] ||
+            [ "${BASH_REMATCH[1]}" != "${counts[n]}" ] || [ "${BASH_REMATCH[2]}" != 0 ]; then
+            echo "row $((n + 1)): $result"
+        fi
+    done
+}
+
+cmd_measured() {
+    [ "$#" -eq 1 ] || usage
+    need_scratch
+    local problems
+    problems=$(measured_problems "$1")
+    [ -z "$problems" ] || die 1 "not measured:"$'\n'"$problems"
+    echo "measured: every row of $1"
+}
+
+cmd_zero_failures() {
+    [ "$#" -eq 1 ] || usage
+    need_scratch
+    local problems run_dir result n rows
+    problems=$(measured_problems "$1")
+    run_dir=$(latest_run_dir "$(abs_path "$1")")
+    rows=$(awk 'END { print NR - 1 }' "$1")
+    for ((n = 1; n <= rows; n++)); do
+        result=$(cat "$run_dir/row-$n/result" 2>/dev/null || true)
+        if [[ "$result" =~ named\ failures\ ([0-9]+) ]] && [ "${BASH_REMATCH[1]}" != 0 ]; then
+            problems+=$'\n'"row $n: $result"
+        fi
+    done
+    problems=$(sed '/^$/d' <<<"$problems")
+    [ -z "$problems" ] || die 1 "not measured with zero named failures:"$'\n'"$problems"
+    echo "zero failures: every row of $1"
+}
+
+cmd_rerun_of() {
+    [ "$#" -ge 2 ] || usage
+    local before after problems
+    before=$(abs_path "$1")
+    after=$(abs_path "$2")
+    shift 2
+    check_queue "$before"
+    check_queue "$after"
+    # A row's identity is every column but estimate_s and cap_s.
+    problems=$(NAMES=$(printf '%s\n' "$@") awk -F'\t' '
+        function key(   k, i) { k = ""; for (i = 1; i <= 8; i++) k = k $i "\t"; return k }
+        FNR == 1 { file++; next }
+        file == 1 { r = FNR - 1; seen[key()]++; where[r] = $1; name[r] = $6; id[r] = key(); rows = r; next }
+        {
+            again[key()] = 1
+            if (seen[key()] != 1) printf "after row %d (%s %s) matches %d before rows, not exactly 1\n", FNR - 1, $1, $6, seen[key()]
+        }
+        END {
+            n = split(ENVIRON["NAMES"], want, "\n")
+            for (i = 1; i <= n; i++) {
+                if (want[i] == "") continue
+                found = 0
+                for (r = 1; r <= rows; r++) {
+                    if (name[r] != want[i]) continue
+                    found = 1
+                    if (!(id[r] in again)) printf "before row %d (%s %s) has no after row\n", r, where[r], want[i]
+                }
+                if (!found) printf "no before row is named %s\n", want[i]
+            }
+        }' "$before" "$after")
+    [ -z "$problems" ] || die 1 "$after is not a rerun of $before:"$'\n'"$problems"
+    echo "rerun of $before: every after row"
+}
+
 case "${1:-}" in
-    start | status | stop | runner)
-        verb=$1
+    start | status | stop | runner | measured | zero-failures | rerun-of)
+        verb=${1//-/_}
         shift
         "cmd_$verb" "$@"
         ;;
