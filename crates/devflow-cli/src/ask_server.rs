@@ -2088,7 +2088,6 @@ mod tests {
         use devflow_core::gates::GateResponse;
         use devflow_core::mode::Mode;
         use devflow_core::state::{AgentKind, State};
-        let _guard = crate::test_support::env_lock();
         for saved in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();

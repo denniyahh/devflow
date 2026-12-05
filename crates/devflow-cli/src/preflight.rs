@@ -1828,7 +1828,6 @@ mod tests {
         const NAME: &str =
             "preflight::tests::run_preflight_advance_gate_launches_agent_exactly_once";
         enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1988,7 +1987,6 @@ mod tests {
         const NAME: &str =
             "preflight::tests::run_preflight_at_the_retry_ceiling_aborts_before_opening_a_gate";
         enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

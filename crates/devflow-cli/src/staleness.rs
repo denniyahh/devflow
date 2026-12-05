@@ -989,17 +989,13 @@ mod tests {
     /// wrong root) lives in
     /// `enforce_build_staleness_blocks_self_dogfood_behind_worktree_head`.
     ///
-    /// (18-fix) `worktree_staleness_fixture` spawns real `git` subprocesses
-    /// unguarded — under concurrent load this raced this file's
-    /// PATH-mutating tests (the same `ENV_MUTEX`/19i flake class as
-    /// `transition_resets_infra_failures`), reproduced at roughly 1-in-8 to
-    /// 1-in-10. Guarded under `ENV_MUTEX` so it never runs concurrently with
-    /// a PATH mutator, mirroring the established pattern rather than
-    /// inventing a new one.
+    /// (18-fix) `worktree_staleness_fixture` spawns real `git` subprocesses;
+    /// under concurrent load this once raced this file's PATH-mutating tests
+    /// (the 19i flake class of `transition_resets_infra_failures`),
+    /// reproduced at roughly 1-in-8 to 1-in-10, and took the former env lock.
+    /// No test mutates the environment now (54.5 #286).
     #[test]
     fn embedded_commit_is_stale_uses_worktree_head() {
-        let _guard = env_lock();
-
         let (outer, worktree_path, embedded_commit) = worktree_staleness_fixture();
         let project_root = outer.path().join("project");
 
@@ -1023,14 +1019,8 @@ mod tests {
     /// evaluated against `project_root` alone classified `Ahead` (warn
     /// only) because the embedded commit was still a descendant of
     /// `develop`.
-    ///
-    /// (18-fix) Guarded under `ENV_MUTEX`, same rationale as
-    /// `embedded_commit_is_stale_uses_worktree_head` — this test also drives
-    /// `worktree_staleness_fixture`'s unguarded real `git` subprocesses.
     #[test]
     fn enforce_build_staleness_blocks_self_dogfood_behind_worktree_head() {
-        let _guard = env_lock();
-
         let (outer, worktree_path, embedded_commit) = worktree_staleness_fixture();
         let project_root = outer.path().join("project");
         std::fs::write(
@@ -1081,7 +1071,6 @@ mod tests {
             );
             return;
         }
-        let _guard = env_lock();
         let (outer, worktree_path, embedded_commit) = worktree_staleness_fixture();
         let project_root = outer.path().join("project");
         std::fs::write(
@@ -1261,14 +1250,8 @@ mod tests {
     /// back to `project_root` and produce `Ok` — proving the
     /// `unwrap_or(project_root)` fallback preserves existing behavior for
     /// non-worktree phases and that this fix cannot start blocking them.
-    ///
-    /// (18-fix) Guarded under `ENV_MUTEX`, same rationale as
-    /// `embedded_commit_is_stale_uses_worktree_head` — this test also drives
-    /// `worktree_staleness_fixture`'s unguarded real `git` subprocesses.
     #[test]
     fn staleness_without_worktree_is_unchanged() {
-        let _guard = env_lock();
-
         let (outer, _worktree_path, embedded_commit) = worktree_staleness_fixture();
         let project_root = outer.path().join("project");
         std::fs::write(
@@ -1587,14 +1570,10 @@ mod tests {
     /// reads through the production helper `run_git_stdout`, which resolves
     /// `git` through the ambient PATH — unguarded, this raced this file's
     /// PATH-mutating tests under concurrent `cargo test --workspace`
-    /// (the same `ENV_MUTEX`/19i flake class three sibling tests in this
-    /// module already guard against, e.g. `embedded_commit_is_stale_uses_
-    /// worktree_head`). Fixed the same way as those siblings: guarded under
-    /// `ENV_MUTEX` so it never runs concurrently with a PATH mutator (this
-    /// is serialization against PATH mutators, not process-global mutation —
-    /// this test never calls `set_var` itself), and every fixture read now
-    /// goes through `devflow_core::test_support::git_command`'s hermetic
-    /// builder (matching the `git(&[...])` closure this test already uses
+    /// (the 19i flake class, e.g. `embedded_commit_is_stale_uses_
+    /// worktree_head`). Fixed then by taking the former env lock, and every
+    /// fixture read now goes through `devflow_core::test_support::git_command`'s
+    /// hermetic builder (matching the `git(&[...])` closure this test already uses
     /// for its other fixture calls) instead of the production
     /// `run_git_stdout` helper.
     ///
@@ -1602,7 +1581,7 @@ mod tests {
     /// 999.38's broader ambition — converting the five PATH-mutating call
     /// sites in `pipeline_launch.rs`/`pipeline_outcomes.rs`/`preflight.rs`
     /// from process-global `std::env::set_var` to per-`Command` `env`,
-    /// which would let `ENV_MUTEX` shrink or disappear — is explicitly out
+    /// which would let the former env lock shrink or disappear — is explicitly out
     /// of this fold-in's scope (D-14: "one pass over one module"). Per
     /// 25-RESEARCH.md Pitfall 3, the idiom does NOT transfer cleanly to
     /// `ensure_agent_binary`/`agent_binary_available`, which read
@@ -1612,8 +1591,6 @@ mod tests {
     /// `25-03-SUMMARY.md` for re-filing.
     #[test]
     fn ahead_build_from_descendant_commit_warns_instead_of_blocking() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {

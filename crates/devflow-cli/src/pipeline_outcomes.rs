@@ -3490,7 +3490,7 @@ mod tests {
     /// explicit `verdict: pass` classify as `ValidateOutcome::Passed` and, in
     /// Auto mode with `consecutive_failures == 0`, finish the run through
     /// `finish_run` (D-05): no forced gate, no counter touched, no transition
-    /// to Ship. PATH is neutralized under `ENV_MUTEX` (matching
+    /// to Ship. PATH is neutralized in a child test process (matching
     /// `consecutive_failures_reaches_ceiling_across_cycles`) so a regression
     /// back to a transition could not spawn a real agent CLI.
     #[test]
@@ -4134,7 +4134,7 @@ mod tests {
     /// iteration, the forced gate on the final cycle resolves immediately via
     /// the gate wait finding an already-written file, instead of
     /// waiting out the (default 7-day) gate timeout. PATH is neutralized
-    /// under `ENV_MUTEX` so neither `handle_validate_outcome`'s loop-back nor
+    /// in a child test process so neither `handle_validate_outcome`'s loop-back nor
     /// `transition()`'s own `launch_stage` call risk spawning a real agent
     /// CLI, following `transition_resets_infra_failures`' established
     /// approach.
@@ -5370,7 +5370,7 @@ mod tests {
     /// this one. A process-global emptied `PATH` made every sibling test that
     /// shelled out to `git` inside the window fail spuriously; a child's
     /// `PATH` is invisible to the parent, so there is nothing left to
-    /// serialise and this test holds no [`env_lock`]. The fixture is built in
+    /// serialise. The fixture is built in
     /// the parent — it needs no `git`, but a parent-side failure is far easier
     /// to attribute than one buried in captured child output.
     ///
@@ -5798,7 +5798,7 @@ mod tests {
     /// Arm B (18d dominates): a genuine, non-ambiguous `ValidateOutcome::Failed`
     /// driven through repeated Code↔Validate cycles reaches
     /// `MAX_CONSECUTIVE_FAILURES` and forces the gate. PATH is neutralized
-    /// under `ENV_MUTEX` (matching `consecutive_failures_reaches_ceiling_across_cycles`)
+    /// in a child test process (matching `consecutive_failures_reaches_ceiling_across_cycles`)
     /// so neither `handle_validate_outcome`'s loop-back nor `transition`'s
     /// own `launch_stage` risk spawning a real agent CLI.
     fn arm_b_genuine_failures_reach_the_ceiling(root: &Path, phase: PhaseId) {
@@ -5809,7 +5809,6 @@ mod tests {
             std::env::var_os(devflow_core::test_support::CHILD_TEST_ENV).is_some(),
             "arm_b_genuine_failures_reach_the_ceiling must run inside a child test with an agent-free PATH (999.80)"
         );
-        let _guard = env_lock();
 
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
         state.stage = Stage::Code;
