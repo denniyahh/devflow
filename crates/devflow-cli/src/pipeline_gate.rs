@@ -455,7 +455,7 @@ pub(crate) fn notify_run_end(
     kind: StopKind,
     context: &str,
 ) {
-    gates::fire_gate_notify_with_fallback(state.phase, stage, context, false, None);
+    crate::gate_notify::fire(state.phase, stage, context, false, None, &|| false);
     events::emit(
         project_root,
         state.phase,
