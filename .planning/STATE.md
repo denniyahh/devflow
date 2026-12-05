@@ -3,19 +3,19 @@ gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
-current_phase_name: "Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling"
+current_phase_name: Auto-answer correctness and close-out tooling
 status: planning
 stopped_at: Phase 54.4 complete, ready to plan Phase 55
-last_updated: "2026-12-05T12:24:37.301Z"
+last_updated: "2026-12-05T12:39:47.881Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 complete, transitioned to Phase 55
-state_head: ec6eaf906a921e79748bb8a8c35190f731ad8b17
+state_head: 46f236be0490761baec132f0208e4e26808b8d1b
 progress:
-  total_phases: 15
+  total_phases: 17
   completed_phases: 1
   total_plans: 167
   completed_plans: 167
-  percent: 7
+  percent: 6
 ---
 
 # DevFlow — Project State
@@ -178,7 +178,7 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.5 — Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling
+Phase: 54.5 — Auto-answer correctness and close-out tooling
 Plan: Not started
 Status: Ready to plan
 Last activity: 2026-12-04 — Phase 54.4 complete, transitioned to Phase 55
@@ -1511,3 +1511,7 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.5 inserted after Phase 54: Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling (operator 2026-12-05)
 - Phase 54.6 inserted after Phase 54: Defect burn-down: run control and state, split from 54.5 for size (operator 2026-12-05)
 - Phase 56 added: devflow init (#261) and run chaining (#423) (operator 2026-12-05)
+- Phase 54.5 edited after Phase 54: recast as auto-answer correctness and close-out tooling (category review), operator 2026-12-05
+- Phase 54.6 edited after Phase 54: recast as unattended dead ends (category review), operator 2026-12-05
+- Phase 54.7 inserted after Phase 54: Stop, state and recovery integrity (category review), operator 2026-12-05
+- Phase 54.8 inserted after Phase 54: Test isolation and flaky tests (category review), operator 2026-12-05
