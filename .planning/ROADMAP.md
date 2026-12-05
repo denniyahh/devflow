@@ -716,6 +716,49 @@ Plans:
 **Wave 17** *(blocked on Wave 16 completion)*
 - [x] 54.4-19-PLAN.md — #386: a damaged calibration history clears the free keys, approve reports an epoch change during the write, status proofs and docs for the event-log and held-window fixes (G-54.4-17, G-54.4-13)
 
+### Phase 54.5: Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling (INSERTED)
+
+**Goal:** Every known defect left by Phases 53–54.4 in auto-answer, calibration, triage text handling, flaky tests and
+phase close-out tooling is either fixed with a regression test or closed with evidence that its code no longer exists,
+before Phase 55 builds on that code. Scope set by the operator 2026-12-05.
+**Requirements**: GitHub issues —
+auto-answer and calibration #425, #426, #427, #428, #429, #432, #424, #382, #374;
+triage text #355, #356, #357, #358, #359, #350;
+flaky tests #422, #414, #408, #383 (dup #334), #354, #333, #310, #265;
+close-out tooling #430, #360, #363
+**Success Criteria** (what must be TRUE):
+
+  1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
+     with a comment citing why it no longer applies. **Control:** each regression test is shown failing on the parent
+     commit.
+  2. Each flaky test is reproduced (loop under load, 2-CPU pin) before any change, and its fix holds for the same loop
+     count; a test that cannot be reproduced is closed with the loop count and conditions tried, not edited.
+  3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
+**Depends on:** Phase 54
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 54.5 to break down)
+
+### Phase 54.6: Defect burn-down: run control and state (INSERTED)
+
+**Goal:** Every known run-control and state defect from Phases 50–54.4 is fixed with a regression test or closed with
+evidence that Phase 52's removals made it obsolete. Split from 54.5 by the operator 2026-12-05 for size.
+**Requirements**: GitHub issues #397, #421, #420, #370 (dup #349), #372, #319, #317, #315, #312, #306, #304, #303,
+#299, #293, #291, #270, #269, #254, #252, #200, #207
+**Success Criteria** (what must be TRUE):
+
+  1. The first plan checks every listed issue against the current code and closes the obsolete ones with evidence
+     (a removed symbol, a file:line) before any fix plan is written.
+  2. Each remaining issue is closed by a commit carrying a named regression test that fails on the pre-fix code.
+     **Control:** each regression test is shown failing on the parent commit.
+  3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
+**Depends on:** Phase 54
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 54.6 to break down)
+
 ### Phase 55: Failover Generalized
 
 **Goal**: A quota denial at any stage — or rate-limit telemetry crossing a configured threshold before a denial —
@@ -757,6 +800,19 @@ synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of 
 
 **Plans**: TBD
 **UI hint**: no
+
+### Phase 56: devflow init and run chaining
+
+**Goal:** A new project can be bootstrapped for DevFlow with one command (base branch, `devflow.toml`, ignores, clean
+tree, checked by `doctor`), and an operator can wait on typed stop kinds and chain several phases in one run.
+Scope set by the operator 2026-12-05.
+**Requirements**: GitHub issues #261 (devflow init + doctor), #423 (typed stop kinds in `devflow wait`, `--through`
+multi-phase chaining)
+**Depends on:** Phase 55
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 56 to break down)
 
 ## ✅ v2.8.0 milestone (CLOSED 2026-09-03 — Remaining Harness Support + Pi Dogfood)
 
@@ -923,6 +979,9 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
+| 54.5. Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling | 0/0 | Not started | - |
+| 54.6. Defect burn-down: run control and state | 0/0 | Not started | - |
+| 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)
 

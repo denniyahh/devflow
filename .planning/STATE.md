@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: 55
-current_phase_name: Failover Generalized
+current_phase: "54.5"
+current_phase_name: "Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling"
 status: planning
 stopped_at: Phase 54.4 complete, ready to plan Phase 55
-last_updated: "2026-12-04T22:21:44.850Z"
+last_updated: "2026-12-05T12:24:37.301Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 complete, transitioned to Phase 55
-state_head: 62e655c74810eb6b6e990e60e1c711dabb37625c
+state_head: ec6eaf906a921e79748bb8a8c35190f731ad8b17
 progress:
-  total_phases: 12
+  total_phases: 15
   completed_phases: 1
   total_plans: 167
   completed_plans: 167
-  percent: 8
+  percent: 7
 ---
 
 # DevFlow — Project State
@@ -178,7 +178,7 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 55 — Failover Generalized
+Phase: 54.5 — Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling
 Plan: Not started
 Status: Ready to plan
 Last activity: 2026-12-04 — Phase 54.4 complete, transitioned to Phase 55
@@ -1508,3 +1508,6 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.1 edited: success criterion 4 retargeted: #363 as a repo pre-commit hook that sees the runner commit (operator 2026-11-29)
 - Phase 54.1 edited: success criterion 2: a pause at a gate is refused (no gate sits between stages), operator 2026-11-29
 - Phase 54.4 inserted after Phase 54.3: Continual Jev calibration (#386)
+- Phase 54.5 inserted after Phase 54: Defect burn-down: auto-answer, triage text, flaky tests, close-out tooling (operator 2026-12-05)
+- Phase 54.6 inserted after Phase 54: Defect burn-down: run control and state, split from 54.5 for size (operator 2026-12-05)
+- Phase 56 added: devflow init (#261) and run chaining (#423) (operator 2026-12-05)
