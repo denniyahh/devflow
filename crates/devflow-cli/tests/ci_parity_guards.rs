@@ -133,8 +133,11 @@ fn check_script_clippy_lints_test_targets() {
 }
 
 /// D-16 (47-CONTEXT.md), at the one place CI's required Test job and the
-/// pre-push gate both run cargo test. `run_test` must invoke it as
-/// `env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo test …`, and both halves are
+/// pre-push gate both run the tests. Since 54.5 (D-07) the gate runner is
+/// cargo-nextest, a process per test, and `cargo test` runs only the doctests.
+/// `run_test` must invoke the gate as
+/// `env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace …`
+/// with `--no-fail-fast --no-tests=fail --retries 0`, and both INSTA halves are
 /// load-bearing: an exported `INSTA_UPDATE=always` silently rewrites a drifted
 /// `.snap` baseline and exits 0, and `INSTA_FORCE_UPDATE=1` OVERRIDES
 /// `INSTA_UPDATE=no` and does the same (47-RESEARCH.md § A-2, § A-3). 47-01
@@ -150,8 +153,8 @@ fn check_script_clippy_lints_test_targets() {
 /// The filter is deliberately tighter than
 /// `check_script_fails_fast_before_any_cargo_invocation`'s comment strip. The
 /// same command string also sits in `run_test`'s rationale comment and in its
-/// `echo "==> …"` banner, and the usage block carries `test    cargo test
-/// --workspace`, which is neither a comment nor an `echo`. Keeping only lines
+/// `echo "==> …"` banner, and the usage block names the test commands on a line
+/// starting `test`, which is neither a comment nor an `echo`. Keeping only lines
 /// whose first word is `env` or `cargo` leaves invocations alone. The assertion
 /// is on the COUNT, not on `.find()`: with `.find()`, a stale banner or a second
 /// invocation could satisfy it while the line that actually runs had lost
@@ -164,28 +167,84 @@ fn check_script_pins_snapshots_against_env_override() {
     let invocations: Vec<&str> = code_lines(&script)
         .into_iter()
         .filter(|l| matches!(l.split_whitespace().next(), Some("env" | "cargo")))
-        .filter(|l| l.contains("cargo test"))
         .collect();
 
+    let nextest: Vec<&str> = invocations
+        .iter()
+        .copied()
+        .filter(|l| l.contains("cargo nextest run --workspace"))
+        .collect();
     assert_eq!(
-        invocations.len(),
+        nextest.len(),
         1,
-        "{} must contain exactly ONE `cargo test` invocation line (comments, \
-         `echo` banners and the usage block excluded). Zero means the first-word \
-         anchor no longer matches — e.g. the invocation moved onto a continuation \
-         line; two means a second, possibly unpinned, test run was added. \
-         Found: {invocations:?}",
+        "{} must contain exactly ONE `cargo nextest run --workspace` invocation \
+         line, the gate's test run (54.5 D-07; comments, `echo` banners and the \
+         usage block excluded). Zero means the gate no longer runs nextest or the \
+         first-word anchor no longer matches; two means a second, possibly \
+         unpinned, run was added. Found: {nextest:?}",
         path.display()
     );
-    let line = invocations[0];
+    let line = nextest[0];
     assert!(
-        line.contains("env -u INSTA_FORCE_UPDATE") && line.contains("INSTA_UPDATE=no"),
-        "the `cargo test` invocation in {} must carry both `env -u \
-         INSTA_FORCE_UPDATE` and `INSTA_UPDATE=no` (47-CONTEXT.md D-16, \
-         47-RESEARCH.md § A-3). Without `INSTA_UPDATE=no` an exported \
-         `INSTA_UPDATE=always` rewrites a drifted snapshot baseline and exits 0; \
-         without `env -u INSTA_FORCE_UPDATE`, `INSTA_FORCE_UPDATE=1` overrides \
-         `INSTA_UPDATE=no` and does the same. Found: {line:?}",
+        line.contains("--no-fail-fast"),
+        "the nextest gate line in {} must carry `--no-fail-fast`: without it one \
+         failing test hides every later failure. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("--no-tests=fail"),
+        "the nextest gate line in {} must carry `--no-tests=fail`: a run that \
+         matches no test must not read as green. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("--retries 0"),
+        "the nextest gate line in {} must carry `--retries 0` (54.5 D-08): on the \
+         command line it outranks both a profile and `NEXTEST_RETRIES`, so a test \
+         that fails and then passes on a retry still fails the gate. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("env -u INSTA_FORCE_UPDATE"),
+        "the nextest gate line in {} must carry `env -u INSTA_FORCE_UPDATE` \
+         (47-CONTEXT.md D-16, 47-RESEARCH.md § A-3): `INSTA_FORCE_UPDATE=1` \
+         overrides `INSTA_UPDATE=no` and re-blesses a drifted snapshot baseline \
+         green. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("INSTA_UPDATE=no"),
+        "the nextest gate line in {} must carry `INSTA_UPDATE=no` (47-CONTEXT.md \
+         D-16, 47-RESEARCH.md § A-2): without it an exported \
+         `INSTA_UPDATE=always` rewrites a drifted snapshot baseline and exits 0. \
+         Found: {line:?}",
+        path.display()
+    );
+
+    let cargo_test: Vec<&str> = invocations
+        .iter()
+        .copied()
+        .filter(|l| l.contains("cargo test"))
+        .collect();
+    assert_eq!(
+        cargo_test.len(),
+        1,
+        "{} must contain exactly ONE `cargo test` invocation line, the doctest run \
+         (nextest cannot run doctests). A second one means `cargo test` came back \
+         as a second gate beside nextest. Found: {cargo_test:?}",
+        path.display()
+    );
+    let doc = cargo_test[0];
+    assert!(
+        doc.contains("--workspace"),
+        "the `cargo test` line in {} must carry `--workspace`, or the published \
+         crate's doctests drop out of the gate. Found: {doc:?}",
+        path.display()
+    );
+    assert!(
+        doc.contains("--doc"),
+        "the `cargo test` line in {} must carry `--doc`: it runs only the doctests; \
+         unit and integration tests belong to the nextest line. Found: {doc:?}",
         path.display()
     );
 }
