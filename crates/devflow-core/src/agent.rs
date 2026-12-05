@@ -939,11 +939,15 @@ mod tests {
 
     #[test]
     fn discover_stray_devflow_processes_finds_a_monitor_wrapper() {
+        use std::os::unix::process::CommandExt;
         // A shell invoked with `-c` whose script argument contains the
-        // wrapper's literal marker, verbatim from monitor.rs.
+        // wrapper's literal marker, verbatim from monitor.rs. It runs in a
+        // group of its own so the teardown reaches its `sleep` child too,
+        // which otherwise outlives the test holding its stdout and stderr.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg("trap cleanup TERM INT; sleep 30")
+            .process_group(0)
             .spawn()
             .expect("spawn monitor-wrapper-shaped fixture");
         let pid = child.id();
@@ -971,8 +975,16 @@ mod tests {
             "the recorded start time must re-confirm identity while the process is alive"
         );
 
-        let _ = child.kill();
+        let pgid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: `pgid` is the group this test created for its own fixture
+        // with `process_group(0)`, never 0, 1 or the test's own group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let _ = child.wait();
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(5),
+            "the fixture's process group to exit",
+            || crate::test_support::live_group_members(pid).is_empty(),
+        );
     }
 
     #[test]
