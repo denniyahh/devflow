@@ -1152,3 +1152,132 @@ fn both_container_gates_set_the_e2e_poll_budget() {
         "planted control: a gate without the budget passed the check"
     );
 }
+
+/// Leading spaces on a raw workflow line.
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Decide whether a workflow's `push:` trigger runs only for `main` and
+/// `develop` (54.5 D-01, #263). A bare `push:` runs CI for every branch push,
+/// so a feature branch with an open PR runs each workflow twice per commit:
+/// once for `push`, once for `pull_request`.
+///
+/// Anchored like [`split_jobs`], on RAW lines: the column-0 `on:` block, its
+/// indent-2 `push:` key, and an indent-4 `branches: [...]` line inside that
+/// key. The `push:` mapping ends at the next line indented 2 or less, so a
+/// `branches:` under `pull_request:` can never satisfy this check.
+fn recognise_trunk_push_filter(workflow: &str) -> Result<(), String> {
+    let mut lines = workflow
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    if !lines.any(|l| l.trim_end() == "on:") {
+        return Err("the workflow has no column-0 `on:` block".to_string());
+    }
+    let on_block: Vec<&str> = lines.take_while(|l| indent(l) > 0).collect();
+    let mut from_push = on_block
+        .into_iter()
+        .skip_while(|l| l.trim_end() != "  push:");
+    if from_push.next().is_none() {
+        return Err("the `on:` block has no `push:` trigger".to_string());
+    }
+    let list = from_push
+        .take_while(|l| indent(l) > 2)
+        .find_map(|l| l.strip_prefix("    branches:"))
+        .ok_or_else(|| {
+            "the `push:` trigger has no `branches:` filter, so every branch push runs \
+             this workflow (#263)"
+                .to_string()
+        })?
+        .trim();
+    let Some(inner) = list.strip_prefix('[').and_then(|l| l.strip_suffix(']')) else {
+        return Err(format!(
+            "the `push:` branch filter {list:?} is not a `[...]` list"
+        ));
+    };
+    let mut names: Vec<&str> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("the `push:` branch list names no branch".to_string());
+    }
+    let extra: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !matches!(*n, "main" | "develop"))
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "the `push:` branch list names {extra:?} besides main and develop"
+        ));
+    }
+    names.sort_unstable();
+    if names != ["develop", "main"] {
+        return Err(format!(
+            "the `push:` branch list must name main and develop once each, found {names:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The workflows whose `push:` trigger must be filtered to the trunk branches.
+/// `scheduled-deps.yml` has no `push:` trigger and is deliberately absent (D-03).
+const TRUNK_PUSH_WORKFLOWS: [&str; 2] = [
+    ".github/workflows/ci.yml",
+    ".github/workflows/devcontainer.yml",
+];
+
+/// An `on:` block whose `push:` names `branch_list`, with a filtered
+/// `pull_request:` after it and a minimal job, for the recogniser's edge cases.
+fn workflow_with_push_branches(branch_list: &str) -> String {
+    format!(
+        "name: Fixture CI\n\non:\n  push:\n    branches: {branch_list}\n  pull_request:\n    \
+         branches: [main, develop]\n\njobs:\n  test:\n    name: Test\n    runs-on: ubuntu-24.04\n"
+    )
+}
+
+#[test]
+fn ci_and_devcontainer_push_triggers_are_filtered_to_main_and_develop() {
+    let root = repo_root();
+    for workflow in TRUNK_PUSH_WORKFLOWS {
+        if let Err(why) = recognise_trunk_push_filter(&read(&root.join(workflow))) {
+            panic!("{workflow}: {why}");
+        }
+    }
+}
+
+#[test]
+fn push_filter_recogniser_rejects_a_bare_push() {
+    let why = recognise_trunk_push_filter(&ci_parity_fixture("unfiltered-push.yml"))
+        .expect_err("a bare `push:` must be rejected");
+    assert!(
+        why.contains("no `branches:` filter"),
+        "wrong rejection: {why}"
+    );
+}
+
+#[test]
+fn push_filter_recogniser_rejects_an_empty_branch_list() {
+    let why = recognise_trunk_push_filter(&workflow_with_push_branches("[]"))
+        .expect_err("an empty `push:` branch list must be rejected");
+    assert!(why.contains("names no branch"), "wrong rejection: {why}");
+}
+
+#[test]
+fn push_filter_recogniser_rejects_a_branch_besides_main_and_develop() {
+    let why = recognise_trunk_push_filter(&workflow_with_push_branches("[main, develop, release]"))
+        .expect_err("a third `push:` branch must be rejected");
+    assert!(why.contains("release"), "wrong rejection: {why}");
+}
+
+#[test]
+fn push_filter_recogniser_accepts_the_two_branches_in_either_order() {
+    let verdict = recognise_trunk_push_filter(&workflow_with_push_branches("[develop, main]"));
+    assert_eq!(
+        verdict,
+        Ok(()),
+        "`[develop, main]` must pass like `[main, develop]`"
+    );
+}

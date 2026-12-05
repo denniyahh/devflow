@@ -1,0 +1,20 @@
+# NEGATIVE CONTROL for recognise_trunk_push_filter (54.5 #263).
+#
+# The `on:` block ci.yml and devcontainer.yml carried before 54.5: a bare
+# `push:` runs CI on every branch push, so a branch with an open PR ran each
+# workflow twice per commit. The `branches:` under `pull_request:` must not
+# satisfy the `push:` check.
+name: Fixture CI
+
+on:
+  push:
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/check.sh test
