@@ -9,6 +9,8 @@ mod test_support;
 
 mod staleness;
 
+mod gate_notify;
+
 mod wait;
 
 mod preflight;
@@ -586,6 +588,7 @@ fn build_version() -> &'static str {
 /// value that does not parse keeps the `info` fallback, and `doctor` reports
 /// it as invalid. Both log-format branches build the same filter.
 fn main() {
+    gate_notify::arm();
     match std::env::var("DEVFLOW_LOG_FORMAT").as_deref() {
         Ok("json") => {
             let filter = match std::env::var("RUST_LOG") {

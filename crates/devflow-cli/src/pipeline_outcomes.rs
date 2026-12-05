@@ -3090,6 +3090,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let (root, phase) = (dir.path(), PhaseId::new(5569));
         let mut state = State::new(phase, AgentKind::Codex, Mode::Supervise, root.into());
