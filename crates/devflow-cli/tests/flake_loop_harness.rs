@@ -31,6 +31,20 @@ fn repo_root() -> PathBuf {
         .expect("resolve repo root")
 }
 
+/// The stub `cargo`'s preamble: it records its pid in `pids`, sets `load=1`
+/// for a load call (`CARGO_TARGET_DIR` equal to `FLAKE_LOAD_TARGET_DIR`) and
+/// logs that call's argv to `load-argv.log`, and logs every other call's argv
+/// to `argv.log`.
+const STUB_PREAMBLE: &str = r#"echo "$$" >> "$d/pids"
+if [ -n "${FLAKE_LOAD_TARGET_DIR:-}" ] && [ "${CARGO_TARGET_DIR:-}" = "$FLAKE_LOAD_TARGET_DIR" ]; then
+    load=1
+    printf '%s\n' "$*" >> "$d/load-argv.log"
+else
+    load=0
+    printf '%s\n' "$*" >> "$d/argv.log"
+fi
+"#;
+
 /// A temp dir holding a stub `cargo`, its behaviour file and its argv log.
 struct Stub {
     dir: tempfile::TempDir,
@@ -55,7 +69,7 @@ impl Stub {
         }
         let stub = Self { dir };
         let cargo = format!(
-            "#!/bin/sh\nd='{}'\nprintf '%s\\n' \"$*\" >> \"$d/argv.log\"\n. \"$d/behavior.sh\"\n",
+            "#!/bin/sh\nd='{}'\n{STUB_PREAMBLE}. \"$d/behavior.sh\"\n",
             stub.path().display()
         );
         write_executable(&stub.path().join("bin/cargo"), &cargo);
@@ -261,4 +275,279 @@ fn repeat_direct_mode_counts_the_one_libtest_ok_line() {
         describe(&out)
     );
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+}
+
+// ## flake-loop.sh
+
+/// A stub behaviour for `flake-loop.sh`: `load` runs for a load call's
+/// `nextest run`, `prebuild` for the loop target's `--no-run` prebuild and
+/// `run` for a counted `nextest run`. A load prebuild succeeds at once.
+fn loop_behavior(load: &str, prebuild: &str, run: &str) -> String {
+    format!(
+        "if [ \"$load\" = 1 ]; then\n    case \" $* \" in *' --no-run '*) exit 0 ;; esac\n    {load}\nfi\n\
+         case \" $* \" in *' --no-run '*) {prebuild} ;; esac\n{run}\n"
+    )
+}
+
+/// The counted run's output for a named pass.
+fn named_pass_run() -> String {
+    format!("echo '{}' >&2\nexit 0", nextest_line("PASS", NAMED))
+}
+
+/// A load that stays up: each iteration is longer than the 5 s broken-load
+/// threshold.
+const LONG_LOAD: &str = "sleep 30; exit 0";
+
+/// Kills the loop's recorded process groups if the test panics, so a failed
+/// assertion leaves nothing behind. It kills by recorded pid only.
+struct RunDirGuard {
+    run_dir: PathBuf,
+}
+
+impl Drop for RunDirGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for label in ["setup", "load", "loop"] {
+            if let Some(pid) = recorded_pid(&self.run_dir, label) {
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .output();
+            }
+        }
+    }
+}
+
+fn recorded_pid(run_dir: &Path, label: &str) -> Option<u32> {
+    fs::read_to_string(run_dir.join(format!("{label}.pid")))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Every non-zombie process whose process group or session is `leader`, as
+/// `pid state comm`. Zombies are ignored: a container PID 1 may never reap them.
+fn live_members(leader: u32) -> Vec<String> {
+    let mut members = Vec::new();
+    for entry in fs::read_dir("/proc").expect("read /proc").flatten() {
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((head, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let (state, pgrp, session) = (fields[0], fields[2], fields[3]);
+        let leader = leader.to_string();
+        if state != "Z" && (pgrp == leader || session == leader) {
+            members.push(format!(
+                "{} {state} {}",
+                entry.file_name().to_string_lossy(),
+                head.split_once(" (").map_or(head, |(_, comm)| comm)
+            ));
+        }
+    }
+    members
+}
+
+/// Every stub pid recorded in `pids` that is still alive and not a zombie.
+fn live_stub_pids(stub: &Stub) -> Vec<String> {
+    let pids = fs::read_to_string(stub.path().join("pids")).unwrap_or_default();
+    pids.lines()
+        .filter(|pid| {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .map(|(_, rest)| !rest.starts_with('Z'))
+                })
+                .unwrap_or(false)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Asserts that no recorded group and no stub process is left alive.
+fn assert_nothing_left(stub: &Stub, run_dir: &Path, labels: &[&str]) {
+    for label in labels {
+        let pid = recorded_pid(run_dir, label)
+            .unwrap_or_else(|| panic!("no {label}.pid in {}", run_dir.display()));
+        let members = live_members(pid);
+        assert!(
+            members.is_empty(),
+            "{label} group {pid} has live members: {members:?}"
+        );
+    }
+    let stubs = live_stub_pids(stub);
+    assert!(stubs.is_empty(), "stub processes still alive: {stubs:?}");
+}
+
+/// Runs `flake-loop.sh` with `args` after the load package `stub`, with a
+/// scratch dir, a run dir and a load target dir inside the stub's temp dir.
+fn flake_loop(stub: &Stub, max_seconds: &str, args: &[&str]) -> (Output, PathBuf, RunDirGuard) {
+    let scratch = stub.path().join("scratch");
+    fs::create_dir_all(&scratch).expect("create scratch");
+    let run_dir = scratch.join("run");
+    let guard = RunDirGuard {
+        run_dir: run_dir.clone(),
+    };
+    let out = stub
+        .command("scripts/flake-loop.sh")
+        .arg("stub")
+        .args(args)
+        .env("FLAKE_SCRATCH", &scratch)
+        .env("FLAKE_MAX_SECONDS", max_seconds)
+        .env("FLAKE_RUN_DIR", &run_dir)
+        .env("FLAKE_LOAD_TARGET_DIR", scratch.join("load-target"))
+        .env("DEVFLOW_CI_CPUS", "all")
+        .output()
+        .expect("spawn scripts/flake-loop.sh");
+    (out, run_dir, guard)
+}
+
+fn result_file(run_dir: &Path) -> String {
+    fs::read_to_string(run_dir.join("result"))
+        .unwrap_or_else(|err| panic!("read {}/result: {err}", run_dir.display()))
+}
+
+#[test]
+fn flake_loop_stops_its_load_process_group_when_the_loop_ends() {
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, "exit 0", &named_pass_run()));
+    let (out, run_dir, _guard) = flake_loop(&stub, "60", &["nextest", "-p stub", NAMED, "2"]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    assert_eq!(
+        result_file(&run_dir).trim(),
+        "passed 2 of 2; named failures 0; sibling failures 0; runner errors 0"
+    );
+    assert_nothing_left(&stub, &run_dir, &["load", "loop"]);
+}
+
+#[test]
+fn flake_loop_fails_when_its_load_dies_before_the_loop_ends() {
+    let run = format!("sleep 2\n{}", named_pass_run());
+    let stub = Stub::new(&loop_behavior("exit 0", "exit 0", &run));
+    let (out, run_dir, _guard) = flake_loop(&stub, "60", &["nextest", "-p stub", NAMED, "1"]);
+    assert_ne!(out.status.code(), Some(0), "{}", describe(&out));
+    assert!(stderr(&out).contains("load.log"), "{}", describe(&out));
+    assert!(
+        result_file(&run_dir).starts_with("harness failure "),
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn flake_loop_refuses_to_run_without_a_scratch_directory() {
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, "exit 0", &named_pass_run()));
+    let args = ["stub", "nextest", "-p stub", NAMED, "1"];
+    let unset = stub
+        .command("scripts/flake-loop.sh")
+        .args(args)
+        .env("FLAKE_MAX_SECONDS", "60")
+        .output()
+        .expect("spawn scripts/flake-loop.sh");
+    assert_eq!(unset.status.code(), Some(2), "{}", describe(&unset));
+    assert!(stderr(&unset).contains("FLAKE_SCRATCH"), "{}", describe(&unset));
+    let relative = stub
+        .command("scripts/flake-loop.sh")
+        .args(args)
+        .env("FLAKE_SCRATCH", "tmp")
+        .env("FLAKE_MAX_SECONDS", "60")
+        .output()
+        .expect("spawn scripts/flake-loop.sh");
+    assert_eq!(relative.status.code(), Some(2), "{}", describe(&relative));
+    assert!(
+        stderr(&relative).contains("FLAKE_SCRATCH"),
+        "{}",
+        describe(&relative)
+    );
+    assert!(stub.argv_log().is_empty(), "cargo ran: {}", stub.argv_log());
+}
+
+#[test]
+fn flake_loop_refuses_to_run_without_a_wall_time_cap() {
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, "exit 0", &named_pass_run()));
+    let scratch = stub.path().join("tmp");
+    for cap in [None, Some("0"), Some("ten")] {
+        let mut command = stub.command("scripts/flake-loop.sh");
+        command
+            .args(["stub", "nextest", "-p stub", NAMED, "1"])
+            .env("FLAKE_SCRATCH", &scratch);
+        if let Some(cap) = cap {
+            command.env("FLAKE_MAX_SECONDS", cap);
+        }
+        let out = command.output().expect("spawn scripts/flake-loop.sh");
+        assert_eq!(out.status.code(), Some(2), "cap {cap:?}: {}", describe(&out));
+        assert!(
+            stderr(&out).contains("FLAKE_MAX_SECONDS"),
+            "cap {cap:?}: {}",
+            describe(&out)
+        );
+    }
+    assert!(stub.argv_log().is_empty(), "cargo ran: {}", stub.argv_log());
+}
+
+#[test]
+fn flake_loop_stops_at_its_wall_time_cap_and_leaves_no_process() {
+    let run = format!("sleep 30\n{}", named_pass_run());
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, "exit 0", &run));
+    let started = std::time::Instant::now();
+    let (out, run_dir, _guard) = flake_loop(&stub, "3", &["nextest", "-p stub", NAMED, "5"]);
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(4), "{}", describe(&out));
+    assert!(took.as_secs() < 20, "took {took:?}\n{}", describe(&out));
+    assert!(
+        format!("{}{}", stdout(&out), stderr(&out))
+            .contains("wall-time cap of 3 s reached after 0 of 5 runs"),
+        "{}",
+        describe(&out)
+    );
+    assert!(
+        result_file(&run_dir).starts_with("capped after 0 of 5; "),
+        "{}",
+        describe(&out)
+    );
+    assert_nothing_left(&stub, &run_dir, &["load", "loop"]);
+}
+
+#[test]
+fn flake_loop_counts_its_setup_against_the_wall_time_cap() {
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, "sleep 60; exit 0", &named_pass_run()));
+    let started = std::time::Instant::now();
+    let (out, run_dir, _guard) = flake_loop(&stub, "3", &["nextest", "-p stub", NAMED, "5"]);
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(4), "{}", describe(&out));
+    assert!(took.as_secs() < 20, "took {took:?}\n{}", describe(&out));
+    assert!(
+        format!("{}{}", stdout(&out), stderr(&out))
+            .contains("wall-time cap of 3 s reached during setup"),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(result_file(&run_dir).trim(), "capped during setup");
+    assert_nothing_left(&stub, &run_dir, &["setup"]);
+}
+
+#[test]
+fn flake_loop_prebuilds_with_the_target_and_runs_with_the_runner_args() {
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, "exit 0", &named_pass_run()));
+    let (out, _run_dir, _guard) = flake_loop(
+        &stub,
+        "60",
+        &["nextest", "-p stub", NAMED, "2", "-", "--test-threads 16"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let argv = stub.argv_log();
+    let prebuild: Vec<&str> = argv.lines().filter(|l| l.contains("--no-run")).collect();
+    assert_eq!(prebuild, ["test -p stub --no-run"], "argv.log:\n{argv}");
+    let runs: Vec<&str> = argv
+        .lines()
+        .filter(|l| l.starts_with("nextest run"))
+        .collect();
+    assert_eq!(runs.len(), 2, "argv.log:\n{argv}");
+    for run in runs {
+        assert!(run.contains(" --test-threads 16 "), "run call `{run}`");
+    }
 }
