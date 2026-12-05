@@ -529,11 +529,18 @@ fn cpu_pin_has_exactly_one_definition_site() {
     );
 }
 
-/// The four status contexts BOTH `develop` and `main` require, declared in the
-/// `develop-merge-or-squash` and `main-squash-only` rulesets. Three come from
-/// `.github/workflows/ci.yml`; the fourth lives in `devcontainer.yml`.
-const REQUIRED_STATUS_CONTEXTS: [&str; 4] =
-    ["Test", "Clippy", "Format", "Build + test in devcontainer"];
+/// The five status contexts BOTH `develop` and `main` require, declared in the
+/// `develop-merge-or-squash` and `main-squash-only` rulesets (read with
+/// `gh api repos/denniyahh/devflow/rules/branches/{develop,main}` on
+/// 2026-12-05, 54.5-01). Four come from `.github/workflows/ci.yml`; the fifth,
+/// `Build + test in devcontainer`, lives in `devcontainer.yml`.
+const REQUIRED_STATUS_CONTEXTS: [&str; 5] = [
+    "Test",
+    "Clippy",
+    "Format",
+    "Build + test in devcontainer",
+    "Service tests (host user manager)",
+];
 
 /// The advisory sequential job added in 46-01. Deliberately absent from
 /// `REQUIRED_STATUS_CONTEXTS`.
@@ -1280,4 +1287,44 @@ fn push_filter_recogniser_accepts_the_two_branches_in_either_order() {
         Ok(()),
         "`[develop, main]` must pass like `[main, develop]`"
     );
+}
+
+/// Every job's `name:` value in `workflow`: the first indent-4 `name:` line
+/// of each body [`split_jobs`] returns, trimmed of quotes. Step names sit
+/// deeper (`      - name:`) and never match.
+fn job_names(workflow: &str) -> Vec<String> {
+    split_jobs(workflow)
+        .into_iter()
+        .filter_map(|(_, body)| {
+            body.lines()
+                .find_map(|l| l.strip_prefix("    name:"))
+                .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+        })
+        .collect()
+}
+
+/// A required context that names no job never reports, so every merge to
+/// that branch wedges; one that names two jobs is ambiguous (T-54.5-01).
+#[test]
+fn every_required_status_context_names_exactly_one_live_job() {
+    let planted = "jobs:\n  a:\n    name: Twin\n  b:\n    name: \"Twin\"\n";
+    let twins = job_names(planted).iter().filter(|n| *n == "Twin").count();
+    assert_eq!(
+        twins, 2,
+        "planted control: two jobs sharing a name must count twice"
+    );
+
+    let root = repo_root();
+    let mut names = job_names(&read(&root.join(".github/workflows/ci.yml")));
+    names.extend(job_names(&read(
+        &root.join(".github/workflows/devcontainer.yml"),
+    )));
+    for context in REQUIRED_STATUS_CONTEXTS {
+        let found = names.iter().filter(|n| *n == context).count();
+        assert_eq!(
+            found, 1,
+            "required status context `{context}` must name exactly one job across ci.yml and \
+             devcontainer.yml; found {found} in {names:?}"
+        );
+    }
 }
