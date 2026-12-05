@@ -73,7 +73,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
     - Enforcement: `active`
     - Allowed merge methods: squash, merge-commit
     - Pull request required, `required_approving_review_count: 0`
-    - Required status checks (4 contexts): `Test`, `Clippy`, `Format`, and `Build + test in devcontainer` (spans `ci.yml` and `devcontainer.yml`)
+    - Required status checks (5 contexts, read 2026-12-05): `Test`, `Clippy`, `Format`, `Service tests (host user manager)`, and `Build + test in devcontainer` (spans `ci.yml` and `devcontainer.yml`)
     - Strict up-to-date policy: `strict: true` (head branch must be up to date before merge)
     - Deletions and force pushes disabled; no bypass actors (`enforce_admins: true` equivalent).
   - **`main-squash-only`** (id `19616766`):
@@ -81,7 +81,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
     - Enforcement: `active`
     - Allowed merge methods: squash only (`squash_merge_commit_title: PR_TITLE`)
     - Pull request required, `required_approving_review_count: 0`
-    - Required status checks: `Test`, `Clippy`, `Format`
+    - Required status checks (5 contexts, read 2026-12-05): same as `develop`
     - Deletions and force pushes disabled; no bypass actors.
 - [ ] Dump / inspect commands, for portability:
   ```bash
@@ -309,11 +309,13 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
 
 - [ ] **[PROJECT]** `.github/workflows/ci.yml` — **six** jobs. Five run **inside the exact
   same pinned container image** the devcontainer and the pre-push hook use (§5) — the whole point
-  being zero host/CI drift; the sixth, `service`, runs on the hosted VM (below). Three (`Test`,
-  `Clippy`, `Format`) are **required** status contexts; `Sequential 2-CPU check`, `Dependency
-  checks` and `Service tests (host user manager)` are **advisory**. The **fourth required
+  being zero host/CI drift; the sixth, `service`, runs on the hosted VM (below). Four (`Test`,
+  `Clippy`, `Format`, `Service tests (host user manager)`) are **required** status contexts;
+  `Sequential 2-CPU check` and `Dependency checks` are **advisory**. The **fifth required
   context is `Build + test in devcontainer`, which lives in `devcontainer.yml`, not here** — so
-  the required set spans two workflow files, and reading only this one under-counts it.
+  the required set spans two workflow files, and reading only this one under-counts it (both
+  rulesets read 2026-12-05, 54.5-01; `ci_parity_guards::every_required_status_context_names_exactly_one_live_job`
+  ties each context to exactly one job).
 - [ ] **[PROJECT]** `ci.yml` and `devcontainer.yml` run on `push` only for `main` and `develop`
   (`push: branches: [main, develop]`) and on every PR to them, so a commit to a branch with an
   open PR runs each workflow once, not twice. A branch with no open PR gets no CI run (the
@@ -336,8 +338,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   for an unreachable manager, not a removed one. One step then enables **user lingering**
   (`sudo loginctl enable-linger "$USER"`), exports `XDG_RUNTIME_DIR=/run/user/$UID`, waits up to
   60 s for the user manager (starting `user@$UID.service` after 10 s), and runs the target.
-  Whether a hosted VM runs a user manager is **unverified** until the job is seen green on GitHub;
-  making it a required check is the operator step in plan 52.2-18. Locally, a host user manager
+  Both rulesets list it as a required status context (read 2026-12-05). Locally, a host user manager
   needs nothing extra for an interactive session; lingering (`loginctl enable-linger`) is only
   needed where no login session keeps the manager running.
 - [ ] **[PROJECT]** `.github/workflows/scheduled-deps.yml` runs the same `scripts/check.sh deps` every
