@@ -1,0 +1,19 @@
+where	package	mode	target	runner_args	name	count	filterset	estimate_s	cap_s
+host	devflow	nextest	-p devflow --bin devflow	-	pipeline_launch::tests::a_stop_after_gate_approval_is_recorded_as_stopped	50	-	475	1425
+host	devflow	nextest	-p devflow --bin devflow	-	pipeline_launch::tests::a_stop_during_the_next_stage_launch_is_recorded_as_stopped	50	-	375	1125
+host	devflow	nextest	-p devflow --bin devflow	--test-threads 16	pipeline_launch::tests::a_stop_after_gate_approval_is_recorded_as_stopped	40	test(=commands::tests::status_and_doctor_name_a_held_state_write_lock) | test(/^pipeline_launch::tests::/)	1030	3090
+host	devflow	nextest	-p devflow --bin devflow	--test-threads 16	pipeline_launch::tests::a_stop_during_the_next_stage_launch_is_recorded_as_stopped	40	test(=commands::tests::status_and_doctor_name_a_held_state_write_lock) | test(/^pipeline_launch::tests::/)	976	2928
+host	devflow	nextest	-p devflow --test failover_e2e	-	rejecting_the_failed_canary_gate_stops_the_run_and_names_the_way_on	50	-	415	1245
+host	devflow	nextest	-p devflow --test ask_e2e	-	a_second_call_waits_for_the_first_question_to_close	50	-	1090	3270
+host	devflow	nextest	-p devflow --test auto_answer_fallback_e2e	-	no_fallback_event_carries_the_key	50	-	274	900
+host	devflow-core	nextest	-p devflow-core --lib	-	gates::tests::a_notify_hook_that_never_exits_is_killed_at_its_bound	50	-	223	900
+host	devflow	nextest	-p devflow --test run_liveness_e2e	-	discard_refuses_when_the_unit_never_reads_inactive	50	-	1308	3924
+host	devflow-core	nextest	-p devflow-core --lib	-	monitor::tests::both_arms_meet_every_supervisor_responsibility_with_a_non_claude_adapter	50	-	209	900
+host	devflow	nextest	-p devflow --test auto_answer_e2e	-	a_zero_threshold_never_opens_a_gate	50	-	252	900
+host	devflow	inprocess	-p devflow --bin devflow	-	commands::tests::status_and_doctor_name_a_held_state_write_lock	50	-	11575	34725
+host	devflow-core	nextest	-p devflow-core --lib	-	agents::opencode::tests::probe_rejects_a_setpgid_pipe_holder_before_parent_exit	50	-	147	900
+host	devflow-core	direct	target/debug/deps/devflow_core-d15d009ad3cabfbd	-	agents::opencode::tests::probe_rejects_a_setpgid_pipe_holder_before_parent_exit	1000	-	280	900
+host	devflow-core	nextest	-p devflow-core --lib	-	agents::opencode::tests::spawn_with_timeout_kills_a_hung_child	50	-	155	900
+image	devflow	nextest	-p devflow --test failover_e2e	-	rejecting_the_failed_canary_gate_stops_the_run_and_names_the_way_on	50	-	573	1719
+image	devflow	nextest	-p devflow --test ask_e2e	-	a_second_call_waits_for_the_first_question_to_close	50	-	1231	3693
+image	devflow-core	nextest	-p devflow-core --lib	-	agents::opencode::tests::spawn_with_timeout_kills_a_hung_child	50	-	438	1314
