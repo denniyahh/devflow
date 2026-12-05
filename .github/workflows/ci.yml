@@ -73,6 +73,11 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Assert CI image matches the devcontainer definition
         run: scripts/assert-image-parity.sh "mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm"
+      # The gate runs cargo-nextest (54.5 D-07), which the image does not ship.
+      # scripts/install-nextest.sh is its single pin site: a checksum-verified
+      # release binary, never a `cargo install` here (D-09).
+      - name: Install the pinned cargo-nextest
+        run: scripts/install-nextest.sh
       - run: scripts/check.sh test
 
   clippy:
@@ -178,6 +183,11 @@ jobs:
           echo "unpinned_nproc=$unpinned"
           echo "pinned_nproc=$pinned"
           scripts/assert-cpu-pin.sh "$CPUS" "$unpinned" "$pinned"
+      # The gate runs cargo-nextest (54.5 D-07), which the image does not ship.
+      # scripts/install-nextest.sh is its single pin site: a checksum-verified
+      # release binary, never a `cargo install` here (D-09).
+      - name: Install the pinned cargo-nextest
+        run: scripts/install-nextest.sh
       # CPU affinity is inherited across fork/exec, so rustc and the test
       # harness threads all land under this mask. `--test-threads=N` is not a
       # substitute: it throttles the harness only, leaving compilation free.
@@ -232,12 +242,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      - name: Install cargo-nextest
-        # 0.9.152 is what `cargo nextest --version` printed on the developer
-        # host when this job was written (52.2-03).
-        run: |
-          set -euo pipefail
-          cargo install --locked cargo-nextest --version 0.9.152
+      # scripts/check.sh service runs cargo-nextest; scripts/install-nextest.sh
+      # is its single pin site (54.5 D-09), the same installer every gate path runs.
+      - name: Install the pinned cargo-nextest
+        run: scripts/install-nextest.sh
       - name: Negative control (target fails with the user bus unset)
         # A PROXY for an unreachable user manager, not a missing one: unsetting
         # the bus variables leaves `systemctl --user` nothing to connect
