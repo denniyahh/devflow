@@ -8,8 +8,12 @@ Thanks for your interest! DevFlow is an opinionated AI-driven development workfl
 git clone https://github.com/denniyahh/devflow.git
 cd devflow
 cargo build
-cargo test
+scripts/install-nextest.sh   # the pinned, checksum-verified cargo-nextest the gate runs
+scripts/check.sh test        # the gate: cargo nextest run --workspace, then the doctests
 ```
+
+The gate runs every test in its own process under cargo-nextest. Plain `cargo test` is still a
+valid local runner, but it is not the gate: it shares one process per test binary.
 
 ### Pre-push hook (optional, recommended)
 
@@ -146,8 +150,11 @@ environment without installing Rust locally.
 # Build
 cargo build
 
-# Run all tests
-cargo test
+# Run all tests the way the gate does (cargo nextest run --workspace + doctests)
+scripts/check.sh test
+
+# Quick local run (needs scripts/install-nextest.sh once; plain `cargo test` also works)
+cargo nextest run --workspace
 
 # Lint (must include --all-targets, or test code goes unlinted)
 cargo clippy --workspace --all-targets -- -D warnings
@@ -213,7 +220,7 @@ If you use AI agent harnesses (Claude Code, Codex, Antigravity, Hermes), custom 
    git checkout -b feature/my-feature develop
    # or with tracked alias: git feature-start my-feature
    ```
-3. Implement changes, add regression tests, and run `cargo test`.
+3. Implement changes, add regression tests, and run `scripts/check.sh test` (or `cargo nextest run --workspace` for a quick local run).
 4. Submit a PR against `develop`.
 
 #### Workflow B: AI-Driven & Agent Workspace Contributions
@@ -279,7 +286,7 @@ crates/
 1. Fork the repo
 2. Create a feature branch: `git checkout -b feature/my-feature develop`
 3. Write code, add tests
-4. Ensure `cargo test` passes and `cargo clippy --workspace --all-targets -- -D warnings` is clean
+4. Ensure `scripts/check.sh test` passes and `cargo clippy --workspace --all-targets -- -D warnings` is clean
 5. `cargo fmt`
 6. Submit a PR against `develop`
 7. CI runs tests + clippy + format check
@@ -287,7 +294,7 @@ crates/
 **Required checks** — a PR must pass all four CI jobs before it can merge
 (mirrors [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/devcontainer.yml`](.github/workflows/devcontainer.yml)):
 
-- `cargo test`
+- `scripts/check.sh test` (`cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --check`
 - `Build + test in devcontainer`
