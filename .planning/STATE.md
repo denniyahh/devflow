@@ -6,10 +6,10 @@ current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: planning
 stopped_at: Phase 54.4 complete, ready to plan Phase 55
-last_updated: "2026-12-05T12:44:53.115Z"
+last_updated: "2026-12-05T13:01:55.076Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 complete, transitioned to Phase 55
-state_head: 8e7010fcebe4970fe49fc6fc30a634d315acdbc8
+state_head: de85c8064a1044f39db351ba295e6030faa79abf
 progress:
   total_phases: 17
   completed_phases: 1
@@ -1192,6 +1192,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: approve refuses a proposal outside its floors via calibration::outside_floors, the check config uses to ignore one (DR-9)
 - [Phase 54.4]: A damaged calibration history (any unreadable line) clears the free keys, shows as history unreadable in status, and stops approve (WR-01)
 - [Phase 54.4]: approve exits non-zero with 'was recorded, but ... is not in force' when the calibration epoch changed during the append (DR-10)
+- [Phase 54.5]: Interim bug phases 54.5-54.8 run before 55/56 (operator 2026-12-05): 54.5 test isolation + flakes first (#314 before any flake fix), 54.6 auto-answer + close-out tooling, 54.7 unattended dead ends, 54.8 stop/state integrity.
 
 ## Roadmap Evolution
 
