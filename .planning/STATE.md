@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Phase 54.5 context gathered
-last_updated: "2026-12-05T16:28:04.001Z"
-last_activity: 2026-12-04
-last_activity_desc: Phase 54.4 complete, transitioned to Phase 55
-state_head: 5752986ebe47a16f5161b41caa25d02e0f9e5c23
+stopped_at: Completed 54.5-01-PLAN.md
+last_updated: "2026-12-05T17:41:46.632Z"
+last_activity: 2026-12-05
+last_activity_desc: Phase 54.5 execution started
+state_head: 249fa8822e3a67418c9fadea9fbb5cf886b12583
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 167
+  completed_plans: 168
   percent: 6
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.4 — Continual Jev calibration
+**Current focus:** Phase 54.5 — Test isolation and flaky tests
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.5 (Test isolation and flaky tests) — READY TO EXECUTE
-Plan: Not started
+Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
+Plan: 2 of 15
 Status: Ready to execute
-Last activity: 2026-12-04 — Phase 54.4 complete, transitioned to Phase 55
+Last activity: 2026-12-05 — Phase 54.5 execution started
 
 
 ## Recently Shipped
@@ -1193,6 +1193,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: A damaged calibration history (any unreadable line) clears the free keys, shows as history unreadable in status, and stops approve (WR-01)
 - [Phase 54.4]: approve exits non-zero with 'was recorded, but ... is not in force' when the calibration epoch changed during the append (DR-10)
 - [Phase 54.5]: Interim bug phases 54.5-54.8 run before 55/56 (operator 2026-12-05): 54.5 test isolation + flakes first (#314 before any flake fix), 54.6 auto-answer + close-out tooling, 54.7 unattended dead ends, 54.8 stop/state integrity.
+- [Phase 54.5]: Push CI runs only for main and develop; PRs to them unchanged (D-01, #263)
+- [Phase 54.5]: Both rulesets require five contexts (gh api 2026-12-05); Service tests (host user manager) is required, not advisory
 
 ## Roadmap Evolution
 
@@ -1469,12 +1471,13 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P17 | 38min | 3 tasks | 3 files |
 | Phase 54.4 P18 | 28min | 3 tasks | 4 files |
 | Phase 54.4 P19 | 31min | 3 tasks | 4 files |
+| Phase 54.5 P01 | 75 min | 2 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-05T13:12:19.549Z
-**Stopped at:** Phase 54.5 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.planning/phases/54.5-test-isolation-and-flaky-tests/54.5-CONTEXT.md
+**Last session:** 2026-12-05T17:41:42.544Z
+**Stopped at:** Completed 54.5-01-PLAN.md
+**Resume file:** None
 
 ## Operator Next Steps
 
