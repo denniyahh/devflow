@@ -28,6 +28,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+syn = { version = "2", default-features = false, features = ["parsing"] }
 tempfile = "3"
 # This crate's own integration tests (`tests/monitor_e2e.rs`,
 # `tests/devflow_dir_gitignore.rs`) use `test_support`. A package-scoped build

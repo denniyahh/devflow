@@ -1552,18 +1552,6 @@ fn removed_verb_findings(cli_files: &[(PathBuf, String)]) -> Vec<String> {
     findings
 }
 
-/// The contents of `value` when it is one whole string literal (`"…"` or a
-/// raw `r#"…"#`), else `None`.
-fn string_literal_value(value: &str) -> Option<&str> {
-    let unprefixed = value.strip_prefix('r').unwrap_or(value);
-    let hashes = unprefixed.len() - unprefixed.trim_start_matches('#').len();
-    let closing = "#".repeat(hashes);
-    unprefixed[hashes..]
-        .strip_suffix(closing.as_str())?
-        .strip_prefix('"')?
-        .strip_suffix('"')
-}
-
 /// The byte index just past `#[command(` when one opens at `mask[start]`,
 /// whitespace tolerated between the tokens.
 fn command_attribute_body_start(mask: &str, start: usize) -> Option<usize> {
@@ -1579,7 +1567,7 @@ fn command_attribute_body_start(mask: &str, start: usize) -> Option<usize> {
 
 /// Every `#[command(...)]` attribute whose `name` or alias value equals a
 /// removed spelling: a string value, or one element of a bracketed list,
-/// compared whole after unquoting, never by substring. The body may span
+/// compared whole after decoding Rust string escapes. The body may span
 /// lines; the finding names the line the attribute opens on. `#[arg(...)]`
 /// is not a command name and is not read.
 fn removed_verb_attr_findings(cli_files: &[(PathBuf, String)]) -> Vec<String> {
@@ -1615,11 +1603,13 @@ fn removed_verb_attr_findings(cli_files: &[(PathBuf, String)]) -> Vec<String> {
                     vec![(value_start, value_end)]
                 };
                 for (element_start, element_end) in elements {
-                    let Some(value) = string_literal_value(code[element_start..element_end].trim())
+                    let Ok(literal) =
+                        syn::parse_str::<syn::LitStr>(code[element_start..element_end].trim())
                     else {
                         continue;
                     };
-                    if REMOVED_VERB_SPELLINGS.contains(&value) {
+                    let value = literal.value();
+                    if REMOVED_VERB_SPELLINGS.contains(&value.as_str()) {
                         findings.push(format!(
                             "{}:{}: `#[command({key} = …)]` names removed verb `{value}`",
                             path.display(),
@@ -1643,6 +1633,25 @@ fn removed_handoff_findings(
     findings.extend(removed_verb_findings(cli_files));
     findings.extend(removed_verb_attr_findings(cli_files));
     findings
+}
+
+#[test]
+fn removed_verb_guard_compares_decoded_rust_literals() {
+    for (source, expected) in [
+        (r##"#[command(alias = "\x6e")]"##, true),
+        (r##"#[command(alias = "\u{006e}")]"##, true),
+        ("#[command(alias = \"\\\n    n\")]", true),
+        (r##"#[command(alias = r#"n"#)]"##, true),
+        (r##"#[command(alias = r#"\x6e"#)]"##, false),
+        (r##"#[command(alias = "\\x6e")]"##, false),
+        (r##"#[command(alias = "\x6ex")]"##, false),
+    ] {
+        let files = [(PathBuf::from("planted.rs"), source.to_owned())];
+        let findings = removed_verb_attr_findings(&files);
+        let expected =
+            expected.then_some("planted.rs:1: `#[command(alias = …)]` names removed verb `n`");
+        assert_eq!(findings.as_slice(), expected.as_slice(), "{source}");
+    }
 }
 
 /// Criterion 4 (D-14): the rebase handoff removed from issue #180 stays dead.
