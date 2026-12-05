@@ -194,6 +194,11 @@ fi
 
 prune_orphaned_volumes || true
 
+# The gate runs cargo-nextest (54.5 D-07), which the pinned image does not ship.
+# scripts/install-nextest.sh (the single pin site, D-09) installs the
+# checksum-verified release into /ctarget/tools/bin first; /ctarget is the
+# persistent target volume, so later runs find it and skip the download. The
+# `bash -c ... exec "$@"` wrapper keeps the CPU pin on scripts/check.sh itself.
 exec "${DOCKER[@]}" run --rm -t \
     "${GITDIR_MOUNT[@]}" \
     -v "$REPO_ROOT":/workspace \
@@ -204,4 +209,5 @@ exec "${DOCKER[@]}" run --rm -t \
     -e CARGO_TERM_COLOR=always \
     -e DEVFLOW_E2E_POLL_BUDGET_SECS="${DEVFLOW_E2E_POLL_BUDGET_SECS:-30}" \
     "$IMAGE" \
+    bash -c 'scripts/install-nextest.sh /ctarget/tools/bin && PATH="/ctarget/tools/bin:$PATH" exec "$@"' install-nextest \
     "${CPU_PIN[@]}" scripts/check.sh "$TARGET"
