@@ -716,31 +716,53 @@ Plans:
 **Wave 17** *(blocked on Wave 16 completion)*
 - [x] 54.4-19-PLAN.md — #386: a damaged calibration history clears the free keys, approve reports an epoch change during the write, status proofs and docs for the event-log and held-window fixes (G-54.4-17, G-54.4-13)
 
-### Phase 54.5: Auto-answer correctness and close-out tooling (INSERTED)
+### Phase 54.5: Test isolation and flaky tests (INSERTED)
 
-**Goal:** Auto-answer never sends Jev a biased or empty question, never records Jev's answer as the operator's, and never goes
-off or skips a proposal silently; and the phase close-out tools stop dropping fix commits or refusing valid cuts.
-Highest priority: these defects give silently wrong answers in live runs and no workaround exists for most.
-Recast by the operator's category review 2026-12-05.
+**Goal:** Every test runs in its own process, so no test can see another's environment, and each known flaky test is either
+fixed at its cause or closed with the conditions under which it no longer reproduces. Runs first (operator 2026-12-05): every later phase's verification pays for flaky tests. Recast 2026-12-05.
 **Requirements**: GitHub issues, in priority order —
-- Auto-answer and triage text: #355, #356, #382, #358, #426, #357, #425, #428 (with #427, same root); test gaps #429, #359
-- Close-out tooling: #360, #430, #363, #294
-- Quick wins carried here because every later phase pays for them: #372 (in-process tests can fire the operator's
-  real notify command), #263 (four CI runs per commit cause contention flakes), #350 (`devflow logs` flooded by
-  heartbeat lines)
+- CI and host safety first: #263 (four CI runs per commit cause contention flakes), #372 (in-process tests can
+  fire the operator's real notify command)
+- Isolation: #314 (nextest for the whole suite), #286 (convert remaining env mutations)
+- Flakes, by observed rate: #333 (4 in 40 runs), #414 (possible non-atomic gate-file write, a real defect if
+  confirmed), #422, #408, #383 (with #334, duplicate), #310, #354, #265 (likely already fixed)
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
      with a comment citing the evidence that it no longer applies. **Control:** each regression test is shown failing
      on the parent commit.
-  2. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
+  2. Each flaky test is reproduced (loop under load, 2-CPU pin) before any change, and its fix holds for the same loop
+     count; a test that cannot be reproduced is closed with the loop count and conditions tried, not edited.
+  3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54
 **Plans:** 0 plans
 
 Plans:
 - [ ] TBD (run /gsd-plan-phase 54.5 to break down)
 
-### Phase 54.6: Unattended dead ends (INSERTED)
+### Phase 54.6: Auto-answer correctness and close-out tooling (INSERTED)
+
+**Goal:** Auto-answer never sends Jev a biased or empty question, never records Jev's answer as the operator's, and never goes
+off or skips a proposal silently; and the phase close-out tools stop dropping fix commits or refusing valid cuts.
+Highest-priority defects: they give silently wrong answers in live runs and no workaround exists for most.
+Recast by the operator's category review 2026-12-05.
+**Requirements**: GitHub issues, in priority order —
+- Auto-answer and triage text: #355, #356, #382, #358, #426, #357, #425, #428 (with #427, same root); test gaps #429, #359
+- Close-out tooling: #360, #430, #363, #294
+- Also: #350 (`devflow logs` flooded by heartbeat lines)
+**Success Criteria** (what must be TRUE):
+
+  1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
+     with a comment citing the evidence that it no longer applies. **Control:** each regression test is shown failing
+     on the parent commit.
+  2. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
+**Depends on:** Phase 54.5
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 54.6 to break down)
+
+### Phase 54.7: Unattended dead ends (INSERTED)
 
 **Goal:** An unattended run never stalls or ends without a cause where an operator would have had to step in by hand:
 every stage has a hang deadline on every agent, verification gaps have a route to the gaps plan, and a relaunch is
@@ -758,13 +780,13 @@ no by-hand exception). Recast 2026-12-05.
      on the parent commit.
   2. #315 and #215 are first checked against the current runner; one found not live is closed with that evidence.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
-**Depends on:** Phase 54.5
+**Depends on:** Phase 54.6
 **Plans:** 0 plans
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.6 to break down)
+- [ ] TBD (run /gsd-plan-phase 54.7 to break down)
 
-### Phase 54.7: Stop, state and recovery integrity (INSERTED)
+### Phase 54.8: Stop, state and recovery integrity (INSERTED)
 
 **Goal:** Stop, discard, cleanup, gate approval and resume never lose state or recovery refs and never misreport what they
 did. Third priority: the worst outcomes (data loss) but mostly rare triggers, and several issues predate Phase 52's
@@ -781,29 +803,6 @@ removals. Recast 2026-12-05.
      on the parent commit.
   2. The first plan checks the liveness-check group against the current code and closes the obsolete ones with
      evidence (a removed symbol, a file:line) before any fix plan is written.
-  3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
-**Depends on:** Phase 54.6
-**Plans:** 0 plans
-
-Plans:
-- [ ] TBD (run /gsd-plan-phase 54.7 to break down)
-
-### Phase 54.8: Test isolation and flaky tests (INSERTED)
-
-**Goal:** Every test runs in its own process, so no test can see another's environment, and each known flaky test is either
-fixed at its cause or closed with the conditions under which it no longer reproduces. Fourth priority: flakes cost
-every phase's verification but hide no shipped defect except possibly #414. Recast 2026-12-05.
-**Requirements**: GitHub issues, in priority order —
-- Isolation first: #314 (nextest for the whole suite), #286 (convert remaining env mutations)
-- Flakes, by observed rate: #333 (4 in 40 runs), #414 (possible non-atomic gate-file write, a real defect if
-  confirmed), #422, #408, #383 (with #334, duplicate), #310, #354, #265 (likely already fixed)
-**Success Criteria** (what must be TRUE):
-
-  1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
-     with a comment citing the evidence that it no longer applies. **Control:** each regression test is shown failing
-     on the parent commit.
-  2. Each flaky test is reproduced (loop under load, 2-CPU pin) before any change, and its fix holds for the same loop
-     count; a test that cannot be reproduced is closed with the loop count and conditions tried, not edited.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
 **Plans:** 0 plans
@@ -823,7 +822,8 @@ the question channel or the ledger. Sequenced last by the operator's shape.
 **Sequencing note**: FAIL-04 and FAIL-05 are classifier and fixture work with no dependency on the rotation; they can
 be the phase's first wave while the rotation and routing are designed. The live evidence to beat: one probe with a
 synthetic denial (claude → codex, 2026-11-08) and no surviving raw capture of a real denial (999.212).
-**Requirements**: FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06 (also folds in #169, settled with FAIL-04's torn-line work)
+**Requirements**: FAIL-01, FAIL-02, FAIL-03, FAIL-04, FAIL-05, FAIL-06 (also folds in #169, settled with FAIL-04's torn-line work; #287 hanging fallback health check;
+#272 classifier matches nested fields; #274 classifier dead code; #323 failover test gaps)
 **Success Criteria** (what must be TRUE):
 
   1. With a rotation configured as an ordered list (for example `claude, codex, antigravity`), a quota denial at
@@ -1031,10 +1031,10 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
-| 54.5. Auto-answer correctness and close-out tooling | 0/0 | Not started | - |
-| 54.6. Unattended dead ends | 0/0 | Not started | - |
-| 54.7. Stop, state and recovery integrity | 0/0 | Not started | - |
-| 54.8. Test isolation and flaky tests | 0/0 | Not started | - |
+| 54.5. Test isolation and flaky tests | 0/0 | Not started | - |
+| 54.6. Auto-answer correctness and close-out tooling | 0/0 | Not started | - |
+| 54.7. Unattended dead ends | 0/0 | Not started | - |
+| 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
 ## v2.4.0 milestone (CLOSED 2026-08-06 — Resume Unattended Dogfooding)

@@ -3,13 +3,13 @@ gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
-current_phase_name: Auto-answer correctness and close-out tooling
+current_phase_name: Test isolation and flaky tests
 status: planning
 stopped_at: Phase 54.4 complete, ready to plan Phase 55
-last_updated: "2026-12-05T12:39:47.881Z"
+last_updated: "2026-12-05T12:44:53.115Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 54.4 complete, transitioned to Phase 55
-state_head: 46f236be0490761baec132f0208e4e26808b8d1b
+state_head: 8e7010fcebe4970fe49fc6fc30a634d315acdbc8
 progress:
   total_phases: 17
   completed_phases: 1
@@ -178,7 +178,7 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.5 — Auto-answer correctness and close-out tooling
+Phase: 54.5 — Test isolation and flaky tests
 Plan: Not started
 Status: Ready to plan
 Last activity: 2026-12-04 — Phase 54.4 complete, transitioned to Phase 55
@@ -1515,3 +1515,4 @@ None pending in `.planning/todos/pending/` (the two phase-48 merge-back todos cl
 - Phase 54.6 edited after Phase 54: recast as unattended dead ends (category review), operator 2026-12-05
 - Phase 54.7 inserted after Phase 54: Stop, state and recovery integrity (category review), operator 2026-12-05
 - Phase 54.8 inserted after Phase 54: Test isolation and flaky tests (category review), operator 2026-12-05
+- Phase 54.5 edited after Phase 54: Reordered: test isolation and flaky tests now 54.5 (runs first); auto-answer 54.6, unattended dead ends 54.7, stop/state 54.8, operator 2026-12-05
