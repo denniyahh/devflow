@@ -740,7 +740,7 @@ not, since nextest still runs tests in parallel. Fallback only if CI noise block
      count; a test that cannot be reproduced is closed with the loop count and conditions tried, not edited.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54
-**Plans:** 14 plans
+**Plans:** 15 plans
 
 Plans:
 **Wave 1**
@@ -760,27 +760,30 @@ Plans:
 - [ ] 54.5-06-PLAN.md — #286 CLI: env lock deleted, zero-mutation guard over both crates
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 54.5-07-PLAN.md — capped, loaded, pinned loop harness and detached flake campaign; before-fix queue; #334 closed
+- [ ] 54.5-15-PLAN.md — loop harness: per-test counting, capped, pinned and loaded flake loop
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 54.5-13-PLAN.md — operator runs the before-fix campaign (checkpoint); rows and verdicts before any edit
+- [ ] 54.5-07-PLAN.md — detached flake campaign with result gates, named-container exec target; before-fix queue; #334 closed
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 54.5-08-PLAN.md — #414: pending gate classified from one read
+- [ ] 54.5-13-PLAN.md — operator runs the before-fix campaign (checkpoint); rows and verdicts before any edit
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 54.5-09-PLAN.md — #422: ask watch waits for the first question event
+- [ ] 54.5-08-PLAN.md — #414: pending gate classified from one read
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 54.5-10-PLAN.md — #333: stop-seen handshake and forced orderings around the pre-launch check
+- [ ] 54.5-09-PLAN.md — #422: ask watch waits for the first question event
 
 **Wave 11** *(blocked on Wave 10 completion)*
-- [ ] 54.5-11-PLAN.md — #408 and #383: fix at cause or close on loop evidence
+- [ ] 54.5-10-PLAN.md — #333: stop-seen handshake and forced orderings around the pre-launch check
 
 **Wave 12** *(blocked on Wave 11 completion)*
-- [ ] 54.5-12-PLAN.md — #354, #310, #265; after-fix queue completed with its duration
+- [ ] 54.5-11-PLAN.md — #408 and #383: fix at cause or close on loop evidence
 
 **Wave 13** *(blocked on Wave 12 completion)*
+- [ ] 54.5-12-PLAN.md — #354, #310, #265; after-fix queue completed with its duration
+
+**Wave 14** *(blocked on Wave 13 completion)*
 - [ ] 54.5-14-PLAN.md — operator runs the after-fix campaign (checkpoint); phase-head gates; closing comments for every issue
 
 ### Phase 54.6: Auto-answer correctness and close-out tooling (INSERTED)
