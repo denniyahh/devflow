@@ -1432,10 +1432,16 @@ mod tests {
 
     macro_rules! enter_path_isolated_child {
         ($name:expr, $path_dir:expr) => {
+            enter_path_isolated_child!($name, $path_dir, &[])
+        };
+        ($name:expr, $path_dir:expr, $extra_env:expr) => {
             if !devflow_core::test_support::in_child_test($name) {
                 let path_dir = $path_dir;
-                let output =
-                    crate::test_support::run_hermetic_test_in_child($name, path_dir.path(), &[]);
+                let output = crate::test_support::run_hermetic_test_in_child(
+                    $name,
+                    path_dir.path(),
+                    $extra_env,
+                );
                 devflow_core::test_support::assert_child_ran_exactly_one_passing_test(
                     &output, $name,
                 );
@@ -1564,17 +1570,18 @@ mod tests {
     /// configured base, and refused a perfectly valid run as unrunnable with
     /// no way forward.
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_BASE_BRANCH` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn preflight_interactivity_check_probes_the_runs_persisted_base() {
-        let _guard = env_lock();
+        const NAME: &str =
+            "preflight::tests::preflight_interactivity_check_probes_the_runs_persisted_base";
         // The defect only reproduces when the environment does NOT carry the
         // variable, which is the whole point: that is the resumed-shell case.
-        // SAFETY: serialized under ENV_MUTEX.
-        unsafe { std::env::remove_var("DEVFLOW_BASE_BRANCH") };
+        // The child gets it empty, which `config::env_value` reads as unset,
+        // so an exported ambient value cannot reach the check (54.5 D-13).
+        enter_path_isolated_child!(
+            NAME,
+            agent_free_git_only_path_dir(),
+            &[("DEVFLOW_BASE_BRANCH", std::ffi::OsStr::new(""))]
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1908,25 +1915,18 @@ mod tests {
     /// one response is ever seeded here), and `run_preflight` would return
     /// `Err` (a bounded gate-timeout error) instead of `Ok(Approved)` — that
     /// bounded `Err` is the RED signal this test would observe pre-fix,
-    /// confirmed manually before restoring the fix. `DEVFLOW_GATE_TIMEOUT_SECS`
-    /// is bounded under `ENV_MUTEX` so a regression here fails fast instead
+    /// confirmed manually before restoring the fix. The child runs with
+    /// `DEVFLOW_GATE_TIMEOUT_SECS=2` so a regression here fails fast instead
     /// of hanging the suite for 7 days.
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_GATE_TIMEOUT_SECS` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn run_preflight_advance_skips_recheck_on_idempotently_failing_check() {
         const NAME: &str =
             "preflight::tests::run_preflight_advance_skips_recheck_on_idempotently_failing_check";
-        enter_path_isolated_child!(NAME, agent_free_dir_with_agent_stub("codex"));
-        let _guard = env_lock();
-        let original_gate_timeout = std::env::var_os("DEVFLOW_GATE_TIMEOUT_SECS");
-        // SAFETY: serialized under ENV_MUTEX.
-        unsafe {
-            std::env::set_var("DEVFLOW_GATE_TIMEOUT_SECS", "2");
-        }
+        enter_path_isolated_child!(
+            NAME,
+            agent_free_dir_with_agent_stub("codex"),
+            &[("DEVFLOW_GATE_TIMEOUT_SECS", std::ffi::OsStr::new("2"))]
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1954,14 +1954,6 @@ mod tests {
             Ok(outcome) => launch_after_preflight(&mut state, *outcome, None, None),
             Err(_) => Ok(None),
         };
-
-        // SAFETY: still serialized under ENV_MUTEX from above.
-        unsafe {
-            match &original_gate_timeout {
-                Some(value) => std::env::set_var("DEVFLOW_GATE_TIMEOUT_SECS", value),
-                None => std::env::remove_var("DEVFLOW_GATE_TIMEOUT_SECS"),
-            }
-        }
 
         assert!(
             matches!(result, Ok(PreflightOutcome::Approved)),

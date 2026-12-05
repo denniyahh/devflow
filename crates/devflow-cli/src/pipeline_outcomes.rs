@@ -6384,21 +6384,17 @@ mod tests {
     /// normally gate a Code failure (unexpected/never-silent gate). The
     /// notify sentinel is a side effect distinct from the gate file itself,
     /// so it survives even though `Gates::close` removes the gate/
-    /// answer/claim once the gate resolves. This test sets
-    /// `DEVFLOW_GATE_NOTIFY_CMD`, so it's serialized under `ENV_MUTEX`.
+    /// answer/claim once the gate resolves. The parent sets
+    /// `DEVFLOW_GATE_NOTIFY_CMD` on the child Command (54.5 D-13), so no
+    /// process environment is mutated.
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_GATE_NOTIFY_CMD` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn non_validate_failure_fires_gate_and_hook() {
         const NAME: &str = "pipeline_outcomes::tests::non_validate_failure_fires_gate_and_hook";
         // Read through a const, never as a literal inside the `var_os` call:
         // `doc_check::source_read_env_vars` flags a `DEVFLOW_*` name only when
         // it appears as a literal there, and would then demand this test
         // fixture appear in the operator docs (see the 48-04 fix in c7d5971).
-        const TOUCH_ENV: &str = "DEVFLOW_TEST_TOUCH_BIN";
+        const SENTINEL_ENV: &str = "DEVFLOW_TEST_NOTIFY_SENTINEL";
 
         if !devflow_core::test_support::in_child_test(NAME) {
             let path_dir = agent_free_git_only_path_dir();
@@ -6412,9 +6408,10 @@ mod tests {
             // fired" for a reason that has nothing to do with the behaviour
             // under test.
             //
-            // `touch`, as an ABSOLUTE path handed to the child: the hook's own
-            // command string is looked up against the child's PATH, so passing
-            // the resolved binary avoids widening that PATH a second time.
+            // `touch`, as an ABSOLUTE path inside the hook command handed to
+            // the child: the hook's own command string is looked up against
+            // the child's PATH, so the resolved binary avoids widening that
+            // PATH a second time.
             //
             // Neither weakens the 999.80 guarantee. What must stay
             // unreachable is `claude`/`codex`/`opencode`; a shell and
@@ -6433,43 +6430,28 @@ mod tests {
             };
             std::os::unix::fs::symlink(resolve("sh"), path_dir.path().join("sh")).unwrap();
             let touch = resolve("touch");
+            let notify_dir = tempfile::tempdir().unwrap();
+            let sentinel = notify_dir.path().join("notify-sentinel");
+            let notify_cmd = format!("{} {}", touch.display(), sentinel.display());
             let out = crate::test_support::run_hermetic_test_in_child(
                 NAME,
                 path_dir.path(),
-                &[(TOUCH_ENV, touch.as_os_str())],
+                &[
+                    ("DEVFLOW_GATE_NOTIFY_CMD", std::ffi::OsStr::new(&notify_cmd)),
+                    (SENTINEL_ENV, sentinel.as_os_str()),
+                ],
             );
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&out, NAME);
             return;
         }
         crate::gate_notify::arm();
 
-        let _guard = env_lock();
-
-        let touch = std::path::PathBuf::from(
-            std::env::var_os(TOUCH_ENV).expect("child test must receive an absolute touch path"),
+        let sentinel = std::path::PathBuf::from(
+            std::env::var_os(SENTINEL_ENV).expect("child test must receive the sentinel path"),
         );
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let sentinel = root.join("notify-sentinel");
-
-        // SAFETY: serialized under ENV_MUTEX — no other thread in this
-        // process sets/removes DEVFLOW_GATE_NOTIFY_CMD concurrently. Note
-        // this only prevents races between env-*mutating* tests: any other
-        // concurrently-running test that calls `run_gate` (most of them do)
-        // will also read whatever we set here and may itself fire our
-        // sentinel command with its own `unexpected` value. So we assert
-        // only that the hook fired at all (sentinel created), not its exact
-        // content — the exact DEVFLOW_NON_SILENT_GATE propagation is already
-        // covered contamination-free by gates.rs's
-        // `notify_hook_sets_non_silent_flag` (calls the pure
-        // `run_notify_command` directly, no global env involved).
-        unsafe {
-            std::env::set_var(
-                "DEVFLOW_GATE_NOTIFY_CMD",
-                format!("{} {}", touch.display(), sentinel.display()),
-            );
-        }
 
         let phase = PhaseId::new(42);
         let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
@@ -6500,11 +6482,6 @@ mod tests {
 
         let result =
             handle_stage_failure(root, &mut state, Stage::Code, Some("build failed".into()));
-
-        // SAFETY: still serialized under ENV_MUTEX from above.
-        unsafe {
-            std::env::remove_var("DEVFLOW_GATE_NOTIFY_CMD");
-        }
 
         result.unwrap();
         assert!(
