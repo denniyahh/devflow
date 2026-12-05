@@ -583,10 +583,10 @@ fn raw_devflow_spawns(code: &str) -> usize {
     .sum()
 }
 
-/// Process-environment mutations in comment-stripped `code`, counted as whole
-/// identifiers so `a_set_variable` is not one.
-fn env_mutations(code: &str) -> usize {
-    [concat!("set_", "var"), concat!("remove_", "var")]
+/// Occurrences of each of `tokens` in `code` as a whole identifier, so
+/// `a_set_variable` does not count as `set_var`.
+fn whole_identifiers(code: &str, tokens: &[&str]) -> usize {
+    tokens
         .iter()
         .map(|token| {
             code.match_indices(token)
@@ -598,6 +598,152 @@ fn env_mutations(code: &str) -> usize {
                 .count()
         })
         .sum()
+}
+
+/// Process-environment mutations in comment-stripped `code`, counted as whole
+/// identifiers so `a_set_variable` is not one.
+fn env_mutations(code: &str) -> usize {
+    whole_identifiers(code, &[concat!("set_", "var"), concat!("remove_", "var")])
+}
+
+/// Uses of the CLI's former test env lock in stripped `code`: its static and
+/// its accessor, as whole identifiers.
+fn env_lock_uses(code: &str) -> usize {
+    whole_identifiers(code, &[concat!("ENV_", "MUTEX"), concat!("env_", "lock")])
+}
+
+/// `src` with every comment (`//` line and doc comments, nested `/* */`
+/// block comments) removed and the body of every string, byte-string, raw
+/// string and char literal dropped, leaving an empty literal in its place.
+/// Unlike [`code_only`], a token named only in a literal or a comment is
+/// gone, so `concat!("env::", "set_var")` holds no `set_var`.
+fn code_without_literals(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut index = 0;
+    while index < chars.len() {
+        index = match chars[index] {
+            '/' if chars.get(index + 1) == Some(&'/') => skip_to_line_end(&chars, index),
+            '/' if chars.get(index + 1) == Some(&'*') => skip_block_comment(&chars, index),
+            '"' => {
+                out.push_str("\"\"");
+                skip_string(&chars, index)
+            }
+            'r' if raw_string_hashes(&chars, index).is_some() => {
+                out.push_str("r\"\"");
+                skip_raw_string(&chars, index)
+            }
+            '\'' => match char_literal_end(&chars, index) {
+                Some(end) => {
+                    out.push_str("''");
+                    end + 1
+                }
+                None => {
+                    out.push('\'');
+                    index + 1
+                }
+            },
+            other => {
+                out.push(other);
+                index + 1
+            }
+        };
+    }
+    out
+}
+
+/// The index just past the (possibly nested) block comment opening at `start`.
+fn skip_block_comment(chars: &[char], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut index = start;
+    while index < chars.len() {
+        match (chars[index], chars.get(index + 1)) {
+            ('/', Some('*')) => {
+                depth += 1;
+                index += 2;
+            }
+            ('*', Some('/')) => {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    index
+}
+
+/// The index just past the `"…"` literal opening at `start`, honouring `\`
+/// escapes.
+fn skip_string(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 2,
+            '"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    index
+}
+
+/// The index just past the raw string whose `r` is at `start`.
+fn skip_raw_string(chars: &[char], start: usize) -> usize {
+    let hashes = raw_string_hashes(chars, start).expect("caller checked the raw-string opener");
+    let mut index = start + 2 + hashes;
+    while index < chars.len() {
+        let closes = chars[index] == '"'
+            && chars[index + 1..]
+                .iter()
+                .take(hashes)
+                .filter(|&&c| c == '#')
+                .count()
+                == hashes;
+        if closes {
+            return index + hashes + 1;
+        }
+        index += 1;
+    }
+    index
+}
+
+/// The index of the closing quote of the char literal (`'x'`, `'\''`,
+/// `'\u{1F600}'`) opening at `start`, or `None` for a lifetime or label.
+fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start + 1) == Some(&'\\') {
+        chars
+            .get(start + 3..)
+            .unwrap_or_default()
+            .iter()
+            .position(|&c| c == '\'')
+            .map(|offset| start + 3 + offset)
+    } else if chars.get(start + 2) == Some(&'\'') {
+        Some(start + 2)
+    } else {
+        None
+    }
+}
+
+/// Every `*.rs` file under `dir`, recursively, sorted.
+fn rs_files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in
+            fs::read_dir(&current).unwrap_or_else(|err| panic!("read {}: {err}", current.display()))
+        {
+            let path = entry.expect("read source dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension() == Some(OsStr::new("rs")) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 /// Child `PATH` overrides in comment-stripped `code`: `.env("PATH",`,
@@ -709,6 +855,75 @@ fn suites_using_common_never_spawn_devflow_raw_or_mutate_the_environment() {
             path.display()
         );
     }
+}
+
+/// 54.5 D-14 (#286): no source in either crate mutates the process
+/// environment or takes an env lock. Under `cargo test` every test in a
+/// binary shares one process environment, so a mutation races every reader.
+#[test]
+fn no_source_in_either_crate_mutates_the_process_environment() {
+    // (1) Planted controls: real uses count, look-alikes and mentions in a
+    // literal or a comment do not.
+    let controls: [(&str, usize, usize); 9] = [
+        (concat!("std::env::", "set_", "var(\"A\", \"1\");"), 1, 0),
+        ("let a_set_variable = 1;", 0, 0),
+        (concat!("let _g = env_", "lock();"), 0, 1),
+        (concat!("let ENV_", "MUTEX_GUARD = 1;"), 0, 0),
+        (
+            concat!("// std::env::", "set_", "var(\"A\", \"1\");\n"),
+            0,
+            0,
+        ),
+        (concat!("let s = \"set_", "var\";"), 0, 0),
+        (concat!("let s = r#\"ENV_", "MUTEX\"#;"), 0, 0),
+        (concat!("/* env_", "lock() */"), 0, 0),
+        (
+            concat!("fn f<'a>(x: &'a str) { std::env::", "remove_", "var(x) }"),
+            1,
+            0,
+        ),
+    ];
+    for (planted, mutations, locks) in controls {
+        let code = code_without_literals(planted);
+        assert_eq!(
+            (env_mutations(&code), env_lock_uses(&code)),
+            (mutations, locks),
+            "planted control {planted:?} must count ({mutations}, {locks})"
+        );
+    }
+
+    // (2) Every `.rs` file under both crates' `src/` and `tests/`; each crate
+    // must yield files, so a moved root cannot pass vacuously.
+    let cli = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let core = cli.join("..").join("devflow-core");
+    let mut offenders = Vec::new();
+    for crate_dir in [cli, core.as_path()] {
+        let files: Vec<PathBuf> = ["src", "tests"]
+            .iter()
+            .flat_map(|sub| rs_files_under(&crate_dir.join(sub)))
+            .collect();
+        assert!(
+            !files.is_empty(),
+            "no .rs file under {}/src or tests",
+            crate_dir.display()
+        );
+        for path in files {
+            let code = code_without_literals(&read_source(&path));
+            let (mutations, locks) = (env_mutations(&code), env_lock_uses(&code));
+            if mutations + locks > 0 {
+                offenders.push(format!(
+                    "{}: {mutations} env mutation(s), {locks} env lock use(s)",
+                    path.display()
+                ));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these sources mutate the process environment or take an env lock; \
+         pass the value directly or set it on the child Command (54.5 D-13):\n{}",
+        offenders.join("\n")
+    );
 }
 
 #[test]
