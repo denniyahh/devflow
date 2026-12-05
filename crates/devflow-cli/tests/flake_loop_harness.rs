@@ -449,7 +449,11 @@ fn flake_loop_refuses_to_run_without_a_scratch_directory() {
         .output()
         .expect("spawn scripts/flake-loop.sh");
     assert_eq!(unset.status.code(), Some(2), "{}", describe(&unset));
-    assert!(stderr(&unset).contains("FLAKE_SCRATCH"), "{}", describe(&unset));
+    assert!(
+        stderr(&unset).contains("FLAKE_SCRATCH"),
+        "{}",
+        describe(&unset)
+    );
     let relative = stub
         .command("scripts/flake-loop.sh")
         .args(args)
@@ -479,7 +483,12 @@ fn flake_loop_refuses_to_run_without_a_wall_time_cap() {
             command.env("FLAKE_MAX_SECONDS", cap);
         }
         let out = command.output().expect("spawn scripts/flake-loop.sh");
-        assert_eq!(out.status.code(), Some(2), "cap {cap:?}: {}", describe(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "cap {cap:?}: {}",
+            describe(&out)
+        );
         assert!(
             stderr(&out).contains("FLAKE_MAX_SECONDS"),
             "cap {cap:?}: {}",
@@ -514,7 +523,11 @@ fn flake_loop_stops_at_its_wall_time_cap_and_leaves_no_process() {
 
 #[test]
 fn flake_loop_counts_its_setup_against_the_wall_time_cap() {
-    let stub = Stub::new(&loop_behavior(LONG_LOAD, "sleep 60; exit 0", &named_pass_run()));
+    let stub = Stub::new(&loop_behavior(
+        LONG_LOAD,
+        "sleep 60; exit 0",
+        &named_pass_run(),
+    ));
     let started = std::time::Instant::now();
     let (out, run_dir, _guard) = flake_loop(&stub, "3", &["nextest", "-p stub", NAMED, "5"]);
     let took = started.elapsed();
