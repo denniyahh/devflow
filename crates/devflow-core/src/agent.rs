@@ -899,13 +899,17 @@ mod tests {
 
     #[test]
     fn terminate_and_verify_escalates_to_kill_for_a_term_ignoring_child() {
+        use std::os::unix::process::CommandExt;
         // D-17's regression test: a child that installs an empty TERM
         // handler and then sleeps must still be cleared, via the SIGKILL
-        // escalation, within the bounded wait.
+        // escalation, within the bounded wait. It runs in a group of its
+        // own so the teardown reaches a `sleep` the shell forks rather than
+        // execs, which otherwise outlives the test holding its stderr.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg("trap '' TERM; echo ready; sleep 30")
             .stdout(std::process::Stdio::piped())
+            .process_group(0)
             .spawn()
             .expect("spawn TERM-ignoring child");
         let pid = child.id();
@@ -934,7 +938,16 @@ mod tests {
             "child must be verified dead after escalation, not merely assumed"
         );
 
+        let pgid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: `pgid` is the group this test created for its own fixture
+        // with `process_group(0)`, never 0, 1 or the test's own group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let _ = child.wait();
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(5),
+            "the fixture's process group to exit",
+            || crate::test_support::live_group_members(pid).is_empty(),
+        );
     }
 
     #[test]
