@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-03-PLAN.md
-last_updated: "2026-12-05T19:24:14.208Z"
+stopped_at: Completed 54.5-04-PLAN.md
+last_updated: "2026-12-05T19:39:58.631Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: 22c0dca3f3305c1d53efd068560896b554340d5f
+state_head: ad5a568dc438038d322a2cfdd75ad2aacd474fa0
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 170
+  completed_plans: 171
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 4 of 15
+Plan: 5 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1198,6 +1198,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: Notify runs only in a process that called gate_notify::arm(); main() arms the shipped binary, in-process tests are unarmed whatever the host exports (#372)
 - [Phase 54.5]: The gate runs cargo nextest with --retries 0 on the command line; cargo test runs only the doctests (D-07, D-08)
 - [Phase 54.5]: slow-timeout terminate-after is 5 (300 s): the profile rerun measured 81.4 s, and 3 x 81.4 s exceeds 240 s
+- [Phase 54.5]: Core env-reading tests use private seams; tests reaching the var through a pub fn (empty-env filter, git_flow_*) run as children with the var on the child Command
 
 ## Roadmap Evolution
 
@@ -1477,11 +1478,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P01 | 75 min | 2 tasks | 5 files |
 | Phase 54.5 P02 | 35min | 3 tasks | 6 files |
 | Phase 54.5 P03 | 67 min | 3 tasks | 10 files |
+| Phase 54.5 P04 | 14min | 3 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-05T19:24:10.264Z
-**Stopped at:** Completed 54.5-03-PLAN.md
+**Last session:** 2026-12-05T19:39:54.654Z
+**Stopped at:** Completed 54.5-04-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

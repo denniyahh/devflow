@@ -740,7 +740,7 @@ not, since nextest still runs tests in parallel. Fallback only if CI noise block
      count; a test that cannot be reproduced is closed with the loop count and conditions tried, not edited.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54
-**Plans:** 3/15 plans executed
+**Plans:** 4/15 plans executed
 
 Plans:
 **Wave 1**
@@ -751,7 +751,7 @@ Plans:
 - [x] 54.5-03-PLAN.md — #314: the gate runs pinned nextest 0.9.152 with retries 0 everywhere
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 54.5-04-PLAN.md — #286 core: env reads behind private seams, no core env mutation
+- [x] 54.5-04-PLAN.md — #286 core: env reads behind private seams, no core env mutation
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 54.5-05-PLAN.md — #314: leaky tests fixed, nextest leak check fails the gate
@@ -1077,7 +1077,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
-| 54.5. Test isolation and flaky tests | 3/15 | In Progress | - |
+| 54.5. Test isolation and flaky tests | 4/15 | In Progress | - |
 | 54.6. Auto-answer correctness and close-out tooling | 0/0 | Not started | - |
 | 54.7. Unattended dead ends | 0/0 | Not started | - |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
