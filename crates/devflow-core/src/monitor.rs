@@ -280,9 +280,24 @@ pub fn parse_idle_timeout_secs(raw: Option<String>) -> IdleTimeoutSetting {
 /// visible to the operator-doc parity gate (same rule as the single-variable
 /// wrapper above).
 pub fn idle_timeout_setting_for(agent: AgentKind) -> IdleTimeoutSetting {
+    idle_timeout_setting_from(
+        agent,
+        std::env::var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS").ok(),
+        std::env::var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS").ok(),
+    )
+}
+
+/// [`idle_timeout_setting_for`] over both agents' already-read raw values:
+/// picks the one `agent` uses, then resolves it, so tests pass values instead
+/// of mutating the process environment.
+fn idle_timeout_setting_from(
+    agent: AgentKind,
+    claude_raw: Option<String>,
+    antigravity_raw: Option<String>,
+) -> IdleTimeoutSetting {
     let raw = match agent {
-        AgentKind::Antigravity => std::env::var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS").ok(),
-        _ => std::env::var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS").ok(),
+        AgentKind::Antigravity => antigravity_raw,
+        _ => claude_raw,
     };
     let mut setting = parse_idle_timeout_secs(raw);
     let unchosen = matches!(
@@ -4373,89 +4388,93 @@ exit 0
     }
 
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS`, `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn idle_timeout_setting_for_is_agent_specific() {
-        use std::sync::Mutex;
-        static ENV_MUTEX: Mutex<()> = Mutex::new(());
-        let _lock = ENV_MUTEX.lock().unwrap();
+        let some = |value: &str| Some(value.to_owned());
+        let claude = |claude_raw, antigravity_raw| {
+            idle_timeout_setting_from(AgentKind::Claude, claude_raw, antigravity_raw).timeout
+        };
+        let antigravity = |claude_raw, antigravity_raw| {
+            idle_timeout_setting_from(AgentKind::Antigravity, claude_raw, antigravity_raw).timeout
+        };
 
         // Baseline: nothing set -> Claude gets its replay-derived short
         // budget, Antigravity its 900s single window (D-01, D-12).
-        unsafe {
-            std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
-            std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
-        }
-        let claude_default = idle_timeout_setting_for(AgentKind::Claude);
-        let antg_default = idle_timeout_setting_for(AgentKind::Antigravity);
         assert_eq!(
-            claude_default.timeout,
+            claude(None, None),
             Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
-            antg_default.timeout,
+            antigravity(None, None),
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
 
         // Claude's variable moves Claude, NOT Antigravity.
-        unsafe {
-            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "300");
-            std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
-        }
+        assert_eq!(claude(some("300"), None), Duration::from_secs(300));
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
-            Duration::from_secs(300)
-        );
-        assert_eq!(
-            idle_timeout_setting_for(AgentKind::Antigravity).timeout,
+            antigravity(some("300"), None),
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             "Claude's variable must not move Antigravity"
         );
 
         // Antigravity's variable moves Antigravity, NOT Claude.
-        unsafe {
-            std::env::set_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS", "240");
-            std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
-        }
+        assert_eq!(antigravity(None, some("240")), Duration::from_secs(240));
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Antigravity).timeout,
-            Duration::from_secs(240)
-        );
-        assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            claude(None, some("240")),
             Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS),
             "Antigravity's variable must not move Claude"
         );
 
         // An unparseable value falls back to each agent's own default.
-        unsafe {
-            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "60O");
-            std::env::set_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS", "60O");
-        }
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            claude(some("60O"), some("60O")),
             Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Antigravity).timeout,
+            antigravity(some("60O"), some("60O")),
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
         // A configured value at the floor holds.
-        unsafe {
-            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "120");
-        }
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            claude(some("120"), some("60O")),
             Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS)
         );
+    }
 
-        unsafe {
-            std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
-            std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
+    /// The public resolver reads each agent's own variable: run in a child
+    /// whose environment gives the two variables different values, so a swap
+    /// of the two literals or of the per-agent dispatch fails.
+    #[test]
+    fn idle_timeout_setting_for_reads_each_agents_own_variable() {
+        const NAME: &str =
+            "monitor::tests::idle_timeout_setting_for_reads_each_agents_own_variable";
+        if crate::test_support::in_child_test(NAME) {
+            assert_eq!(
+                idle_timeout_setting_for(AgentKind::Claude).timeout,
+                Duration::from_secs(333)
+            );
+            assert_eq!(
+                idle_timeout_setting_for(AgentKind::Antigravity).timeout,
+                Duration::from_secs(444)
+            );
+            return;
         }
+
+        let empty_path = tempfile::tempdir().unwrap();
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            empty_path.path(),
+            &[
+                (
+                    "DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS",
+                    std::ffi::OsStr::new("333"),
+                ),
+                (
+                    "DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS",
+                    std::ffi::OsStr::new("444"),
+                ),
+            ],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
     }
 
     /// codex-3: the REAL PipeOwning writer path, not just the pure helper —
