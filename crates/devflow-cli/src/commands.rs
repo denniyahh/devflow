@@ -14216,11 +14216,7 @@ mod tests {
     /// fixture is neither discovered nor touched.
     #[test]
     fn gate_sweep_ignores_a_live_stray() {
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("trap cleanup TERM INT; sleep 30")
-            .spawn()
-            .expect("spawn monitor-wrapper-shaped fixture");
+        let child = spawn_wrapper_shaped_fixture();
         let pid = child.id();
         let dir = tempfile::tempdir().unwrap();
 
@@ -14231,8 +14227,7 @@ mod tests {
             "gate_sweep must never signal anything discoverable only via the process table"
         );
 
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child);
     }
 
     /// Task 3 behavior: no open gate, no lock file, and no persisted state
