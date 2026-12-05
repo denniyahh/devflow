@@ -36,6 +36,45 @@ cd "$REPO_ROOT"
 
 TARGET="${1:-all}"
 
+# `exec <command> [args...]` runs that command instead of scripts/check.sh, for
+# the flake loops (54.5 D-16; scripts/flake-loop.sh, scripts/flake-campaign.sh).
+# Same image, mounts, CPU pin, lock and nextest install as the gate; the only
+# differences: `--init` so a reaper is PID 1; no `-t`, because a detached
+# campaign has no terminal and docker proxies a TERM to the container only
+# without one; `--name "$FLAKE_CONTAINER_NAME"` so a campaign can find, check
+# and stop the row's container by name; every exported FLAKE_* variable
+# forwarded; and an absolute existing FLAKE_SCRATCH bind-mounted at its own path
+# (and at its symlink-resolved path, when that differs).
+RUN_TTY=(-t)
+RUN_EXTRA=()
+RUN_CMD=(scripts/check.sh "$TARGET")
+case "$TARGET" in
+    exec)
+        shift
+        if [ "$#" -eq 0 ]; then
+            echo "error: exec needs a command: scripts/check-in-container.sh exec <command> [args...]" >&2
+            exit 2
+        fi
+        if ! [[ "${FLAKE_CONTAINER_NAME:-}" =~ ^devflow-flake-[A-Za-z0-9._-]+$ ]]; then
+            echo "error: exec needs FLAKE_CONTAINER_NAME matching ^devflow-flake-[A-Za-z0-9._-]+\$ (got '${FLAKE_CONTAINER_NAME:-}')" >&2
+            exit 2
+        fi
+        RUN_TTY=()
+        RUN_EXTRA=(--init --name "$FLAKE_CONTAINER_NAME")
+        for flake_var in $(compgen -e); do
+            case "$flake_var" in FLAKE_*) RUN_EXTRA+=(-e "$flake_var") ;; esac
+        done
+        if [[ "${FLAKE_SCRATCH:-}" = /* ]] && [ -d "$FLAKE_SCRATCH" ]; then
+            scratch_real="$(cd "$FLAKE_SCRATCH" && pwd -P)"
+            RUN_EXTRA+=(-v "$scratch_real:$scratch_real")
+            if [ "$scratch_real" != "$FLAKE_SCRATCH" ]; then
+                RUN_EXTRA+=(-v "$scratch_real:$FLAKE_SCRATCH")
+            fi
+        fi
+        RUN_CMD=("$@")
+        ;;
+esac
+
 # Single source of truth for the image tag: the devcontainer definition.
 # Tolerates the // comments devcontainer.json is allowed to contain.
 IMAGE="$(sed 's|//.*||' .devcontainer/devcontainer.json \
@@ -199,7 +238,7 @@ prune_orphaned_volumes || true
 # checksum-verified release into /ctarget/tools/bin first; /ctarget is the
 # persistent target volume, so later runs find it and skip the download. The
 # `bash -c ... exec "$@"` wrapper keeps the CPU pin on scripts/check.sh itself.
-exec "${DOCKER[@]}" run --rm -t \
+exec "${DOCKER[@]}" run --rm "${RUN_TTY[@]}" "${RUN_EXTRA[@]}" \
     "${GITDIR_MOUNT[@]}" \
     -v "$REPO_ROOT":/workspace \
     -v "$TARGET_VOLUME":/ctarget \
@@ -210,4 +249,4 @@ exec "${DOCKER[@]}" run --rm -t \
     -e DEVFLOW_E2E_POLL_BUDGET_SECS="${DEVFLOW_E2E_POLL_BUDGET_SECS:-30}" \
     "$IMAGE" \
     bash -c 'scripts/install-nextest.sh /ctarget/tools/bin && PATH="/ctarget/tools/bin:$PATH" exec "$@"' install-nextest \
-    "${CPU_PIN[@]}" scripts/check.sh "$TARGET"
+    "${CPU_PIN[@]}" "${RUN_CMD[@]}"

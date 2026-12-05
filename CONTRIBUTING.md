@@ -15,6 +15,13 @@ scripts/check.sh test        # the gate: cargo nextest run --workspace, then the
 The gate runs every test in its own process under cargo-nextest. Plain `cargo test` is still a
 valid local runner, but it is not the gate: it shares one process per test binary.
 
+Flaky tests are measured with `scripts/flake-loop.sh`, which repeats one named test a counted number of times under a
+pinned load and a wall-time cap and writes a one-line result, and `scripts/flake-campaign.sh`, which runs a queue of
+such loops detached, one at a time, each capped from its start, and gates on their results. A loop that must run in
+the pinned image goes through `scripts/check-in-container.sh exec <command> [args...]`: the gate's image, mounts, CPU
+pin, lock and nextest install, run in a container named by `FLAKE_CONTAINER_NAME` (`devflow-flake-…`), with every
+`FLAKE_*` variable forwarded and the `FLAKE_SCRATCH` directory mounted at its own path.
+
 ### Pre-push hook (optional, recommended)
 
 A tracked hook at [`scripts/hooks/pre-push`](scripts/hooks/pre-push) runs the

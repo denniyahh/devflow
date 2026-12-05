@@ -470,6 +470,13 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   exports 30, and `check-in-container.sh` passes `-e DEVFLOW_E2E_POLL_BUDGET_SECS` (a host value,
   else 30). Neither container sees `CI`, and it is not forwarded because insta changes its
   snapshot-update default under `CI`. `ci_parity_guards.rs` pins both.
+- [ ] **[PATTERN]** `check-in-container.sh exec <command> [args...]` (54.5 D-16) runs a command
+  instead of `scripts/check.sh` in the pinned image, for the flake loops (`scripts/flake-loop.sh`,
+  `scripts/flake-campaign.sh`): `--init`, no `-t` (docker proxies TERM to the container only
+  without a TTY), `--name "$FLAKE_CONTAINER_NAME"` (must match `^devflow-flake-`; refused with
+  exit 2 otherwise), every exported `FLAKE_*` forwarded, and an absolute `FLAKE_SCRATCH` mounted at
+  its own path. It relies on rootless docker: files the container's root writes into that mount are
+  owned by the host user, so the host can delete them. Every other target keeps the gate's run.
 
 ## 6. Claude Code / agent tooling — mostly [GLOBAL], currently unversioned
 
