@@ -1958,7 +1958,30 @@ pub fn fire_gate_notify_with_fallback_cancellable(
     cancel: &dyn Fn() -> bool,
 ) {
     let env = std::env::var_os(GATE_NOTIFY_CMD_ENV);
-    let Some(cmd) = resolve_gate_notify_cmd(env.as_deref(), fallback_cmd) else {
+    fire_gate_notify_from(
+        env.as_deref(),
+        phase,
+        stage,
+        context,
+        unexpected,
+        fallback_cmd,
+        cancel,
+    );
+}
+
+/// The body of [`fire_gate_notify_with_fallback_cancellable`] for an
+/// already-read `DEVFLOW_GATE_NOTIFY_CMD` value, so tests pass the value
+/// instead of mutating the process environment.
+fn fire_gate_notify_from(
+    env: Option<&std::ffi::OsStr>,
+    phase: PhaseId,
+    stage: Stage,
+    context: &str,
+    unexpected: bool,
+    fallback_cmd: Option<&str>,
+    cancel: &dyn Fn() -> bool,
+) {
+    let Some(cmd) = resolve_gate_notify_cmd(env, fallback_cmd) else {
         return;
     };
     run_notify_command_to(
@@ -2634,12 +2657,6 @@ fn unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// Serializes tests that mutate process-global env vars (`set_var`/
-    /// `remove_var` are process-wide and `cargo test` runs in parallel by
-    /// default) so they don't race each other.
-    static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
     /// Phase 53: a question gate publishes its spec under the `question` key,
     /// and the spec survives the answer and the claim, neither of which
@@ -4189,36 +4206,35 @@ mod tests {
         );
     }
 
-    /// This test mutates process-global env, so it acquires `ENV_MUTEX` to
-    /// avoid racing any other env-touching test in this module.
+    /// An unset `DEVFLOW_GATE_NOTIFY_CMD` with no fallback runs nothing.
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_GATE_NOTIFY_CMD` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn notify_hook_unset_is_noop() {
-        let _guard = ENV_MUTEX.lock().unwrap();
-        // SAFETY: serialized under ENV_MUTEX — no other thread in this
-        // process reads/writes DEVFLOW_GATE_NOTIFY_CMD concurrently.
-        unsafe {
-            std::env::remove_var("DEVFLOW_GATE_NOTIFY_CMD");
-        }
         // Must return normally without touching the filesystem or panicking.
-        fire_gate_notify(PhaseId::new(11), Stage::Validate, "ctx", false);
+        fire_gate_notify_from(
+            None,
+            PhaseId::new(11),
+            Stage::Validate,
+            "ctx",
+            false,
+            None,
+            &|| false,
+        );
     }
 
     #[test]
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn notify_hook_fallback_runs_when_env_unset() {
-        let _guard = ENV_MUTEX.lock().unwrap();
-        unsafe {
-            std::env::remove_var("DEVFLOW_GATE_NOTIFY_CMD");
-        }
         let dir = tempfile::tempdir().unwrap();
         let sentinel = dir.path().join("sentinel");
         let cmd = format!("touch {}", sentinel.display());
-        fire_gate_notify_with_fallback(PhaseId::new(11), Stage::Validate, "ctx", false, Some(&cmd));
+        fire_gate_notify_from(
+            None,
+            PhaseId::new(11),
+            Stage::Validate,
+            "ctx",
+            false,
+            Some(&cmd),
+            &|| false,
+        );
         assert!(sentinel.exists());
     }
 
