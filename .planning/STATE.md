@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-06-PLAN.md
-last_updated: "2026-12-05T21:03:32.343Z"
+stopped_at: Completed 54.5-15-PLAN.md
+last_updated: "2026-12-05T21:28:11.789Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: ed0d8d56e0b44a8ac7e707eb3fa6b1fd11940876
+state_head: ec1624348fc7330ac8b5d7d35b3d14616ce4d9e8
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 173
+  completed_plans: 174
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 7 of 15
+Plan: 8 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1205,6 +1205,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: 54.5-06: CLI test env values go on the child Command via extra_env; an empty DEVFLOW_BASE_BRANCH shields a child because env_value reads empty as unset
 - [Phase 54.5]: 54.5-06: ENV_MUTEX and env_lock() deleted (115 calls); GUARDED_ENV_MUTATION_CEILING is 0 via assert_eq!
 - [Phase 54.5]: 54.5-06: test_home_isolation.rs guards both crates' src and tests for set_var, remove_var, ENV_MUTEX and env_lock with comments and literals stripped
+- [Phase 54.5]: 54.5-15: flake-loop.sh stops setup, load and loop by session id (nextest puts each test in its own process group inside the session)
+- [Phase 54.5]: 54.5-15: #414 calibration L = 1.45 was measured beside the load's first compile (0 load iterations finished during the 3 runs), not beside the running suite
 
 ## Roadmap Evolution
 
@@ -1487,11 +1489,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P04 | 14min | 3 tasks | 3 files |
 | Phase 54.5 P05 | 65min | 2 tasks | 3 files |
 | Phase 54.5 P06 | 45 min | 2 tasks | 8 files |
+| Phase 54.5 P15 | 25 min | 2 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-05T21:03:27.454Z
-**Stopped at:** Completed 54.5-06-PLAN.md
+**Last session:** 2026-12-05T21:28:07.948Z
+**Stopped at:** Completed 54.5-15-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
