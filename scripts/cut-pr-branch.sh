@@ -93,25 +93,6 @@ elif [ "${#INCLUDES[@]}" -gt 0 ]; then
     exit 1
 fi
 
-# Infer PR branch name if not explicitly passed
-if [ -n "${1:-}" ]; then
-    PR_BRANCH="$1"
-elif [ -n "$PHASE" ]; then
-    PR_BRANCH="feature/phase-$PHASE-pr"
-else
-    # Strip workspace/ or personal/ prefix and optional handle
-    SLUG="${CURRENT_BRANCH#workspace/}"
-    SLUG="${SLUG#personal/}"
-    # Strip leading <handle>- if present
-    SLUG="${SLUG#*-}"
-    PR_BRANCH="feature/$SLUG"
-fi
-
-if [ "$PR_BRANCH" = "$CURRENT_BRANCH" ]; then
-    echo "error: PR branch name '$PR_BRANCH' matches current branch. Specify a distinct branch name." >&2
-    exit 1
-fi
-
 # Determine the base workspace branch the current branch forked from
 WORKSPACE_BASE="${3:-${WORKSPACE_BASE:-}}"
 if [ -z "$WORKSPACE_BASE" ]; then
@@ -122,6 +103,29 @@ if [ -z "$WORKSPACE_BASE" ]; then
 fi
 if [ -z "$WORKSPACE_BASE" ] || ! git show-ref --verify --quiet "refs/heads/$WORKSPACE_BASE"; then
     WORKSPACE_BASE="$CURRENT_BRANCH"
+fi
+
+# Infer PR branch name if not explicitly passed
+if [ -n "${1:-}" ]; then
+    PR_BRANCH="$1"
+elif [ -n "$PHASE" ]; then
+    PR_BRANCH="feature/phase-$PHASE-pr"
+else
+    SLUG="$CURRENT_BRANCH"
+    case "$CURRENT_BRANCH" in
+        workspace/*|personal/*)
+            SLUG="${CURRENT_BRANCH#*/}"
+            if [[ "$WORKSPACE_BASE" == workspace/* ]]; then
+                SLUG="${SLUG#"${WORKSPACE_BASE#workspace/}"-}"
+            fi
+            ;;
+    esac
+    PR_BRANCH="feature/$SLUG"
+fi
+
+if [ "$PR_BRANCH" = "$CURRENT_BRANCH" ]; then
+    echo "error: PR branch name '$PR_BRANCH' matches current branch. Specify a distinct branch name." >&2
+    exit 1
 fi
 
 echo "==> Validating working tree..."
