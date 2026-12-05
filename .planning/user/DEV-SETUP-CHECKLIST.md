@@ -207,8 +207,11 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   `cargo nextest run` without `--no-tests=fail`, with a positional or `--` filter, more than one
   `-E`/`--skip`, or a filter other than exactly `test(=path)`; `rg -c`/`--count`/`--count-matches`;
   and `-p devflow-cli`. A quote that never closes is refused as unparsable. **This makes
-  `cargo-nextest` (§8) a requirement for executing any plan**, though CI does not install it; a
-  missing nextest fails the gate loudly. Two awks are in use: gawk on the host and **mawk 1.3.4** in
+  `cargo-nextest` (§8) a requirement for executing any plan**. Since 54.5 (#314) nextest is also
+  the gate's test runner: `scripts/install-nextest.sh` installs the checksum-verified 0.9.152 in
+  every gate path (CI's `Test`, `Sequential 2-CPU check` and `Service tests` jobs, the devcontainer
+  runCmd, and the pre-push container gate), and a missing nextest fails `scripts/check.sh test`
+  with a message naming that installer. Two awks are in use: gawk on the host and **mawk 1.3.4** in
   the pinned devcontainer image, which runs this suite in CI. Keep the awk program to what both
   accept; on 2026-10-16 the suite ran under gawk and the same inputs were probed under mawk.
   `CLAUDE.md` § Repo Traps lists the rules for planners and the plan checker.
@@ -331,8 +334,10 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   published advisory can turn it red on a PR that changed nothing.
 - [ ] **[PROJECT]** `Service tests (host user manager)` (job `service`, last in `ci.yml`, Phase 52.2
   D-07b) runs `scripts/check.sh service` on the `ubuntu-24.04` hosted VM with **no `container:`**,
-  because the pinned image has no systemd user manager. It installs `cargo-nextest` 0.9.152 with
-  `cargo install --locked` (the version on the developer host when the job was written). A
+  because the pinned image has no systemd user manager. It installs the checksum-verified
+  `cargo-nextest` 0.9.152 with `scripts/install-nextest.sh`, the single pin site every gate path
+  runs (54.5 D-09); the gate runs nextest, and a missing nextest fails `scripts/check.sh test`
+  naming the installer. A
   negative-control step first runs the target with `XDG_RUNTIME_DIR` and
   `DBUS_SESSION_BUS_ADDRESS` unset and requires it to fail naming the manager; that is a **proxy**
   for an unreachable manager, not a removed one. One step then enables **user lingering**
