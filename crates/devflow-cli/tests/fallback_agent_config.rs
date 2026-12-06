@@ -319,6 +319,10 @@ fn config_key_equal_to_the_agent_refuses_start_and_names_the_key() {
         refused.contains("--fallback-agent <other>") && refused.contains("remove fallback_agent"),
         "the refusal says how to override the key\nstderr: {refused}"
     );
+    assert!(
+        !refused.contains("--fallback-agent claude"),
+        "config-key refusal must not cite --fallback-agent claude as the source\nstderr: {refused}"
+    );
 }
 
 /// A key naming no agent refuses `start` before any state is written, naming
@@ -426,4 +430,100 @@ fn a_nested_fresh_repo_does_not_read_an_outer_devflow_toml() {
         control_err.contains("fallback_agent") && control_err.contains("devflow.toml"),
         "control: expected outer devflow.toml refusal\nstderr: {control_err}"
     );
+}
+
+/// A missing fallback binary supplied via `--fallback-agent` names the flag
+/// prefix so the operator does not mistake it for the primary `--agent`.
+#[test]
+fn a_missing_fallback_binary_from_flag_names_the_fallback_flag() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5158);
+    init_repo(root, phase);
+    let fake = stub_dir(&[("claude", AGENT_STUB)]);
+
+    let output = dry_run(root, phase, &fake, &["--fallback-agent", "codex"]);
+    assert!(
+        !output.status.success(),
+        "missing fallback binary must refuse start\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains("--fallback-agent codex is not ready: agent binary `codex` not found"),
+        "missing fallback binary refusal must prefix the error with --fallback-agent codex\nstderr: {refused}"
+    );
+}
+
+/// A missing fallback binary supplied via `devflow.toml`'s `fallback_agent`
+/// names the config key and does not cite `--fallback-agent <name>` as the
+/// source of the refusal.
+#[test]
+fn a_missing_fallback_binary_from_config_names_the_config_key_not_the_flag() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5159);
+    init_repo(root, phase);
+    fs::write(root.join("devflow.toml"), "fallback_agent = \"codex\"\n").unwrap();
+    let fake = stub_dir(&[("claude", AGENT_STUB)]);
+
+    let output = dry_run(root, phase, &fake, &[]);
+    assert!(
+        !output.status.success(),
+        "missing config fallback binary must refuse start\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains(
+            "devflow.toml's fallback_agent (codex) is refused: codex is not ready: agent binary `codex` not found"
+        ),
+        "refusal must name the config key and prefix the missing-binary error\nstderr: {refused}"
+    );
+    assert!(
+        !refused.contains("--fallback-agent codex"),
+        "config-key refusal must not cite --fallback-agent codex as the source\nstderr: {refused}"
+    );
+}
+
+/// A driver-health (`health()`) refusal for a fallback supplied via
+/// `devflow.toml` names the config key rather than `--fallback-agent <name>`.
+/// Control: the same fixture with a ready `pi` stub passes `--dry-run`.
+#[test]
+fn a_not_ready_fallback_from_config_names_the_config_key_not_the_flag() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let phase = PhaseId::new(5160);
+    init_repo(root, phase);
+    fs::write(root.join("devflow.toml"), "fallback_agent = \"pi\"\n").unwrap();
+
+    let not_ready = stub_dir(&[
+        ("claude", AGENT_STUB),
+        ("pi", "printf '{\"status\":\"not_ready\"}\\n'"),
+    ]);
+    let output = dry_run(root, phase, &not_ready, &[]);
+    assert!(
+        !output.status.success(),
+        "not-ready config fallback must refuse start\nstdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let refused = stderr(&output);
+    assert!(
+        refused.contains("devflow.toml's fallback_agent (pi) is refused: pi is not ready:"),
+        "refusal must name the config key and readiness reason\nstderr: {refused}"
+    );
+    assert!(
+        !refused.contains("--fallback-agent pi"),
+        "config-key readiness refusal must not cite --fallback-agent pi\nstderr: {refused}"
+    );
+
+    let ready = stub_dir(&[
+        ("claude", AGENT_STUB),
+        ("pi", "printf '{\"status\":\"ready\"}\\n'"),
+    ]);
+    let control = dry_run(root, phase, &ready, &[]);
+    assert_success(&control, "control: ready pi config fallback passes dry run");
 }

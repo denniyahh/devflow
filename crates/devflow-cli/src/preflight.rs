@@ -939,23 +939,43 @@ fn unattended_config_condition(launch_root: &Path) -> ConditionState {
 ///
 /// Reads nothing from disk and writes nothing, so a caller can run it before any
 /// commit and a refusal leaves the run as it was.
-pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Result<(), CliError> {
+/// Validate `fallback` against `state`, returning the plain refusal reason
+/// without a CLI-flag or config-key prefix.
+fn validate_fallback_reason(state: &State, fallback: AgentKind) -> Result<(), String> {
     if fallback == state.agent {
-        return Err(CliError::Message(format!(
-            "--fallback-agent {fallback} is the run's own agent ({agent}); a fallback must be a \
-             different agent",
+        return Err(format!(
+            "is the run's own agent ({agent}); a fallback must be a different agent",
             agent = state.agent
-        )));
+        ));
     }
-    ensure_agent_binary(agent_program(fallback))?;
-    ensure_ask_registration(fallback)?;
+    ensure_agent_binary(agent_program(fallback)).map_err(|err| format!("is not ready: {err}"))?;
+    ensure_ask_registration(fallback).map_err(|err| format!("is not ready: {err}"))?;
     let mut candidate = state.clone();
     candidate.agent = fallback;
     agents::driver_for(fallback)
         .health(&candidate)
-        .map_err(|err| {
-            CliError::Message(format!("--fallback-agent {fallback} is not ready: {err}"))
-        })
+        .map_err(|err| format!("is not ready: {err}"))
+}
+
+pub(crate) fn validate_fallback_agent(state: &State, fallback: AgentKind) -> Result<(), CliError> {
+    validate_fallback_reason(state, fallback)
+        .map_err(|reason| CliError::Message(format!("--fallback-agent {fallback} {reason}")))
+}
+
+/// Validate a fallback supplied by `devflow.toml`'s `fallback_agent` key:
+/// applies the same checks as [`validate_fallback_agent`] while naming the
+/// config key rather than the `--fallback-agent` flag in the refusal reason.
+pub(crate) fn validate_fallback_agent_from_config(
+    state: &State,
+    fallback: AgentKind,
+) -> Result<(), CliError> {
+    validate_fallback_reason(state, fallback).map_err(|reason| {
+        CliError::Message(format!(
+            "devflow.toml's fallback_agent ({fallback}) is refused: {fallback} {reason}\npass \
+             --fallback-agent <other> to choose another fallback, or remove \
+             fallback_agent from devflow.toml"
+        ))
+    })
 }
 
 /// Print the line `start` and `resume` show when they arm a fallback (T-51-11): it
