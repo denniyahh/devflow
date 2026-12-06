@@ -2791,9 +2791,10 @@ pub(crate) enum PendingGate {
         /// The gate's id as its file records it.
         gate_id: String,
     },
-    /// A gate file exists and does not read, so no answer can be written to it.
+    /// The one read of the gate file found it and it does not parse, or the read
+    /// failed other than as not found, so no answer can be written to it.
     Unreadable,
-    /// The state records the gate and its file is not written yet.
+    /// The state records the gate and the one read of its file found none.
     NotWritten,
     /// No stage is known, so no gate file can be looked up.
     StageUnknown,
@@ -2815,23 +2816,26 @@ pub(crate) fn read_pending_gate(
     )
 }
 
-/// The pending gate at `path`, read with `read`.
+/// The pending gate at `path`, classified from the one read `read` makes of it (#414,
+/// D-20): no file is not written; a file that does not parse, or a read that fails any
+/// other way, is unreadable. The path is never looked at a second time, so a gate
+/// published after the read reads as not written, never as unreadable.
 fn pending_gate_from_read(
     path: &Path,
     stage: Stage,
     read: impl FnOnce(&Path) -> std::io::Result<String>,
 ) -> PendingGate {
-    match read(path)
-        .ok()
-        .and_then(|text| crate::pipeline_gate::parse_gate_file(&text))
-    {
-        Some(gate) => PendingGate::Read {
-            stage,
-            kind: gate.gate_kind,
-            gate_id: gate.gate_id,
+    match read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PendingGate::NotWritten,
+        Err(_) => PendingGate::Unreadable,
+        Ok(text) => match crate::pipeline_gate::parse_gate_file(&text) {
+            Some(gate) => PendingGate::Read {
+                stage,
+                kind: gate.gate_kind,
+                gate_id: gate.gate_id,
+            },
+            None => PendingGate::Unreadable,
         },
-        None if path.exists() => PendingGate::Unreadable,
-        None => PendingGate::NotWritten,
     }
 }
 
