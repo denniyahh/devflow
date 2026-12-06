@@ -5295,6 +5295,52 @@ exit 0
     #[cfg(target_os = "linux")]
     const R_F_VALUE: &str = "1";
 
+    /// A shell line that writes the output of `value_cmd` to the file the
+    /// shell word `target` names. The parent polls an agent's file by its
+    /// existence, so the file must hold its whole content once it exists
+    /// (#383).
+    #[cfg(target_os = "linux")]
+    fn published_by(value_cmd: &str, target: &str) -> String {
+        format!("{value_cmd} > {target}")
+    }
+
+    /// #383: a reader that sees a file [`published_by`] wrote sees all of
+    /// it. The writer is held between opening its output and writing it,
+    /// and the read happens inside that hold.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_file_is_whole_once_it_exists() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let (target, go) = (dir.path().join("pid"), dir.path().join("go"));
+        let staged = std::path::PathBuf::from(format!("{}.tmp", target.display()));
+        let held_value = format!(
+            "{{ while [ ! -e '{}' ]; do sleep 0.05; done; echo 7; }}",
+            go.display()
+        );
+        let script = published_by(&held_value, &format!("'{}'", target.display()));
+        let mut writer = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .spawn()
+            .expect("spawn the writer");
+        let opened = stage_wait_until(Duration::from_secs(30), || {
+            target.exists() || staged.exists()
+        });
+        let seen_while_held = std::fs::read_to_string(&target).ok();
+        std::fs::write(&go, "").expect("release the writer");
+        let status = writer.wait().expect("reap the writer");
+        assert!(opened, "the writer never opened its output: {script}");
+        assert!(status.success(), "the writer failed ({status}): {script}");
+        assert_eq!(
+            seen_while_held, None,
+            "a reader saw the file before its writer finished"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("the published file"),
+            "7\n"
+        );
+    }
+
     /// V-08 (R-11): the spike's responsibilities under both shapes, with a
     /// fake `codex` under capture and a fake `antigravity` under stream.
     /// R-J and R-L (the socket sweep and the socket modes) went with the
@@ -5320,8 +5366,8 @@ exit 0
             let program = fixture.agent(
                 &shape.adapter().to_string(),
                 &format!(
-                    "{preamble}sh -c 'printf %s \"${R_F_VARIABLE}\" > \"$1\"; exec sleep 60' sh '{env_out}' </dev/null >/dev/null 2>&1 &\n\
-                     echo $! > '{gc_pid}'\n\
+                    "{preamble}sh -c '{env_write}; exec sleep 60' sh '{env_out}' </dev/null >/dev/null 2>&1 &\n\
+                     {pid_write}\n\
                      printf '%s\\n' '{result}'\n\
                      echo '{STAGE_STDERR_LINE}' >&2\n\
                      while [ ! -e '{go}' ]; do sleep 0.05; done\n\
@@ -5329,7 +5375,9 @@ exit 0
                      exit 7",
                     preamble = shape.preamble(),
                     result = shape.result_line(),
+                    env_write = published_by(&format!("printf %s \"${R_F_VARIABLE}\""), "\"$1\""),
                     env_out = env_out.display(),
+                    pid_write = published_by("echo $!", &format!("'{}'", gc_pid.display())),
                     gc_pid = gc_pid.display(),
                     go = go.display(),
                 ),
