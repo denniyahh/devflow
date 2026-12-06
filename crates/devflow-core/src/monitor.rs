@@ -5298,10 +5298,10 @@ exit 0
     /// A shell line that writes the output of `value_cmd` to the file the
     /// shell word `target` names. The parent polls an agent's file by its
     /// existence, so the file must hold its whole content once it exists
-    /// (#383).
+    /// (#383): the line writes a `.tmp` beside it and renames it into place.
     #[cfg(target_os = "linux")]
     fn published_by(value_cmd: &str, target: &str) -> String {
-        format!("{value_cmd} > {target}")
+        format!("{value_cmd} > {target}.tmp && mv {target}.tmp {target}")
     }
 
     /// #383: a reader that sees a file [`published_by`] wrote sees all of
