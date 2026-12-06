@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-09-PLAN.md
-last_updated: "2026-12-06T08:43:02.273Z"
+stopped_at: Completed 54.5-10-PLAN.md
+last_updated: "2026-12-06T08:52:09.945Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: df6d5a108a78dfed5c3547c759d2f9964a7018cb
+state_head: f23f2c7864cc7eaf314ad8846e2281f46293c561
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 178
+  completed_plans: 179
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 12 of 15
+Plan: 13 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1214,6 +1214,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: Before-fix campaign: #333 (recipe, 1/40) and #422 (host, 1/50) reproduced; #414 #408 #383 #354 #310 #265 0 named failures; sibling failures recorded, not counted
 - [Phase 54.5]: #414 fixed per D-17a (visible race) though before-fix loops showed 0 of 50 host and image; pending gate classified from one read
 - [Phase 54.5]: #422: ask watch waits (bounded by REPLY_WAIT) for the first question_asked event; NO_REPLY_WATCH stays 2 s
+- [Phase 54.5]: 54.5-10: #333 was a test race only (stop tests released the hold before the dispatcher set the token); the pre-launch check honours a set token, no product change
 
 ## Roadmap Evolution
 
@@ -1501,11 +1502,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P13 | 15 min | 2 tasks | 1 files |
 | Phase 54.5 P08 | 5 min | 2 tasks | 3 files |
 | Phase 54.5 P09 | 3 min | 2 tasks | 2 files |
+| Phase 54.5 P10 | 7 min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-06T08:42:58.514Z
-**Stopped at:** Completed 54.5-09-PLAN.md
+**Last session:** 2026-12-06T08:52:06.104Z
+**Stopped at:** Completed 54.5-10-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
