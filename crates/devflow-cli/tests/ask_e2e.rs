@@ -576,18 +576,75 @@ fn option_of(reply: &Value) -> &str {
 /// Watch for `NO_REPLY_WATCH` that the stage's gate stays `first` and only one
 /// question has been asked.
 fn assert_only_the_first_gate_stays(fixture: &AskFixture, first: &str) {
+    watch_only_the_first_gate(
+        first,
+        NO_REPLY_WATCH,
+        || open_gate_id(fixture),
+        || fixture.events_named("question_asked").len(),
+    );
+}
+
+/// Watch for `window` that `open_gate` stays `first` and `asked` (the count of
+/// `question_asked` events) stays 1.
+fn watch_only_the_first_gate(
+    first: &str,
+    window: Duration,
+    mut open_gate: impl FnMut() -> Option<String>,
+    mut asked: impl FnMut() -> usize,
+) {
     let started = Instant::now();
-    while started.elapsed() < NO_REPLY_WATCH {
-        let open = open_gate_id(fixture);
+    while started.elapsed() < window {
+        let open = open_gate();
         assert_eq!(
             open.as_deref(),
             Some(first),
             "second gate opened early: the stage's gate is now {open:?}"
         );
-        let asked = fixture.events_named("question_asked").len();
+        let asked = asked();
         assert_eq!(asked, 1, "two gates open: {asked} question_asked events");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A short watch window, so the watch's own tests run fast.
+const TEST_WATCH: Duration = Duration::from_millis(300);
+
+/// The first gate id the watch's own tests use.
+const FIRST_GATE: &str = "gate-first";
+
+/// The number of observations before the fake `question_asked` event lands.
+const LATE_EVENT_AFTER: usize = 3;
+
+#[test]
+fn the_watch_waits_for_the_first_question_asked_event() {
+    let observed = std::cell::Cell::new(0_usize);
+    watch_only_the_first_gate(
+        FIRST_GATE,
+        TEST_WATCH,
+        || Some(FIRST_GATE.to_owned()),
+        || {
+            let seen = observed.get();
+            observed.set(seen + 1);
+            usize::from(seen >= LATE_EVENT_AFTER)
+        },
+    );
+}
+
+#[test]
+#[should_panic(expected = "two gates open")]
+fn the_watch_still_fails_when_two_questions_are_asked() {
+    watch_only_the_first_gate(FIRST_GATE, TEST_WATCH, || Some(FIRST_GATE.to_owned()), || 2);
+}
+
+#[test]
+#[should_panic(expected = "second gate opened early")]
+fn the_watch_still_fails_when_a_second_gate_opens() {
+    watch_only_the_first_gate(
+        FIRST_GATE,
+        TEST_WATCH,
+        || Some("gate-second".to_owned()),
+        || 1,
+    );
 }
 
 /// Wait for a gate other than `previous` to open, and return its id.
