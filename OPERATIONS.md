@@ -721,9 +721,10 @@ A rate-limited stage gets one of two answers.
   at `devflow start`) and the rate limit hit the Code stage. The supervisor
   hands the run to the fallback and relaunches Code in the same worktree, on the
   same branch, with the tree as it is: nothing is reset, stashed or cleaned. The
-  hop happens once per run, because it marks the fallback used in
-  `state-NN.json`; `devflow resume --phase N --fallback-agent <agent>` re-arms it
-  on a run that is not live. A hop does not count toward the infra ceiling.
+  hop marks the fallback used in `state-NN.json`. After that, a stopped run can
+  take another hop once you re-arm its fallback with
+  `devflow resume --phase N --fallback-agent <agent>`. A hop does not count
+  toward the infra ceiling.
 - **Rate-limit gate.** Otherwise the run waits at the stage's never-silent
   gate: no fallback configured, the fallback already used, a rate limit at any
   stage but Code, or a handoff refused before it happened. The full preflight
