@@ -1209,6 +1209,13 @@ thread_local! {
 /// `<path>` exists, so a test can land a stop, a signal or a kill in a chosen
 /// window. A launch made outside an advance (the test's own first launch)
 /// never holds. Compiled out of non-test builds, together with every call.
+///
+/// Stop handshake (54.5-10, #333): a release whose content is `stop` returns
+/// only once this thread's stop token reads set, and then writes
+/// `<path>.stop-seen`. The signal dispatcher sets the token asynchronously
+/// after a SIGTERM, so a plain release can outrun it and let the held runner
+/// pass a stop check before the stop lands. On timeout nothing is written, so
+/// the test fails naming the handshake. Any other content releases at once.
 #[cfg(test)]
 pub(crate) fn test_hold(point: &str) {
     if with_stop_token(|_| ()).is_none() {
@@ -1228,6 +1235,15 @@ pub(crate) fn test_hold(point: &str) {
     let deadline = std::time::Instant::now() + TEST_HOLD_WAIT;
     while !release.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if std::fs::read_to_string(release).is_ok_and(|content| content == "stop") {
+        let stop_set = || with_stop_token(StopToken::stop_requested) == Some(true);
+        while !stop_set() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if stop_set() {
+            let _ = std::fs::write(format!("{path}.stop-seen"), "");
+        }
     }
 }
 
