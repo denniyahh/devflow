@@ -1195,6 +1195,14 @@ fn await_bound_answer(
 #[cfg(test)]
 const TEST_HOLD_WAIT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
+thread_local! {
+    /// The stages [`run_one_stage`] has begun on this runner thread, so the
+    /// `after_stop_check` hold skips the runner's first stage (run with the stop
+    /// token already engaged) and holds only before a later one.
+    static RUNNER_STAGES_BEGUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Test-only hold point (50-13): inside a supervisor's own advance (a stop
 /// token engaged), when `DEVFLOW_TEST_HOLD` is `<point>:<path>` for this
 /// `point`, write `<path>.held` and wait (bounded by [`TEST_HOLD_WAIT`]) until
@@ -1524,9 +1532,16 @@ fn run_one_stage(
     if token.stop_requested() {
         return Ok(Ok(None));
     }
+    // After the pre-launch check, before a stage after the runner's first begins.
+    #[cfg(test)]
+    if RUNNER_STAGES_BEGUN.with(std::cell::Cell::get) >= 1 {
+        test_hold("after_stop_check");
+    }
     if let Err(err) = begin_runner_stage(&launch) {
         return Ok(Err(err));
     }
+    #[cfg(test)]
+    RUNNER_STAGES_BEGUN.with(|begun| begun.set(begun.get() + 1));
     let stage = launch.state.stage;
     let agent = launch.state.agent;
     let relaunch = launch.relaunch.clone();
@@ -12615,15 +12630,17 @@ mod tests {
     /// The parent half of a runner stop-ordering test: run `name` in a hermetic child
     /// whose `claude` prints `marker`, with GSD answering `gsd` and `DEVFLOW_TEST_HOLD` at
     /// `hold`. With `approve`, approve the Validate gate once it opens. Once the hold is
-    /// reached, SIGTERM the child (the runner) and release it; return the hold dir and
-    /// the child's repo root once the child passed.
+    /// reached, SIGTERM the child (the runner) and release it; return the hold dir, the
+    /// child's repo root once the child passed, and `phase`'s `stage_launched` count
+    /// read when the hold was reached (before the SIGTERM).
     fn run_runner_stop_child(
         name: &str,
+        phase: PhaseId,
         hold: &str,
         marker: &str,
         gsd: &[devflow_core::gsd_reader::GsdStatus],
         approve: Option<PhaseId>,
-    ) -> (tempfile::TempDir, PathBuf) {
+    ) -> (tempfile::TempDir, PathBuf, usize) {
         let path_dir = runner_claude_dir(marker);
         let hold_dir = tempfile::Builder::new()
             .prefix("dfh")
@@ -12668,6 +12685,7 @@ mod tests {
         if !poll_until(TEST_HOLD_WAIT, || held.exists()) {
             fail(&mut child, format!("the hold was never reached: {hold}"));
         }
+        let launched_at_hold = stage_launched_count(&root, phase);
         let pid = libc::pid_t::try_from(child.id()).expect("a pid_t");
         // SAFETY: a plain kill(2) on the child this test spawned and has not reaped.
         assert_eq!(
@@ -12688,7 +12706,7 @@ mod tests {
             .wait_with_output()
             .expect("collect the child's output");
         devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
-        (hold_dir, root)
+        (hold_dir, root, launched_at_hold)
     }
 
     /// A killed child's output, for a failure message.
@@ -12728,8 +12746,9 @@ mod tests {
             return;
         }
         use devflow_core::gsd_reader::GsdStatus;
-        let (_hold, root) = run_runner_stop_child(
+        let (_hold, root, _) = run_runner_stop_child(
             NAME,
+            phase,
             "after_commit",
             RUNNER_PASS_MARKER,
             &[GsdStatus::Passed, GsdStatus::GapsFound],
@@ -12768,8 +12787,9 @@ mod tests {
             return;
         }
         use devflow_core::gsd_reader::GsdStatus;
-        let (_hold, root) = run_runner_stop_child(
+        let (_hold, root, _) = run_runner_stop_child(
             NAME,
+            phase,
             "after_commit",
             RUNNER_PASS_MARKER,
             &[GsdStatus::Passed, GsdStatus::Passed],
@@ -12809,8 +12829,9 @@ mod tests {
             run_runner_in_stop_child(phase, Stage::Plan, STOPPED_EXIT_CODE, "stop not recorded");
             return;
         }
-        let (_hold, root) = run_runner_stop_child(
+        let (_hold, root, _) = run_runner_stop_child(
             NAME,
+            phase,
             "before_runner_stage",
             SUCCESS_MARKER,
             &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
