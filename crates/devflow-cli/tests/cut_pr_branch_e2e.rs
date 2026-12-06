@@ -1,4 +1,4 @@
-//! Behavioural tests for `scripts/cut-pr-branch.sh` in phase mode.
+//! Behavioural tests for `scripts/cut-pr-branch.sh`.
 //!
 //! Each test builds a scratch repository with a bare `origin`, a pushed
 //! `develop` and a `feature/phase-52.1` branch, then runs this checkout's real
@@ -816,6 +816,55 @@ fn without_a_phase_every_commit_is_replayed_minus_its_forbidden_paths() {
             .collect::<Vec<_>>(),
         ["base.txt", "src/a.txt", "src/b.txt"],
         "the PR branch must hold the code files and no forbidden path: {}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn an_inferred_pr_branch_preserves_a_hyphenated_slug() {
+    let fixture = Fixture::new();
+    fixture.git(&["branch", "workspace/alex-smith"]);
+    fixture.git(&["checkout", "-qb", "personal/add-cache-flag"]);
+    fixture.commit("feat: cache flag", &["src/cache.txt"]);
+
+    let out = fixture.script(&[]).output().expect("run cut-pr-branch.sh");
+
+    assert!(
+        out.status.success(),
+        "the cut must pass: {}",
+        describe(&out)
+    );
+    assert!(
+        local_branches(&fixture)
+            .lines()
+            .any(|branch| branch == "refs/heads/feature/add-cache-flag"),
+        "the inferred branch must preserve the full slug: {}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn an_inferred_pr_branch_strips_the_resolved_workspace_handle() {
+    let fixture = Fixture::new();
+    fixture.git(&["branch", "workspace/alex-smith"]);
+    fixture.git(&["checkout", "-qb", "workspace/alex-smith-fix-cache"]);
+    fixture.commit("fix: cache", &["src/cache.txt"]);
+
+    let out = fixture
+        .script(&["", "develop", "workspace/alex-smith"])
+        .output()
+        .expect("run cut-pr-branch.sh");
+
+    assert!(
+        out.status.success(),
+        "the cut must pass: {}",
+        describe(&out)
+    );
+    assert!(
+        local_branches(&fixture)
+            .lines()
+            .any(|branch| branch == "refs/heads/feature/fix-cache"),
+        "the inferred branch must strip the full handle: {}",
         describe(&out)
     );
 }
