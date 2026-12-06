@@ -3,3 +3,7 @@ host	devflow	nextest	-p devflow --test failover_e2e	-	rejecting_the_failed_canar
 image	devflow	nextest	-p devflow --test failover_e2e	-	rejecting_the_failed_canary_gate_stops_the_run_and_names_the_way_on	50	-	645	1935
 host	devflow	nextest	-p devflow --test ask_e2e	-	a_second_call_waits_for_the_first_question_to_close	50	-	779	2337
 image	devflow	nextest	-p devflow --test ask_e2e	-	a_second_call_waits_for_the_first_question_to_close	50	-	1081	3243
+host	devflow	nextest	-p devflow --bin devflow	-	pipeline_launch::tests::a_stop_after_gate_approval_is_recorded_as_stopped	50	-	357	1071
+host	devflow	nextest	-p devflow --bin devflow	-	pipeline_launch::tests::a_stop_during_the_next_stage_launch_is_recorded_as_stopped	50	-	298	900
+host	devflow	nextest	-p devflow --bin devflow	--test-threads 16	pipeline_launch::tests::a_stop_after_gate_approval_is_recorded_as_stopped	40	test(=commands::tests::status_and_doctor_name_a_held_state_write_lock) | test(/^pipeline_launch::tests::/)	747	2241
+host	devflow	nextest	-p devflow --bin devflow	--test-threads 16	pipeline_launch::tests::a_stop_during_the_next_stage_launch_is_recorded_as_stopped	40	test(=commands::tests::status_and_doctor_name_a_held_state_write_lock) | test(/^pipeline_launch::tests::/)	752	2256
