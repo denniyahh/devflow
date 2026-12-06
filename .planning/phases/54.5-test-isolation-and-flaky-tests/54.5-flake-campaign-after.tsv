@@ -1,3 +1,5 @@
 where	package	mode	target	runner_args	name	count	filterset	estimate_s	cap_s
 host	devflow	nextest	-p devflow --test failover_e2e	-	rejecting_the_failed_canary_gate_stops_the_run_and_names_the_way_on	50	-	335	1005
 image	devflow	nextest	-p devflow --test failover_e2e	-	rejecting_the_failed_canary_gate_stops_the_run_and_names_the_way_on	50	-	345	1035
+host	devflow	nextest	-p devflow --test ask_e2e	-	a_second_call_waits_for_the_first_question_to_close	50	-	779	2337
+image	devflow	nextest	-p devflow --test ask_e2e	-	a_second_call_waits_for_the_first_question_to_close	50	-	1081	3243
