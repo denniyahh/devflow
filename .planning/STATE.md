@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-13-PLAN.md
-last_updated: "2026-12-06T08:32:31.659Z"
+stopped_at: Completed 54.5-08-PLAN.md
+last_updated: "2026-12-06T08:39:04.071Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: a823d3ee4b2e0e08ebf67de0ff8af9a11091ec2f
+state_head: 1105fbefb8ab99e8e20ca37759a9f9d31171706a
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 176
+  completed_plans: 177
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 10 of 15
+Plan: 11 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1212,6 +1212,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: 54.5-07: flake-loop.sh ignores INT/TERM once cleanup starts, because timeout(1) signals the child twice
 - [Phase 54.5]: 54.5-07: campaign worst case counts timeout's 30 s kill margin per row: R = 324498 s
 - [Phase 54.5]: Before-fix campaign: #333 (recipe, 1/40) and #422 (host, 1/50) reproduced; #414 #408 #383 #354 #310 #265 0 named failures; sibling failures recorded, not counted
+- [Phase 54.5]: #414 fixed per D-17a (visible race) though before-fix loops showed 0 of 50 host and image; pending gate classified from one read
 
 ## Roadmap Evolution
 
@@ -1497,11 +1498,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P15 | 25 min | 2 tasks | 4 files |
 | Phase 54.5 P07 | 39 min | 3 tasks | 9 files |
 | Phase 54.5 P13 | 15 min | 2 tasks | 1 files |
+| Phase 54.5 P08 | 5 min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-06T08:32:26.485Z
-**Stopped at:** Completed 54.5-13-PLAN.md
+**Last session:** 2026-12-06T08:39:00.310Z
+**Stopped at:** Completed 54.5-08-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
