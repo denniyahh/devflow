@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.5"
-current_phase_name: Test isolation and flaky tests
+current_phase: "54.6"
+current_phase_name: Auto-answer correctness and close-out tooling
 status: planning
-stopped_at: Phase 54.5 context gathered
-last_updated: "2026-12-05T13:12:23.347Z"
-last_activity: 2026-12-04
-last_activity_desc: Phase 54.4 complete, transitioned to Phase 55
-state_head: 25e72ea94c02a98f439824d45c778fc455da8018
+stopped_at: Phase 54.5 complete, ready to plan Phase 54.6
+last_updated: "2026-12-06T13:59:01.087Z"
+last_activity: 2026-12-06
+last_activity_desc: Phase 54.5 complete, transitioned to Phase 54.6
+state_head: a859a561fd7bbc7a709afd92e31340d6865dc02d
 progress:
   total_phases: 17
   completed_phases: 1
-  total_plans: 167
-  completed_plans: 167
+  total_plans: 182
+  completed_plans: 182
   percent: 6
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.4 — Continual Jev calibration
+**Current focus:** Phase 54.5 — Test isolation and flaky tests
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.5 — Test isolation and flaky tests
+Phase: 54.6 — Auto-answer correctness and close-out tooling
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-04 — Phase 54.4 complete, transitioned to Phase 55
+Last activity: 2026-12-06 — Phase 54.5 complete, transitioned to Phase 54.6
 
 
 ## Recently Shipped
@@ -692,6 +692,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
     `deferred-items.md` records it RESOLVED by the child-process migration (46-06, 46-07), and
     `46-VERIFICATION.md` re-ran the failing test 4/4 green under a real `taskset -c 0,1`. The stale
     bullet was still making `smart-entry` report `situation: blocked`.
+- 54.5 plan 13: question deadline D=259200 s < required R=324498 s for the before-fix campaign; operator must stop the run, export DEVFLOW_GATE_TIMEOUT_SECS=324498, then devflow resume --phase 54.5
 
 ### Quick Tasks Completed
 
@@ -1193,6 +1194,31 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.4]: A damaged calibration history (any unreadable line) clears the free keys, shows as history unreadable in status, and stops approve (WR-01)
 - [Phase 54.4]: approve exits non-zero with 'was recorded, but ... is not in force' when the calibration epoch changed during the append (DR-10)
 - [Phase 54.5]: Interim bug phases 54.5-54.8 run before 55/56 (operator 2026-12-05): 54.5 test isolation + flakes first (#314 before any flake fix), 54.6 auto-answer + close-out tooling, 54.7 unattended dead ends, 54.8 stop/state integrity.
+- [Phase 54.5]: Push CI runs only for main and develop; PRs to them unchanged (D-01, #263)
+- [Phase 54.5]: Both rulesets require five contexts (gh api 2026-12-05); Service tests (host user manager) is required, not advisory
+- [Phase 54.5]: Notify runs only in a process that called gate_notify::arm(); main() arms the shipped binary, in-process tests are unarmed whatever the host exports (#372)
+- [Phase 54.5]: The gate runs cargo nextest with --retries 0 on the command line; cargo test runs only the doctests (D-07, D-08)
+- [Phase 54.5]: slow-timeout terminate-after is 5 (300 s): the profile rerun measured 81.4 s, and 3 x 81.4 s exceeds 240 s
+- [Phase 54.5]: Core env-reading tests use private seams; tests reaching the var through a pub fn (empty-env filter, git_flow_*) run as children with the var on the child Command
+- [Phase 54.5]: 54.5-05: four tests leaked a forked sleep holding the test's stdio (two found only in the pinned container); each fixture now runs in its own process group and is killed and reaped as a group
+- [Phase 54.5]: 54.5-05: nextest leak-timeout 1s result fail is on in [profile.default]; it does not see fake-systemd-run runners (detached stdio), and no recorded-PID runner leak check is claimed
+- [Phase 54.5]: 54.5-05: D-15 fallback not triggered; the container gate stood in for CI and passed at the plan head
+- [Phase 54.5]: 54.5-06: CLI test env values go on the child Command via extra_env; an empty DEVFLOW_BASE_BRANCH shields a child because env_value reads empty as unset
+- [Phase 54.5]: 54.5-06: ENV_MUTEX and env_lock() deleted (115 calls); GUARDED_ENV_MUTATION_CEILING is 0 via assert_eq!
+- [Phase 54.5]: 54.5-06: test_home_isolation.rs guards both crates' src and tests for set_var, remove_var, ENV_MUTEX and env_lock with comments and literals stripped
+- [Phase 54.5]: 54.5-15: flake-loop.sh stops setup, load and loop by session id (nextest puts each test in its own process group inside the session)
+- [Phase 54.5]: 54.5-15: #414 calibration L = 1.45 was measured beside the load's first compile (0 load iterations finished during the 3 runs), not beside the running suite
+- [Phase 54.5]: 54.5-07: L = 1.45 kept for campaign estimates; re-measured beside the running suite at 1.40 (compile phase about 1.9)
+- [Phase 54.5]: 54.5-07: flake-loop.sh ignores INT/TERM once cleanup starts, because timeout(1) signals the child twice
+- [Phase 54.5]: 54.5-07: campaign worst case counts timeout's 30 s kill margin per row: R = 324498 s
+- [Phase 54.5]: Before-fix campaign: #333 (recipe, 1/40) and #422 (host, 1/50) reproduced; #414 #408 #383 #354 #310 #265 0 named failures; sibling failures recorded, not counted
+- [Phase 54.5]: #414 fixed per D-17a (visible race) though before-fix loops showed 0 of 50 host and image; pending gate classified from one read
+- [Phase 54.5]: #422: ask watch waits (bounded by REPLY_WAIT) for the first question_asked event; NO_REPLY_WATCH stays 2 s
+- [Phase 54.5]: 54.5-10: #333 was a test race only (stop tests released the hold before the dispatcher set the token); the pre-launch check honours a set token, no product change
+- [Phase 54.5]: 54.5-11: D-17a read as an ordering no wait or bound covers; 1 s bounds that are a test's subject (#408) are D-18 margins, edited only when reproduced
+- [Phase 54.5]: 54.5-11: #383 fixed per D-17a in the test only (agent files published by rename); 5 s launch window unchanged
+- [Phase 54.5]: 54.5-12: #354, #310, #265 not reproduced, not edited; after-fix queue closed at 9 entries (5164 s est, 15888 s caps), D 1209600 >= R 275088
+- [Phase 54.5]: 54.5-14: every fix held its after-fix loop at 0 named failures (9 of 9 entries); closing comments for 12 issues prepared, none posted
 
 ## Roadmap Evolution
 
@@ -1469,12 +1495,27 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.4 P17 | 38min | 3 tasks | 3 files |
 | Phase 54.4 P18 | 28min | 3 tasks | 4 files |
 | Phase 54.4 P19 | 31min | 3 tasks | 4 files |
+| Phase 54.5 P01 | 75 min | 2 tasks | 5 files |
+| Phase 54.5 P02 | 35min | 3 tasks | 6 files |
+| Phase 54.5 P03 | 67 min | 3 tasks | 10 files |
+| Phase 54.5 P04 | 14min | 3 tasks | 3 files |
+| Phase 54.5 P05 | 65min | 2 tasks | 3 files |
+| Phase 54.5 P06 | 45 min | 2 tasks | 8 files |
+| Phase 54.5 P15 | 25 min | 2 tasks | 4 files |
+| Phase 54.5 P07 | 39 min | 3 tasks | 9 files |
+| Phase 54.5 P13 | 15 min | 2 tasks | 1 files |
+| Phase 54.5 P08 | 5 min | 2 tasks | 3 files |
+| Phase 54.5 P09 | 3 min | 2 tasks | 2 files |
+| Phase 54.5 P10 | 7 min | 2 tasks | 2 files |
+| Phase 54.5 P11 | 25min | 3 tasks | 3 files |
+| Phase 54.5 P12 | 30 min | 2 tasks | 2 files |
+| Phase 54.5 P14 | 30 min | 3 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-05T13:12:19.549Z
-**Stopped at:** Phase 54.5 context gathered
-**Resume file:** /var/home/denniyahh/Github/devflow/.planning/phases/54.5-test-isolation-and-flaky-tests/54.5-CONTEXT.md
+**Last session:** 2026-12-06T11:01:39.152Z
+**Stopped at:** Phase 54.5 complete, ready to plan Phase 54.6
+**Resume file:** None
 
 ## Operator Next Steps
 

@@ -2797,9 +2797,10 @@ pub(crate) enum PendingGate {
         /// The gate's id as its file records it.
         gate_id: String,
     },
-    /// A gate file exists and does not read, so no answer can be written to it.
+    /// The one read of the gate file found it and it does not parse, or the read
+    /// failed other than as not found, so no answer can be written to it.
     Unreadable,
-    /// The state records the gate and its file is not written yet.
+    /// The state records the gate and the one read of its file found none.
     NotWritten,
     /// No stage is known, so no gate file can be looked up.
     StageUnknown,
@@ -2814,14 +2815,33 @@ pub(crate) fn read_pending_gate(
     let Some(stage) = stage else {
         return PendingGate::StageUnknown;
     };
-    match crate::pipeline_gate::read_gate_file(project_root, phase, stage) {
-        Some(gate) => PendingGate::Read {
-            stage,
-            kind: gate.gate_kind,
-            gate_id: gate.gate_id,
+    pending_gate_from_read(
+        &Gates::gate_path(project_root, phase, stage),
+        stage,
+        |path: &Path| std::fs::read_to_string(path),
+    )
+}
+
+/// The pending gate at `path`, classified from the one read `read` makes of it (#414,
+/// D-20): no file is not written; a file that does not parse, or a read that fails any
+/// other way, is unreadable. The path is never looked at a second time, so a gate
+/// published after the read reads as not written, never as unreadable.
+fn pending_gate_from_read(
+    path: &Path,
+    stage: Stage,
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> PendingGate {
+    match read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PendingGate::NotWritten,
+        Err(_) => PendingGate::Unreadable,
+        Ok(text) => match crate::pipeline_gate::parse_gate_file(&text) {
+            Some(gate) => PendingGate::Read {
+                stage,
+                kind: gate.gate_kind,
+                gate_id: gate.gate_id,
+            },
+            None => PendingGate::Unreadable,
         },
-        None if Gates::gate_path(project_root, phase, stage).exists() => PendingGate::Unreadable,
-        None => PendingGate::NotWritten,
     }
 }
 
@@ -8455,6 +8475,68 @@ mod tests {
     use devflow_core::gates::AnswerRead;
     use devflow_core::gates::WaiterRegistration;
     use devflow_core::test_support::{gate_answer_files, with_answer_before_publish};
+
+    /// A whole gate file's text for `stage`, built from a real [`GateFile`].
+    fn gate_file_text(stage: Stage, gate_id: &str) -> String {
+        let file = GateFile {
+            phase: PhaseId::new(545),
+            stage,
+            context: "ctx".to_owned(),
+            timestamp: "0".to_owned(),
+            gate_id: gate_id.to_owned(),
+            gate_kind: Some(GateKind::StageFailure),
+            gsd_status: None,
+            not_before: None,
+        };
+        serde_json::to_string_pretty(&file).unwrap()
+    }
+
+    /// #414, D-20: a gate published between a read that found no file and anything
+    /// after it is reported from that read, as not written, never as unreadable.
+    #[test]
+    fn a_gate_published_after_a_failed_read_reads_as_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        let stage = Stage::Code;
+        let pending = pending_gate_from_read(&path, stage, |path: &Path| {
+            let missing = std::fs::read_to_string(path);
+            std::fs::write(path, gate_file_text(stage, "g414")).unwrap();
+            missing
+        });
+        assert_eq!(pending, PendingGate::NotWritten);
+    }
+
+    /// Control for #414: a gate file that exists and does not parse still reads as
+    /// unreadable.
+    #[test]
+    fn a_malformed_gate_file_reads_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let pending = pending_gate_from_read(&path, Stage::Code, |path: &Path| {
+            std::fs::read_to_string(path)
+        });
+        assert_eq!(pending, PendingGate::Unreadable);
+    }
+
+    /// Control for #414: a gate published before the read reads as that gate.
+    #[test]
+    fn a_gate_published_before_the_read_reads_as_its_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        let stage = Stage::Code;
+        std::fs::write(&path, gate_file_text(stage, "g414")).unwrap();
+        let pending =
+            pending_gate_from_read(&path, stage, |path: &Path| std::fs::read_to_string(path));
+        assert_eq!(
+            pending,
+            PendingGate::Read {
+                stage,
+                kind: Some(GateKind::StageFailure),
+                gate_id: "g414".to_owned(),
+            }
+        );
+    }
 
     /// 54.3 R2-C1: each `start` state is its own launch: two fresh states for one phase,
     /// built back to back (whole-second `started_at` cannot tell them apart), carry
@@ -14216,11 +14298,7 @@ mod tests {
     /// fixture is neither discovered nor touched.
     #[test]
     fn gate_sweep_ignores_a_live_stray() {
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("trap cleanup TERM INT; sleep 30")
-            .spawn()
-            .expect("spawn monitor-wrapper-shaped fixture");
+        let child = spawn_wrapper_shaped_fixture();
         let pid = child.id();
         let dir = tempfile::tempdir().unwrap();
 
@@ -14231,8 +14309,7 @@ mod tests {
             "gate_sweep must never signal anything discoverable only via the process table"
         );
 
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child);
     }
 
     /// Task 3 behavior: no open gate, no lock file, and no persisted state
@@ -15891,13 +15968,23 @@ mod tests {
     /// matches, crossing the exec-visibility barrier before returning
     /// (999.47/25-11) so every caller of this helper is guaranteed the
     /// fixture's own `execve()` has completed before any census read.
-    fn spawn_wrapper_shaped_fixture() -> std::process::Child {
+    ///
+    /// The fixture runs in a process group of its own, and the returned guard
+    /// kills and reaps that whole group on drop: the shell's `sleep` child
+    /// otherwise outlives the test holding its stdout and stderr.
+    fn spawn_wrapper_shaped_fixture() -> WrapperFixture {
+        use std::os::unix::process::CommandExt;
         let child = std::process::Command::new("sh")
             .arg("-c")
             .arg("trap cleanup TERM INT; sleep 30")
+            .process_group(0)
             .spawn()
             .expect("spawn monitor-wrapper-shaped fixture");
         let pid = child.id();
+        let fixture = WrapperFixture {
+            pgid: libc::pid_t::try_from(pid).expect("pid fits pid_t"),
+            child,
+        };
         assert!(
             devflow_core::test_support::wait_for_exec_visibility(
                 pid,
@@ -15907,7 +15994,40 @@ mod tests {
             ),
             "pid {pid}: exec visibility timed out before the fixture became discoverable"
         );
-        child
+        fixture
+    }
+
+    /// A wrapper-shaped fixture leading its own process group; dropping it
+    /// kills and reaps every process in that group.
+    struct WrapperFixture {
+        child: std::process::Child,
+        pgid: libc::pid_t,
+    }
+
+    impl WrapperFixture {
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    impl Drop for WrapperFixture {
+        fn drop(&mut self) {
+            // SAFETY: `pgid` is the group `spawn_wrapper_shaped_fixture`
+            // created for this test's own fixture with `process_group(0)`,
+            // never 0, 1 or the test's own group.
+            unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+            let _ = self.child.wait();
+            // A second panic while the test is already unwinding would abort
+            // the whole test binary, hiding the first failure.
+            if !std::thread::panicking() {
+                let pid = self.child.id();
+                devflow_core::test_support::wait_until(
+                    std::time::Duration::from_secs(5),
+                    "the fixture's process group to exit",
+                    || devflow_core::test_support::live_group_members(pid).is_empty(),
+                );
+            }
+        }
     }
 
     /// Task 1's tracer (CR-01, 999.44/DEN-68): one discovery pass names
@@ -15923,8 +16043,8 @@ mod tests {
     /// supervisor (`agent::tests::the_stray_census_matches_only_the_2x_process_shapes`).
     #[test]
     fn reachable_pids_are_excluded_from_the_stray_findings() {
-        let mut lock_child = spawn_wrapper_shaped_fixture();
-        let mut orphan_child = spawn_wrapper_shaped_fixture();
+        let lock_child = spawn_wrapper_shaped_fixture();
+        let orphan_child = spawn_wrapper_shaped_fixture();
         let lock_pid = lock_child.id();
         let orphan_pid = orphan_child.id();
 
@@ -16007,8 +16127,8 @@ mod tests {
             "the holder's pid must produce no finding"
         );
 
-        // End both with a VERIFIED signal, never a bare one, plus a final
-        // `wait()` on each to reclaim the zombie regardless.
+        // End both with a VERIFIED signal, never a bare one; dropping each
+        // guard then reaps its shell and the rest of its group.
         for pid in [lock_pid, orphan_pid] {
             agent::terminate_and_verify(
                 pid,
@@ -16016,8 +16136,8 @@ mod tests {
                 agent::TERMINATE_VERIFY_POLL,
             );
         }
-        let _ = lock_child.wait();
-        let _ = orphan_child.wait();
+        drop(lock_child);
+        drop(orphan_child);
     }
 
     /// 999.44's originating case, as an executable assertion rather than
@@ -16033,7 +16153,7 @@ mod tests {
         let root = outer.path().join("project-root");
         std::fs::create_dir_all(&root).unwrap();
 
-        let mut child = spawn_wrapper_shaped_fixture();
+        let child = spawn_wrapper_shaped_fixture();
         let pid = child.id();
 
         let state = State::new(PhaseId::new(1), AgentKind::Claude, Mode::Auto, root.clone());
@@ -16074,14 +16194,14 @@ mod tests {
             "with the reachable set empty, the pid must still be treated as a stray"
         );
 
-        // End it with a verified signal, plus a final `wait()` to reclaim
-        // the zombie regardless.
+        // End it with a verified signal; dropping the guard then reaps the
+        // shell and the rest of its group.
         agent::terminate_and_verify(
             pid,
             agent::TERMINATE_VERIFY_WAIT,
             agent::TERMINATE_VERIFY_POLL,
         );
-        let _ = child.wait();
+        drop(child);
     }
 
     /// Unit tests for the pure planning-doc staleness core (21b, D-04/D-05).

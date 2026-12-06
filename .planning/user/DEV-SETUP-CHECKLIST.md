@@ -73,7 +73,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
     - Enforcement: `active`
     - Allowed merge methods: squash, merge-commit
     - Pull request required, `required_approving_review_count: 0`
-    - Required status checks (4 contexts): `Test`, `Clippy`, `Format`, and `Build + test in devcontainer` (spans `ci.yml` and `devcontainer.yml`)
+    - Required status checks (5 contexts, read 2026-12-05): `Test`, `Clippy`, `Format`, `Service tests (host user manager)`, and `Build + test in devcontainer` (spans `ci.yml` and `devcontainer.yml`)
     - Strict up-to-date policy: `strict: true` (head branch must be up to date before merge)
     - Deletions and force pushes disabled; no bypass actors (`enforce_admins: true` equivalent).
   - **`main-squash-only`** (id `19616766`):
@@ -81,7 +81,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
     - Enforcement: `active`
     - Allowed merge methods: squash only (`squash_merge_commit_title: PR_TITLE`)
     - Pull request required, `required_approving_review_count: 0`
-    - Required status checks: `Test`, `Clippy`, `Format`
+    - Required status checks (5 contexts, read 2026-12-05): same as `develop`
     - Deletions and force pushes disabled; no bypass actors.
 - [ ] Dump / inspect commands, for portability:
   ```bash
@@ -152,7 +152,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   not resolve at all). Guard: `scripts/lint-phase-worktree.sh`; both directions exercised by
   `scripts/test-phase-worktree-guard.sh` (19 checks, including two negative controls that must PASS —
   a guard only ever observed refusing has not been shown to discriminate). The workspace-only test
-  `crates/devflow-cli/tests/worktree_guard_harness.rs` runs it inside `cargo test --workspace` and
+  `crates/devflow-cli/tests/worktree_guard_harness.rs` runs it inside the nextest workspace run and
   requires exit 0 plus a `passed=N failed=0` line with N > 0, so `scripts/check.sh test` and the
   pre-push container gate fail when it does, without `check.sh` naming a script `develop` lacks.
   That test file and the harness stay out of every `develop` PR cut. The guard reads staged names
@@ -178,7 +178,7 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   phase history.
 - [ ] **[PATTERN]** **The scan is a standalone, tested script the hook DELEGATES to** —
   `scripts/lint-plan-bashisms.sh`, exercised by `crates/devflow-cli/tests/plan_bashism_scanner.rs`
-  (11 cases, run by `cargo test` and therefore by every CI job through `scripts/check.sh`). A hook
+  (11 cases, run by the nextest gate and therefore by every CI job through `scripts/check.sh`). A hook
   is early feedback; the test suite is the enforcement. The first version of this guard was inline
   in the hook and **untested**, and an external review (46-REVIEWS.md C-04) bypassed it twice by
   *actually committing through it*.
@@ -207,8 +207,14 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   `cargo nextest run` without `--no-tests=fail`, with a positional or `--` filter, more than one
   `-E`/`--skip`, or a filter other than exactly `test(=path)`; `rg -c`/`--count`/`--count-matches`;
   and `-p devflow-cli`. A quote that never closes is refused as unparsable. **This makes
-  `cargo-nextest` (§8) a requirement for executing any plan**, though CI does not install it; a
-  missing nextest fails the gate loudly. Two awks are in use: gawk on the host and **mawk 1.3.4** in
+  `cargo-nextest` (§8) a requirement for executing any plan**. Since 54.5 (#314) nextest is also
+  the gate's test runner: `scripts/install-nextest.sh` installs the checksum-verified 0.9.152 in
+  every gate path (CI's `Test`, `Sequential 2-CPU check` and `Service tests` jobs, the devcontainer
+  runCmd, and the pre-push container gate), and a missing nextest fails `scripts/check.sh test`
+  with a message naming that installer. The documented local test commands (`AGENTS.md`,
+  `CONTRIBUTING.md`, `check.sh`'s usage text) are nextest too, so a fresh machine runs
+  `scripts/install-nextest.sh` before following them; plain `cargo test` stays a valid local
+  runner but is not the gate. Two awks are in use: gawk on the host and **mawk 1.3.4** in
   the pinned devcontainer image, which runs this suite in CI. Keep the awk program to what both
   accept; on 2026-10-16 the suite ran under gawk and the same inputs were probed under mawk.
   `CLAUDE.md` § Repo Traps lists the rules for planners and the plan checker.
@@ -309,11 +315,19 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
 
 - [ ] **[PROJECT]** `.github/workflows/ci.yml` — **six** jobs. Five run **inside the exact
   same pinned container image** the devcontainer and the pre-push hook use (§5) — the whole point
-  being zero host/CI drift; the sixth, `service`, runs on the hosted VM (below). Three (`Test`,
-  `Clippy`, `Format`) are **required** status contexts; `Sequential 2-CPU check`, `Dependency
-  checks` and `Service tests (host user manager)` are **advisory**. The **fourth required
+  being zero host/CI drift; the sixth, `service`, runs on the hosted VM (below). Four (`Test`,
+  `Clippy`, `Format`, `Service tests (host user manager)`) are **required** status contexts;
+  `Sequential 2-CPU check` and `Dependency checks` are **advisory**. The **fifth required
   context is `Build + test in devcontainer`, which lives in `devcontainer.yml`, not here** — so
-  the required set spans two workflow files, and reading only this one under-counts it.
+  the required set spans two workflow files, and reading only this one under-counts it (both
+  rulesets read 2026-12-05, 54.5-01; `ci_parity_guards::every_required_status_context_names_exactly_one_live_job`
+  ties each context to exactly one job).
+- [ ] **[PROJECT]** `ci.yml` and `devcontainer.yml` run on `push` only for `main` and `develop`
+  (`push: branches: [main, develop]`) and on every PR to them, so a commit to a branch with an
+  open PR runs each workflow once, not twice. A branch with no open PR gets no CI run (the
+  pre-push container gate still runs), and tag pushes no longer trigger CI (54.5 #263, D-01).
+  `ci_parity_guards::ci_and_devcontainer_push_triggers_are_filtered_to_main_and_develop` fails
+  if either `push:` loses or widens its filter.
 - [ ] **[PROJECT]** `Dependency checks` runs `scripts/check.sh deps`: `cargo deny check` plus
   `cargo machete`. Neither tool ships in the pinned image, so the job first runs
   `scripts/install-dep-tools.sh`, the one place their versions are pinned, and `deps` is
@@ -323,15 +337,16 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   published advisory can turn it red on a PR that changed nothing.
 - [ ] **[PROJECT]** `Service tests (host user manager)` (job `service`, last in `ci.yml`, Phase 52.2
   D-07b) runs `scripts/check.sh service` on the `ubuntu-24.04` hosted VM with **no `container:`**,
-  because the pinned image has no systemd user manager. It installs `cargo-nextest` 0.9.152 with
-  `cargo install --locked` (the version on the developer host when the job was written). A
+  because the pinned image has no systemd user manager. It installs the checksum-verified
+  `cargo-nextest` 0.9.152 with `scripts/install-nextest.sh`, the single pin site every gate path
+  runs (54.5 D-09); the gate runs nextest, and a missing nextest fails `scripts/check.sh test`
+  naming the installer. A
   negative-control step first runs the target with `XDG_RUNTIME_DIR` and
   `DBUS_SESSION_BUS_ADDRESS` unset and requires it to fail naming the manager; that is a **proxy**
   for an unreachable manager, not a removed one. One step then enables **user lingering**
   (`sudo loginctl enable-linger "$USER"`), exports `XDG_RUNTIME_DIR=/run/user/$UID`, waits up to
   60 s for the user manager (starting `user@$UID.service` after 10 s), and runs the target.
-  Whether a hosted VM runs a user manager is **unverified** until the job is seen green on GitHub;
-  making it a required check is the operator step in plan 52.2-18. Locally, a host user manager
+  Both rulesets list it as a required status context (read 2026-12-05). Locally, a host user manager
   needs nothing extra for an interactive session; lingering (`loginctl enable-linger`) is only
   needed where no login session keeps the manager running.
 - [ ] **[PROJECT]** `.github/workflows/scheduled-deps.yml` runs the same `scripts/check.sh deps` every
@@ -432,6 +447,12 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
 - [ ] **[PATTERN]** `scripts/check.sh` (runs fmt/clippy/tests) and
   `scripts/check-in-container.sh` (the same, but launched inside the pinned image) — the single
   source of truth CI, the pre-push hook, and a developer's manual check all call into.
+  `check.sh test` runs `env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace
+  --no-fail-fast --no-tests=fail --retries 0` under `.config/nextest.toml`'s default profile (a
+  process per test, 54.5 D-07), then `cargo test --workspace --doc`, and fails with a message
+  naming `scripts/install-nextest.sh` when cargo-nextest is missing. The container command first
+  runs `scripts/install-nextest.sh /ctarget/tools/bin` (the checksum-verified pinned release,
+  cached on the target volume, so only a cold volume downloads it) and puts that dir on `PATH`.
 - [ ] **[PATTERN]** `check-in-container.sh` is WORKTREE-AWARE (phase 41, HYG-02): when the
   invocation runs from a git worktree, its `.git` is a FILE pointing at
   `<main>/.git/worktrees/<N>` and the COMMON gitdir (`<main>/.git`) is a second path outside
@@ -449,6 +470,13 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   exports 30, and `check-in-container.sh` passes `-e DEVFLOW_E2E_POLL_BUDGET_SECS` (a host value,
   else 30). Neither container sees `CI`, and it is not forwarded because insta changes its
   snapshot-update default under `CI`. `ci_parity_guards.rs` pins both.
+- [ ] **[PATTERN]** `check-in-container.sh exec <command> [args...]` (54.5 D-16) runs a command
+  instead of `scripts/check.sh` in the pinned image, for the flake loops (`scripts/flake-loop.sh`,
+  `scripts/flake-campaign.sh`): `--init`, no `-t` (docker proxies TERM to the container only
+  without a TTY), `--name "$FLAKE_CONTAINER_NAME"` (must match `^devflow-flake-`; refused with
+  exit 2 otherwise), every exported `FLAKE_*` forwarded, and an absolute `FLAKE_SCRATCH` mounted at
+  its own path. It relies on rootless docker: files the container's root writes into that mount are
+  owned by the host user, so the host can delete them. Every other target keeps the gate's run.
 
 ## 6. Claude Code / agent tooling — mostly [GLOBAL], currently unversioned
 
@@ -636,13 +664,14 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   with this `deny.toml` does not traverse dev-dependencies, and `cargo machete` 0.9.2 does not
   analyze them, so neither tool polices that half.
 - [ ] **Snapshot baselines (`insta`).** `cargo-insta` is NOT installed, and `scripts/check.sh test`
-  runs cargo test under `env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no`, so a missing or mismatched
+  runs cargo nextest under `env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no`, so a missing or mismatched
   `.snap` fails there and nothing in the dev loop writes one. The only way to create (or
   deliberately re-bless) a baseline is this recipe, run once, on purpose:
   `INSTA_UPDATE=always cargo test -p <crate> <testname>` — then READ the generated
   `src/snapshots/*.snap` before committing it. `*.snap` is tracked (it is the reviewable
   artifact); `*.snap.new` is gitignored. Never export `INSTA_UPDATE` or `INSTA_FORCE_UPDATE` from
-  a shell profile or CI image: `check.sh` neutralises both, but a bare `cargo test` does not.
+  a shell profile or CI image: `check.sh` neutralises both, but a bare `cargo test` or
+  `cargo nextest run` does not.
 - [ ] `~/.cargo/credentials.toml` exists (crates.io publish auth) — contents not inspected here;
   needed to reproduce the publish step, not the dev-loop itself.
 - [ ] Publish order matters: `devflow-core` before `devflow`. `scripts/cut-release.sh publish`

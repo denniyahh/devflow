@@ -133,8 +133,11 @@ fn check_script_clippy_lints_test_targets() {
 }
 
 /// D-16 (47-CONTEXT.md), at the one place CI's required Test job and the
-/// pre-push gate both run cargo test. `run_test` must invoke it as
-/// `env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo test …`, and both halves are
+/// pre-push gate both run the tests. Since 54.5 (D-07) the gate runner is
+/// cargo-nextest, a process per test, and `cargo test` runs only the doctests.
+/// `run_test` must invoke the gate as
+/// `env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace …`
+/// with `--no-fail-fast --no-tests=fail --retries 0`, and both INSTA halves are
 /// load-bearing: an exported `INSTA_UPDATE=always` silently rewrites a drifted
 /// `.snap` baseline and exits 0, and `INSTA_FORCE_UPDATE=1` OVERRIDES
 /// `INSTA_UPDATE=no` and does the same (47-RESEARCH.md § A-2, § A-3). 47-01
@@ -150,8 +153,8 @@ fn check_script_clippy_lints_test_targets() {
 /// The filter is deliberately tighter than
 /// `check_script_fails_fast_before_any_cargo_invocation`'s comment strip. The
 /// same command string also sits in `run_test`'s rationale comment and in its
-/// `echo "==> …"` banner, and the usage block carries `test    cargo test
-/// --workspace`, which is neither a comment nor an `echo`. Keeping only lines
+/// `echo "==> …"` banner, and the usage block names the test commands on a line
+/// starting `test`, which is neither a comment nor an `echo`. Keeping only lines
 /// whose first word is `env` or `cargo` leaves invocations alone. The assertion
 /// is on the COUNT, not on `.find()`: with `.find()`, a stale banner or a second
 /// invocation could satisfy it while the line that actually runs had lost
@@ -164,28 +167,84 @@ fn check_script_pins_snapshots_against_env_override() {
     let invocations: Vec<&str> = code_lines(&script)
         .into_iter()
         .filter(|l| matches!(l.split_whitespace().next(), Some("env" | "cargo")))
-        .filter(|l| l.contains("cargo test"))
         .collect();
 
+    let nextest: Vec<&str> = invocations
+        .iter()
+        .copied()
+        .filter(|l| l.contains("cargo nextest run --workspace"))
+        .collect();
     assert_eq!(
-        invocations.len(),
+        nextest.len(),
         1,
-        "{} must contain exactly ONE `cargo test` invocation line (comments, \
-         `echo` banners and the usage block excluded). Zero means the first-word \
-         anchor no longer matches — e.g. the invocation moved onto a continuation \
-         line; two means a second, possibly unpinned, test run was added. \
-         Found: {invocations:?}",
+        "{} must contain exactly ONE `cargo nextest run --workspace` invocation \
+         line, the gate's test run (54.5 D-07; comments, `echo` banners and the \
+         usage block excluded). Zero means the gate no longer runs nextest or the \
+         first-word anchor no longer matches; two means a second, possibly \
+         unpinned, run was added. Found: {nextest:?}",
         path.display()
     );
-    let line = invocations[0];
+    let line = nextest[0];
     assert!(
-        line.contains("env -u INSTA_FORCE_UPDATE") && line.contains("INSTA_UPDATE=no"),
-        "the `cargo test` invocation in {} must carry both `env -u \
-         INSTA_FORCE_UPDATE` and `INSTA_UPDATE=no` (47-CONTEXT.md D-16, \
-         47-RESEARCH.md § A-3). Without `INSTA_UPDATE=no` an exported \
-         `INSTA_UPDATE=always` rewrites a drifted snapshot baseline and exits 0; \
-         without `env -u INSTA_FORCE_UPDATE`, `INSTA_FORCE_UPDATE=1` overrides \
-         `INSTA_UPDATE=no` and does the same. Found: {line:?}",
+        line.contains("--no-fail-fast"),
+        "the nextest gate line in {} must carry `--no-fail-fast`: without it one \
+         failing test hides every later failure. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("--no-tests=fail"),
+        "the nextest gate line in {} must carry `--no-tests=fail`: a run that \
+         matches no test must not read as green. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("--retries 0"),
+        "the nextest gate line in {} must carry `--retries 0` (54.5 D-08): on the \
+         command line it outranks both a profile and `NEXTEST_RETRIES`, so a test \
+         that fails and then passes on a retry still fails the gate. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("env -u INSTA_FORCE_UPDATE"),
+        "the nextest gate line in {} must carry `env -u INSTA_FORCE_UPDATE` \
+         (47-CONTEXT.md D-16, 47-RESEARCH.md § A-3): `INSTA_FORCE_UPDATE=1` \
+         overrides `INSTA_UPDATE=no` and re-blesses a drifted snapshot baseline \
+         green. Found: {line:?}",
+        path.display()
+    );
+    assert!(
+        line.contains("INSTA_UPDATE=no"),
+        "the nextest gate line in {} must carry `INSTA_UPDATE=no` (47-CONTEXT.md \
+         D-16, 47-RESEARCH.md § A-2): without it an exported \
+         `INSTA_UPDATE=always` rewrites a drifted snapshot baseline and exits 0. \
+         Found: {line:?}",
+        path.display()
+    );
+
+    let cargo_test: Vec<&str> = invocations
+        .iter()
+        .copied()
+        .filter(|l| l.contains("cargo test"))
+        .collect();
+    assert_eq!(
+        cargo_test.len(),
+        1,
+        "{} must contain exactly ONE `cargo test` invocation line, the doctest run \
+         (nextest cannot run doctests). A second one means `cargo test` came back \
+         as a second gate beside nextest. Found: {cargo_test:?}",
+        path.display()
+    );
+    let doc = cargo_test[0];
+    assert!(
+        doc.contains("--workspace"),
+        "the `cargo test` line in {} must carry `--workspace`, or the published \
+         crate's doctests drop out of the gate. Found: {doc:?}",
+        path.display()
+    );
+    assert!(
+        doc.contains("--doc"),
+        "the `cargo test` line in {} must carry `--doc`: it runs only the doctests; \
+         unit and integration tests belong to the nextest line. Found: {doc:?}",
         path.display()
     );
 }
@@ -529,11 +588,18 @@ fn cpu_pin_has_exactly_one_definition_site() {
     );
 }
 
-/// The four status contexts BOTH `develop` and `main` require, declared in the
-/// `develop-merge-or-squash` and `main-squash-only` rulesets. Three come from
-/// `.github/workflows/ci.yml`; the fourth lives in `devcontainer.yml`.
-const REQUIRED_STATUS_CONTEXTS: [&str; 4] =
-    ["Test", "Clippy", "Format", "Build + test in devcontainer"];
+/// The five status contexts BOTH `develop` and `main` require, declared in the
+/// `develop-merge-or-squash` and `main-squash-only` rulesets (read with
+/// `gh api repos/denniyahh/devflow/rules/branches/{develop,main}` on
+/// 2026-12-05, 54.5-01). Four come from `.github/workflows/ci.yml`; the fifth,
+/// `Build + test in devcontainer`, lives in `devcontainer.yml`.
+const REQUIRED_STATUS_CONTEXTS: [&str; 5] = [
+    "Test",
+    "Clippy",
+    "Format",
+    "Build + test in devcontainer",
+    "Service tests (host user manager)",
+];
 
 /// The advisory sequential job added in 46-01. Deliberately absent from
 /// `REQUIRED_STATUS_CONTEXTS`.
@@ -1150,5 +1216,295 @@ fn both_container_gates_set_the_e2e_poll_budget() {
         !devcontainer_sets_poll_budget(RUNCMD_WITHOUT_BUDGET)
             && !container_gate_passes_poll_budget(CONTAINER_RUN_WITHOUT_BUDGET),
         "planted control: a gate without the budget passed the check"
+    );
+}
+
+/// Leading spaces on a raw workflow line.
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Decide whether a workflow's `push:` trigger runs only for `main` and
+/// `develop` (54.5 D-01, #263). A bare `push:` runs CI for every branch push,
+/// so a feature branch with an open PR runs each workflow twice per commit:
+/// once for `push`, once for `pull_request`.
+///
+/// Anchored like [`split_jobs`], on RAW lines: the column-0 `on:` block, its
+/// indent-2 `push:` key, and an indent-4 `branches: [...]` line inside that
+/// key. The `push:` mapping ends at the next line indented 2 or less, so a
+/// `branches:` under `pull_request:` can never satisfy this check.
+fn recognise_trunk_push_filter(workflow: &str) -> Result<(), String> {
+    let mut lines = workflow
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    if !lines.any(|l| l.trim_end() == "on:") {
+        return Err("the workflow has no column-0 `on:` block".to_string());
+    }
+    let on_block: Vec<&str> = lines.take_while(|l| indent(l) > 0).collect();
+    let mut from_push = on_block
+        .into_iter()
+        .skip_while(|l| l.trim_end() != "  push:");
+    if from_push.next().is_none() {
+        return Err("the `on:` block has no `push:` trigger".to_string());
+    }
+    let list = from_push
+        .take_while(|l| indent(l) > 2)
+        .find_map(|l| l.strip_prefix("    branches:"))
+        .ok_or_else(|| {
+            "the `push:` trigger has no `branches:` filter, so every branch push runs \
+             this workflow (#263)"
+                .to_string()
+        })?
+        .trim();
+    let Some(inner) = list.strip_prefix('[').and_then(|l| l.strip_suffix(']')) else {
+        return Err(format!(
+            "the `push:` branch filter {list:?} is not a `[...]` list"
+        ));
+    };
+    let mut names: Vec<&str> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err("the `push:` branch list names no branch".to_string());
+    }
+    let extra: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !matches!(*n, "main" | "develop"))
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "the `push:` branch list names {extra:?} besides main and develop"
+        ));
+    }
+    names.sort_unstable();
+    if names != ["develop", "main"] {
+        return Err(format!(
+            "the `push:` branch list must name main and develop once each, found {names:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The workflows whose `push:` trigger must be filtered to the trunk branches.
+/// `scheduled-deps.yml` has no `push:` trigger and is deliberately absent (D-03).
+const TRUNK_PUSH_WORKFLOWS: [&str; 2] = [
+    ".github/workflows/ci.yml",
+    ".github/workflows/devcontainer.yml",
+];
+
+/// An `on:` block whose `push:` names `branch_list`, with a filtered
+/// `pull_request:` after it and a minimal job, for the recogniser's edge cases.
+fn workflow_with_push_branches(branch_list: &str) -> String {
+    format!(
+        "name: Fixture CI\n\non:\n  push:\n    branches: {branch_list}\n  pull_request:\n    \
+         branches: [main, develop]\n\njobs:\n  test:\n    name: Test\n    runs-on: ubuntu-24.04\n"
+    )
+}
+
+#[test]
+fn ci_and_devcontainer_push_triggers_are_filtered_to_main_and_develop() {
+    let root = repo_root();
+    for workflow in TRUNK_PUSH_WORKFLOWS {
+        if let Err(why) = recognise_trunk_push_filter(&read(&root.join(workflow))) {
+            panic!("{workflow}: {why}");
+        }
+    }
+}
+
+#[test]
+fn push_filter_recogniser_rejects_a_bare_push() {
+    let why = recognise_trunk_push_filter(&ci_parity_fixture("unfiltered-push.yml"))
+        .expect_err("a bare `push:` must be rejected");
+    assert!(
+        why.contains("no `branches:` filter"),
+        "wrong rejection: {why}"
+    );
+}
+
+#[test]
+fn push_filter_recogniser_rejects_an_empty_branch_list() {
+    let why = recognise_trunk_push_filter(&workflow_with_push_branches("[]"))
+        .expect_err("an empty `push:` branch list must be rejected");
+    assert!(why.contains("names no branch"), "wrong rejection: {why}");
+}
+
+#[test]
+fn push_filter_recogniser_rejects_a_branch_besides_main_and_develop() {
+    let why = recognise_trunk_push_filter(&workflow_with_push_branches("[main, develop, release]"))
+        .expect_err("a third `push:` branch must be rejected");
+    assert!(why.contains("release"), "wrong rejection: {why}");
+}
+
+#[test]
+fn push_filter_recogniser_accepts_the_two_branches_in_either_order() {
+    let verdict = recognise_trunk_push_filter(&workflow_with_push_branches("[develop, main]"));
+    assert_eq!(
+        verdict,
+        Ok(()),
+        "`[develop, main]` must pass like `[main, develop]`"
+    );
+}
+
+/// Every job's `name:` value in `workflow`: the first indent-4 `name:` line
+/// of each body [`split_jobs`] returns, trimmed of quotes. Step names sit
+/// deeper (`      - name:`) and never match.
+fn job_names(workflow: &str) -> Vec<String> {
+    split_jobs(workflow)
+        .into_iter()
+        .filter_map(|(_, body)| {
+            body.lines()
+                .find_map(|l| l.strip_prefix("    name:"))
+                .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+        })
+        .collect()
+}
+
+/// A required context that names no job never reports, so every merge to
+/// that branch wedges; one that names two jobs is ambiguous (T-54.5-01).
+#[test]
+fn every_required_status_context_names_exactly_one_live_job() {
+    let planted = "jobs:\n  a:\n    name: Twin\n  b:\n    name: \"Twin\"\n";
+    let twins = job_names(planted).iter().filter(|n| *n == "Twin").count();
+    assert_eq!(
+        twins, 2,
+        "planted control: two jobs sharing a name must count twice"
+    );
+
+    let root = repo_root();
+    let mut names = job_names(&read(&root.join(".github/workflows/ci.yml")));
+    names.extend(job_names(&read(
+        &root.join(".github/workflows/devcontainer.yml"),
+    )));
+    for context in REQUIRED_STATUS_CONTEXTS {
+        let found = names.iter().filter(|n| *n == context).count();
+        assert_eq!(
+            found, 1,
+            "required status context `{context}` must name exactly one job across ci.yml and \
+             devcontainer.yml; found {found} in {names:?}"
+        );
+    }
+}
+
+/// The single pin site for cargo-nextest (54.5 D-09).
+const NEXTEST_INSTALLER: &str = "scripts/install-nextest.sh";
+
+/// Code lines of `source` that re-pin cargo-nextest outside the installer:
+/// any line holding the pinned version, or a `cargo install` of cargo-nextest.
+fn retyped_nextest_pins<'a>(source: &'a str, version: &str) -> Vec<&'a str> {
+    code_lines(source)
+        .into_iter()
+        .filter(|l| {
+            l.contains(version) || (l.contains("cargo install") && l.contains("cargo-nextest"))
+        })
+        .collect()
+}
+
+/// cargo-nextest's version and release digest must have exactly ONE definition
+/// site, `scripts/install-nextest.sh` (54.5 D-09), and every gate path must run
+/// it: CI's `test`, `sequential` and `service` jobs, the devcontainer runCmd
+/// and the local container gate. Modelled on
+/// `cpu_pin_has_exactly_one_definition_site`: a second pin lets the gate paths
+/// run different runners while each reports green, and a `cargo install` of
+/// the same version skips the checksum the installer checks.
+///
+/// The version is read from the installer's assignment, never re-typed here,
+/// so bumping it does not need this test to change.
+#[test]
+fn nextest_pin_has_exactly_one_definition_site() {
+    let root = repo_root();
+
+    // Planted control first: an inline install of the pinned version must be
+    // reported, or an empty result below proves nothing.
+    let planted = "      - run: cargo install --locked cargo-nextest --version 0.9.152\n";
+    assert_eq!(
+        retyped_nextest_pins(planted, "0.9.152"),
+        vec!["- run: cargo install --locked cargo-nextest --version 0.9.152"],
+        "planted control: an inline `cargo install` of cargo-nextest was not \
+         reported as a retyped pin"
+    );
+
+    // (a) The installer pins the version and the digest exactly once each.
+    let installer_path = root.join(NEXTEST_INSTALLER);
+    let installer = read(&installer_path);
+    let assignments = |key: &str| -> Vec<&str> {
+        code_lines(&installer)
+            .into_iter()
+            .filter(|l| l.starts_with(key))
+            .collect()
+    };
+    let versions = assignments("NEXTEST_VERSION=");
+    assert_eq!(
+        versions.len(),
+        1,
+        "{} must contain exactly one `NEXTEST_VERSION=` line, the single pin \
+         site for cargo-nextest (54.5 D-09). Found: {versions:?}",
+        installer_path.display()
+    );
+    let digests = assignments("NEXTEST_SHA256=");
+    assert_eq!(
+        digests.len(),
+        1,
+        "{} must contain exactly one `NEXTEST_SHA256=` line: the release digest \
+         checked before extraction. Found: {digests:?}",
+        installer_path.display()
+    );
+    let version = versions[0].trim_start_matches("NEXTEST_VERSION=");
+    assert!(
+        !version.is_empty(),
+        "{}: `NEXTEST_VERSION=` has no value",
+        installer_path.display()
+    );
+
+    // (b) No other gate file re-types the version or installs nextest itself.
+    for rel in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/devcontainer.yml",
+        "scripts/check-in-container.sh",
+        "scripts/check.sh",
+    ] {
+        let source = read(&root.join(rel));
+        let retyped = retyped_nextest_pins(&source, version);
+        assert!(
+            retyped.is_empty(),
+            "{rel} re-pins cargo-nextest (version {version} or a `cargo install` \
+             of it) outside {NEXTEST_INSTALLER}, the single pin site (54.5 D-09). \
+             Found: {retyped:?}"
+        );
+    }
+
+    // (c) Every gate path runs the installer.
+    let ci = read(&root.join(".github/workflows/ci.yml"));
+    let jobs = split_jobs(&ci);
+    for key in ["test", "sequential", "service"] {
+        let body = &jobs
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap_or_else(|| panic!("ci.yml has no `{key}` job"))
+            .1;
+        assert!(
+            code_lines(body)
+                .iter()
+                .any(|l| l.contains(NEXTEST_INSTALLER)),
+            "ci.yml job `{key}` runs the gate but never runs {NEXTEST_INSTALLER}, \
+             so its cargo-nextest is unpinned or missing"
+        );
+    }
+    let devcontainer = read(&root.join(".github/workflows/devcontainer.yml"));
+    assert!(
+        runcmd_code_lines(&devcontainer)
+            .iter()
+            .any(|l| l.contains(NEXTEST_INSTALLER)),
+        "devcontainer.yml's runCmd never runs {NEXTEST_INSTALLER} before \
+         scripts/check.sh all"
+    );
+    let gate = read(&root.join("scripts/check-in-container.sh"));
+    assert!(
+        code_lines(&gate)
+            .iter()
+            .any(|l| l.contains(NEXTEST_INSTALLER)),
+        "scripts/check-in-container.sh never runs {NEXTEST_INSTALLER} in the container"
     );
 }

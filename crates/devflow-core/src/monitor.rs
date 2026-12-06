@@ -280,9 +280,24 @@ pub fn parse_idle_timeout_secs(raw: Option<String>) -> IdleTimeoutSetting {
 /// visible to the operator-doc parity gate (same rule as the single-variable
 /// wrapper above).
 pub fn idle_timeout_setting_for(agent: AgentKind) -> IdleTimeoutSetting {
+    idle_timeout_setting_from(
+        agent,
+        std::env::var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS").ok(),
+        std::env::var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS").ok(),
+    )
+}
+
+/// [`idle_timeout_setting_for`] over both agents' already-read raw values:
+/// picks the one `agent` uses, then resolves it, so tests pass values instead
+/// of mutating the process environment.
+fn idle_timeout_setting_from(
+    agent: AgentKind,
+    claude_raw: Option<String>,
+    antigravity_raw: Option<String>,
+) -> IdleTimeoutSetting {
     let raw = match agent {
-        AgentKind::Antigravity => std::env::var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS").ok(),
-        _ => std::env::var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS").ok(),
+        AgentKind::Antigravity => antigravity_raw,
+        _ => claude_raw,
     };
     let mut setting = parse_idle_timeout_secs(raw);
     let unchosen = matches!(
@@ -4373,89 +4388,93 @@ exit 0
     }
 
     #[test]
-    // D-09 (48-09): mutates `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS`, `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` process-wide.
-    // Deferred deliberately, not overlooked: THIS process reads the value, so
-    // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-    // race and the value is restored on every exit path, unwinding included.
-    #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
     fn idle_timeout_setting_for_is_agent_specific() {
-        use std::sync::Mutex;
-        static ENV_MUTEX: Mutex<()> = Mutex::new(());
-        let _lock = ENV_MUTEX.lock().unwrap();
+        let some = |value: &str| Some(value.to_owned());
+        let claude = |claude_raw, antigravity_raw| {
+            idle_timeout_setting_from(AgentKind::Claude, claude_raw, antigravity_raw).timeout
+        };
+        let antigravity = |claude_raw, antigravity_raw| {
+            idle_timeout_setting_from(AgentKind::Antigravity, claude_raw, antigravity_raw).timeout
+        };
 
         // Baseline: nothing set -> Claude gets its replay-derived short
         // budget, Antigravity its 900s single window (D-01, D-12).
-        unsafe {
-            std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
-            std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
-        }
-        let claude_default = idle_timeout_setting_for(AgentKind::Claude);
-        let antg_default = idle_timeout_setting_for(AgentKind::Antigravity);
         assert_eq!(
-            claude_default.timeout,
+            claude(None, None),
             Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
-            antg_default.timeout,
+            antigravity(None, None),
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
 
         // Claude's variable moves Claude, NOT Antigravity.
-        unsafe {
-            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "300");
-            std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
-        }
+        assert_eq!(claude(some("300"), None), Duration::from_secs(300));
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
-            Duration::from_secs(300)
-        );
-        assert_eq!(
-            idle_timeout_setting_for(AgentKind::Antigravity).timeout,
+            antigravity(some("300"), None),
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             "Claude's variable must not move Antigravity"
         );
 
         // Antigravity's variable moves Antigravity, NOT Claude.
-        unsafe {
-            std::env::set_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS", "240");
-            std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
-        }
+        assert_eq!(antigravity(None, some("240")), Duration::from_secs(240));
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Antigravity).timeout,
-            Duration::from_secs(240)
-        );
-        assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            claude(None, some("240")),
             Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS),
             "Antigravity's variable must not move Claude"
         );
 
         // An unparseable value falls back to each agent's own default.
-        unsafe {
-            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "60O");
-            std::env::set_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS", "60O");
-        }
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            claude(some("60O"), some("60O")),
             Duration::from_secs(DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS)
         );
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Antigravity).timeout,
+            antigravity(some("60O"), some("60O")),
             Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
         );
         // A configured value at the floor holds.
-        unsafe {
-            std::env::set_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS", "120");
-        }
         assert_eq!(
-            idle_timeout_setting_for(AgentKind::Claude).timeout,
+            claude(some("120"), some("60O")),
             Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS)
         );
+    }
 
-        unsafe {
-            std::env::remove_var("DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS");
-            std::env::remove_var("DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS");
+    /// The public resolver reads each agent's own variable: run in a child
+    /// whose environment gives the two variables different values, so a swap
+    /// of the two literals or of the per-agent dispatch fails.
+    #[test]
+    fn idle_timeout_setting_for_reads_each_agents_own_variable() {
+        const NAME: &str =
+            "monitor::tests::idle_timeout_setting_for_reads_each_agents_own_variable";
+        if crate::test_support::in_child_test(NAME) {
+            assert_eq!(
+                idle_timeout_setting_for(AgentKind::Claude).timeout,
+                Duration::from_secs(333)
+            );
+            assert_eq!(
+                idle_timeout_setting_for(AgentKind::Antigravity).timeout,
+                Duration::from_secs(444)
+            );
+            return;
         }
+
+        let empty_path = tempfile::tempdir().unwrap();
+        let output = crate::test_support::run_test_in_child(
+            NAME,
+            empty_path.path(),
+            &[
+                (
+                    "DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS",
+                    std::ffi::OsStr::new("333"),
+                ),
+                (
+                    "DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS",
+                    std::ffi::OsStr::new("444"),
+                ),
+            ],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
     }
 
     /// codex-3: the REAL PipeOwning writer path, not just the pure helper —
@@ -5276,6 +5295,52 @@ exit 0
     #[cfg(target_os = "linux")]
     const R_F_VALUE: &str = "1";
 
+    /// A shell line that writes the output of `value_cmd` to the file the
+    /// shell word `target` names. The parent polls an agent's file by its
+    /// existence, so the file must hold its whole content once it exists
+    /// (#383): the line writes a `.tmp` beside it and renames it into place.
+    #[cfg(target_os = "linux")]
+    fn published_by(value_cmd: &str, target: &str) -> String {
+        format!("{value_cmd} > {target}.tmp && mv {target}.tmp {target}")
+    }
+
+    /// #383: a reader that sees a file [`published_by`] wrote sees all of
+    /// it. The writer is held between opening its output and writing it,
+    /// and the read happens inside that hold.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_file_is_whole_once_it_exists() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let (target, go) = (dir.path().join("pid"), dir.path().join("go"));
+        let staged = std::path::PathBuf::from(format!("{}.tmp", target.display()));
+        let held_value = format!(
+            "{{ while [ ! -e '{}' ]; do sleep 0.05; done; echo 7; }}",
+            go.display()
+        );
+        let script = published_by(&held_value, &format!("'{}'", target.display()));
+        let mut writer = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .spawn()
+            .expect("spawn the writer");
+        let opened = stage_wait_until(Duration::from_secs(30), || {
+            target.exists() || staged.exists()
+        });
+        let seen_while_held = std::fs::read_to_string(&target).ok();
+        std::fs::write(&go, "").expect("release the writer");
+        let status = writer.wait().expect("reap the writer");
+        assert!(opened, "the writer never opened its output: {script}");
+        assert!(status.success(), "the writer failed ({status}): {script}");
+        assert_eq!(
+            seen_while_held, None,
+            "a reader saw the file before its writer finished"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("the published file"),
+            "7\n"
+        );
+    }
+
     /// V-08 (R-11): the spike's responsibilities under both shapes, with a
     /// fake `codex` under capture and a fake `antigravity` under stream.
     /// R-J and R-L (the socket sweep and the socket modes) went with the
@@ -5301,8 +5366,8 @@ exit 0
             let program = fixture.agent(
                 &shape.adapter().to_string(),
                 &format!(
-                    "{preamble}sh -c 'printf %s \"${R_F_VARIABLE}\" > \"$1\"; exec sleep 60' sh '{env_out}' </dev/null >/dev/null 2>&1 &\n\
-                     echo $! > '{gc_pid}'\n\
+                    "{preamble}sh -c '{env_write}; exec sleep 60' sh '{env_out}' </dev/null >/dev/null 2>&1 &\n\
+                     {pid_write}\n\
                      printf '%s\\n' '{result}'\n\
                      echo '{STAGE_STDERR_LINE}' >&2\n\
                      while [ ! -e '{go}' ]; do sleep 0.05; done\n\
@@ -5310,7 +5375,9 @@ exit 0
                      exit 7",
                     preamble = shape.preamble(),
                     result = shape.result_line(),
+                    env_write = published_by(&format!("printf %s \"${R_F_VARIABLE}\""), "\"$1\""),
                     env_out = env_out.display(),
+                    pid_write = published_by("echo $!", &format!("'{}'", gc_pid.display())),
                     gc_pid = gc_pid.display(),
                     go = go.display(),
                 ),

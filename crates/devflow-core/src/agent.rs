@@ -899,13 +899,17 @@ mod tests {
 
     #[test]
     fn terminate_and_verify_escalates_to_kill_for_a_term_ignoring_child() {
+        use std::os::unix::process::CommandExt;
         // D-17's regression test: a child that installs an empty TERM
         // handler and then sleeps must still be cleared, via the SIGKILL
-        // escalation, within the bounded wait.
+        // escalation, within the bounded wait. It runs in a group of its
+        // own so the teardown reaches a `sleep` the shell forks rather than
+        // execs, which otherwise outlives the test holding its stderr.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg("trap '' TERM; echo ready; sleep 30")
             .stdout(std::process::Stdio::piped())
+            .process_group(0)
             .spawn()
             .expect("spawn TERM-ignoring child");
         let pid = child.id();
@@ -934,16 +938,29 @@ mod tests {
             "child must be verified dead after escalation, not merely assumed"
         );
 
+        let pgid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: `pgid` is the group this test created for its own fixture
+        // with `process_group(0)`, never 0, 1 or the test's own group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let _ = child.wait();
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(5),
+            "the fixture's process group to exit",
+            || crate::test_support::live_group_members(pid).is_empty(),
+        );
     }
 
     #[test]
     fn discover_stray_devflow_processes_finds_a_monitor_wrapper() {
+        use std::os::unix::process::CommandExt;
         // A shell invoked with `-c` whose script argument contains the
-        // wrapper's literal marker, verbatim from monitor.rs.
+        // wrapper's literal marker, verbatim from monitor.rs. It runs in a
+        // group of its own so the teardown reaches its `sleep` child too,
+        // which otherwise outlives the test holding its stdout and stderr.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg("trap cleanup TERM INT; sleep 30")
+            .process_group(0)
             .spawn()
             .expect("spawn monitor-wrapper-shaped fixture");
         let pid = child.id();
@@ -971,15 +988,27 @@ mod tests {
             "the recorded start time must re-confirm identity while the process is alive"
         );
 
-        let _ = child.kill();
+        let pgid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: `pgid` is the group this test created for its own fixture
+        // with `process_group(0)`, never 0, 1 or the test's own group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let _ = child.wait();
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(5),
+            "the fixture's process group to exit",
+            || crate::test_support::live_group_members(pid).is_empty(),
+        );
     }
 
     #[test]
     fn discover_stray_devflow_processes_rejects_the_999_47_false_positive_shape() {
+        use std::os::unix::process::CommandExt;
         // The exact false-positive class 999.47 measured: a process that
         // merely mentions a devflow-looking path as an argument, not
-        // structurally shaped like either layer.
+        // structurally shaped like either layer. It runs in a group of its
+        // own: a TERM that lands before the shell records `$child` leaves
+        // its trap nothing to kill, and only the group teardown below then
+        // reaches the forked `sleep` holding the test's stdio (#449).
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             // A lone `sleep 30` is eligible for a shell tail-exec, which
@@ -988,6 +1017,7 @@ mod tests {
             // trap reap the child when this test cleans up the fixture.
             .arg("trap 'kill \"$child\"; exit 0' TERM INT; sleep 30 & child=$!; wait \"$child\"")
             .arg("/tmp/devflow-scratch/looks-like-devflow")
+            .process_group(0)
             .spawn()
             .expect("spawn 999.47-shaped fixture");
         let pid = child.id();
@@ -1027,6 +1057,15 @@ mod tests {
             "TERM must reach the fixture shell so its trap reaps the sleep child"
         );
         let _ = child.wait();
+        let pgid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: `pgid` is the group this test created for its own fixture
+        // with `process_group(0)`, never 0, 1 or the test's own group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(5),
+            "the fixture's process group to exit",
+            || crate::test_support::live_group_members(pid).is_empty(),
+        );
 
         assert!(
             !found.iter().any(|p| p.pid == pid),

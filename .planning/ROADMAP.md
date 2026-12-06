@@ -740,10 +740,51 @@ not, since nextest still runs tests in parallel. Fallback only if CI noise block
      count; a test that cannot be reproduced is closed with the loop count and conditions tried, not edited.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54
-**Plans:** 0 plans
+**Plans:** 15/15 plans complete
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.5 to break down)
+**Wave 1**
+- [x] 54.5-01-PLAN.md — #263: filter CI and devcontainer pushes to main/develop; five required contexts guarded
+- [x] 54.5-02-PLAN.md — #372: only `main()` arms the notify hook; in-process tests never run it
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 54.5-03-PLAN.md — #314: the gate runs pinned nextest 0.9.152 with retries 0 everywhere
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 54.5-04-PLAN.md — #286 core: env reads behind private seams, no core env mutation
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 54.5-05-PLAN.md — #314: leaky tests fixed, nextest leak check fails the gate
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 54.5-06-PLAN.md — #286 CLI: env lock deleted, zero-mutation guard over both crates
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 54.5-15-PLAN.md — loop harness: per-test counting, capped, pinned and loaded flake loop
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 54.5-07-PLAN.md — detached flake campaign with result gates, named-container exec target; before-fix queue; #334 closed
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 54.5-13-PLAN.md — operator runs the before-fix campaign (checkpoint); rows and verdicts before any edit
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 54.5-08-PLAN.md — #414: pending gate classified from one read
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [x] 54.5-09-PLAN.md — #422: ask watch waits for the first question event
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [x] 54.5-10-PLAN.md — #333: stop-seen handshake and forced orderings around the pre-launch check
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [x] 54.5-11-PLAN.md — #408 and #383: fix at cause or close on loop evidence
+
+**Wave 13** *(blocked on Wave 12 completion)*
+- [x] 54.5-12-PLAN.md — #354, #310, #265; after-fix queue completed with its duration
+
+**Wave 14** *(blocked on Wave 13 completion)*
+- [x] 54.5-14-PLAN.md — operator runs the after-fix campaign (checkpoint); phase-head gates; closing comments for every issue
 
 ### Phase 54.6: Auto-answer correctness and close-out tooling (INSERTED)
 
@@ -1036,7 +1077,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.2. Per-class idle budgets | 7/7 | Complete    | 2026-12-01 |
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
-| 54.5. Test isolation and flaky tests | 0/0 | Not started | - |
+| 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 0/0 | Not started | - |
 | 54.7. Unattended dead ends | 0/0 | Not started | - |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |

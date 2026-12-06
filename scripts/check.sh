@@ -16,7 +16,7 @@ usage: scripts/check.sh [all|fmt|clippy|test|build|deps|service]
   build   compile workspace and tests only
   fmt     cargo fmt --check
   clippy  cargo clippy --workspace --all-targets -- -D warnings
-  test    cargo test --workspace
+  test    cargo nextest run --workspace + cargo test --doc
   deps    cargo deny check + cargo machete (not in `all`; install the tools
           with scripts/install-dep-tools.sh)
   service the host-only systemd user-unit tests (service_e2e, --run-ignored
@@ -44,13 +44,29 @@ run_clippy() {
 }
 
 run_test() {
-    # --no-fail-fast deliberately: without it cargo stops at the first failing
-    # test BINARY, so a failure in devflow-core hides every failure in
+    # The gate runner is cargo-nextest (54.5 D-07): every test runs in its own
+    # process, so no test can see another test's process state (env, cwd,
+    # globals). `cargo test` stays only for what nextest cannot run: the
+    # doctests of the published crate. A missing nextest is a hard error, never
+    # a fallback to `cargo test`, which would quietly re-share processes.
+    if ! command -v cargo-nextest >/dev/null 2>&1; then
+        echo "error: cargo-nextest is not installed; scripts/check.sh test needs it (run scripts/install-nextest.sh)" >&2
+        exit 1
+    fi
+    # --no-fail-fast deliberately: without it the run stops at the first
+    # failure, so a failure in devflow-core hides every failure in
     # devflow-cli. Chasing CI one masked failure at a time cost several
     # round trips on 2026-07-26; one run should report everything that is
     # broken, not the alphabetically-first thing.
     #
-    # env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo test: both halves are
+    # --no-tests=fail: a run that matches no test must not read as green.
+    #
+    # --retries 0 on the command line (54.5 D-08): it outranks both a profile's
+    # `retries` and an exported NEXTEST_RETRIES, so a test that fails and then
+    # passes on a retry still fails the gate. .config/nextest.toml holds the
+    # slow-timeout that ends a hung test.
+    #
+    # env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no: both halves are
     # load-bearing for the insta snapshot guard (47-CONTEXT.md D-14..D-16).
     # INSTA_UPDATE=no keeps a snapshot mismatch failing even when a developer
     # (or a stale shell, or a CI image) exports INSTA_UPDATE=always, which
@@ -59,8 +75,10 @@ run_test() {
     # OVERRIDES INSTA_UPDATE=no and re-blesses a drifted baseline green. Both
     # were verified by experiment (47-RESEARCH.md § A-2, § A-3). Dropping
     # either reopens a green-over-unread guard.
-    echo "==> env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo test --workspace --no-fail-fast"
-    env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo test --workspace --no-fail-fast
+    echo "==> env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace --no-fail-fast --no-tests=fail --retries 0"
+    env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace --no-fail-fast --no-tests=fail --retries 0
+    echo "==> cargo test --workspace --doc"
+    cargo test --workspace --doc
 }
 
 run_build() {
@@ -107,7 +125,7 @@ run_service() {
         exit 1
     fi
     if ! command -v cargo-nextest >/dev/null 2>&1; then
-        echo "error: cargo-nextest is not installed; scripts/check.sh service needs it (cargo install --locked cargo-nextest)" >&2
+        echo "error: cargo-nextest is not installed; scripts/check.sh service needs it (run scripts/install-nextest.sh)" >&2
         exit 1
     fi
     # --no-tests=fail: a filter that matches nothing must not read as a pass.
