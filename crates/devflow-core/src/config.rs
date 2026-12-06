@@ -256,7 +256,13 @@ fn capture_retention_with(
 /// Resolve external verification with `DEVFLOW_EXTERNAL_VERIFY_ENABLED`
 /// taking precedence over `devflow.toml` and the built-in default.
 pub fn external_verify_enabled(project_root: &Path) -> bool {
-    if let Some(value) = env_value("DEVFLOW_EXTERNAL_VERIFY_ENABLED") {
+    external_verify_enabled_with(env_value("DEVFLOW_EXTERNAL_VERIFY_ENABLED"), project_root)
+}
+
+/// [`external_verify_enabled`] for an already-read
+/// `DEVFLOW_EXTERNAL_VERIFY_ENABLED` value.
+fn external_verify_enabled_with(value: Option<String>, project_root: &Path) -> bool {
+    if let Some(value) = value {
         match value.parse() {
             Ok(enabled) => return enabled,
             Err(error) => tracing::warn!(
@@ -347,7 +353,16 @@ pub fn validate_base_branch(value: &str) -> Result<(), String> {
 /// `doc_check::source_read_env_vars`, which would then pass green while the
 /// variable went undocumented (the "by blindness" failure 31-02 recorded).
 pub fn base_branch(project_root: &Path) -> Result<ResolvedBaseBranch, String> {
-    if let Some(value) = env_value("DEVFLOW_BASE_BRANCH") {
+    base_branch_with(env_value("DEVFLOW_BASE_BRANCH"), project_root)
+}
+
+/// [`base_branch`] for an already-read `DEVFLOW_BASE_BRANCH` value (empty
+/// already filtered out by `env_value`).
+fn base_branch_with(
+    env: Option<String>,
+    project_root: &Path,
+) -> Result<ResolvedBaseBranch, String> {
+    if let Some(value) = env {
         return validate_base_branch(&value)
             .map_err(|reason| format!("DEVFLOW_BASE_BRANCH: {reason}"))
             .map(|()| ResolvedBaseBranch {
@@ -1185,56 +1200,19 @@ fn env_value(key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
-    struct EnvOverride(&'static str);
-
-    impl EnvOverride {
-        // D-09 (48-09): mutates a process-global variable process-wide.
-        // Deferred deliberately, not overlooked: THIS process reads the value, so
-        // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-        // race and the value is restored on every exit path, unwinding included.
-        #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
-        fn set(key: &'static str, value: &str) -> Self {
-            // SAFETY: Tests that mutate this process-global variable are
-            // serialized by ENV_MUTEX and the guard removes it on drop.
-            unsafe { std::env::set_var(key, value) };
-            Self(key)
-        }
-
-        /// Remove an ambient value for the duration of a test.
-        ///
-        /// Needed by the 45-01 base-branch tests: unlike every earlier
-        /// resolver here, `base_branch` has a `Default` arm whose whole
-        /// contract is "no env var, no key". A developer with
-        /// `DEVFLOW_BASE_BRANCH` exported in their shell would otherwise see
-        /// the zero-regression control pass or fail for reasons unrelated to
-        /// the code. Drop removes the variable, which is the correct final
-        /// state for a test process that never legitimately owns one.
-        // D-09 (48-09): mutates a process-global variable process-wide.
-        // Deferred deliberately, not overlooked: THIS process reads the value, so
-        // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-        // race and the value is restored on every exit path, unwinding included.
-        #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
-        fn clear(key: &'static str) -> Self {
-            // SAFETY: See EnvOverride::set; the same mutex guard is held.
-            unsafe { std::env::remove_var(key) };
-            Self(key)
-        }
-    }
-
-    impl Drop for EnvOverride {
-        // D-09 (48-09): mutates a process-global variable process-wide.
-        // Deferred deliberately, not overlooked: THIS process reads the value, so
-        // per-`Command` scoping would not reach the reader. ENV_MUTEX bounds the
-        // race and the value is restored on every exit path, unwinding included.
-        #[expect(clippy::disallowed_methods, reason = "test-only; ENV_MUTEX-guarded")]
-        fn drop(&mut self) {
-            // SAFETY: See EnvOverride::set; the same mutex guard is still held.
-            unsafe { std::env::remove_var(self.0) };
-        }
+    /// Runs `test_name` in a child test process whose `DEVFLOW_BASE_BRANCH`
+    /// is `value`, for tests of a public function that reads the variable
+    /// more than one call deep. An empty `value` is what `env_value` treats
+    /// as unset, so it also shields the child from an exported ambient value.
+    fn run_with_base_branch_env(test_name: &str, value: &str) {
+        let empty_path = tempfile::tempdir().unwrap();
+        let output = crate::test_support::run_test_in_child(
+            test_name,
+            empty_path.path(),
+            &[("DEVFLOW_BASE_BRANCH", std::ffi::OsStr::new(value))],
+        );
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, test_name);
     }
 
     /// What a `_to`/`_with` seam wrote to its warning sink.
@@ -1392,26 +1370,28 @@ mod tests {
 
     #[test]
     fn env_overrides_file_capture_retention() {
-        let _lock = ENV_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("devflow.toml"), "capture_retention = 9\n").unwrap();
-        let _env = EnvOverride::set("DEVFLOW_CAPTURE_RETENTION", "12");
 
-        assert_eq!(capture_retention(dir.path()), 12);
+        assert_eq!(
+            capture_retention_with(Some("12".to_owned()), dir.path(), &mut Vec::new()),
+            12
+        );
     }
 
     #[test]
     fn env_overrides_file_external_verification() {
-        let _lock = ENV_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("devflow.toml"),
             "external_verify_enabled = false\n",
         )
         .unwrap();
-        let _env = EnvOverride::set("DEVFLOW_EXTERNAL_VERIFY_ENABLED", "true");
 
-        assert!(external_verify_enabled(dir.path()));
+        assert!(external_verify_enabled_with(
+            Some("true".to_owned()),
+            dir.path()
+        ));
     }
 
     #[test]
@@ -1492,44 +1472,39 @@ mod tests {
     /// change silently moved every project's trunk.
     #[test]
     fn base_branch_defaults_to_develop_with_no_config() {
-        let _lock = ENV_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        // The guard removes any ambient value for the duration of the test.
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
 
-        let resolved = base_branch(dir.path()).expect("default resolution is infallible");
+        let resolved =
+            base_branch_with(None, dir.path()).expect("default resolution is infallible");
         assert_eq!(resolved.value, DEVELOP);
         assert_eq!(resolved.source, BaseBranchSource::Default);
     }
 
     #[test]
     fn base_branch_reads_devflow_toml() {
-        let _lock = ENV_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
         std::fs::write(
             dir.path().join("devflow.toml"),
             "base_branch = \"workspace/example\"\n",
         )
         .unwrap();
 
-        let resolved = base_branch(dir.path()).expect("a valid file value resolves");
+        let resolved = base_branch_with(None, dir.path()).expect("a valid file value resolves");
         assert_eq!(resolved.value, "workspace/example");
         assert_eq!(resolved.source, BaseBranchSource::ConfigFile);
     }
 
     #[test]
     fn base_branch_env_beats_file() {
-        let _lock = ENV_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("devflow.toml"),
             "base_branch = \"workspace/example\"\n",
         )
         .unwrap();
-        let _env = EnvOverride::set("DEVFLOW_BASE_BRANCH", "other/branch");
 
-        let resolved = base_branch(dir.path()).expect("a valid env value resolves");
+        let resolved = base_branch_with(Some("other/branch".to_owned()), dir.path())
+            .expect("a valid env value resolves");
         assert_eq!(resolved.value, "other/branch");
         assert_eq!(resolved.source, BaseBranchSource::Env);
     }
@@ -1538,14 +1513,16 @@ mod tests {
     /// variable is not a configuration, so the file value still wins.
     #[test]
     fn base_branch_empty_env_falls_through_to_file() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+        const NAME: &str = "config::tests::base_branch_empty_env_falls_through_to_file";
+        if !crate::test_support::in_child_test(NAME) {
+            return run_with_base_branch_env(NAME, "");
+        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("devflow.toml"),
             "base_branch = \"workspace/example\"\n",
         )
         .unwrap();
-        let _env = EnvOverride::set("DEVFLOW_BASE_BRANCH", "");
 
         let resolved = base_branch(dir.path()).expect("a valid file value resolves");
         assert_eq!(resolved.value, "workspace/example");
@@ -1560,16 +1537,14 @@ mod tests {
     /// value, not on a later refusal in `commands::start`.
     #[test]
     fn base_branch_errors_on_an_explicitly_configured_production_branch() {
-        let _lock = ENV_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
         std::fs::write(
             dir.path().join("devflow.toml"),
             format!("base_branch = \"{MAIN}\"\n"),
         )
         .unwrap();
 
-        let err = base_branch(dir.path()).expect_err("the production branch is refused");
+        let err = base_branch_with(None, dir.path()).expect_err("the production branch is refused");
         assert!(
             err.contains(MAIN),
             "error must name the offending value: {err}"
@@ -1583,8 +1558,8 @@ mod tests {
         // attribution is asserted independently: an error naming the file
         // while the value came from the environment sends the operator to
         // the wrong place.
-        let env = EnvOverride::set("DEVFLOW_BASE_BRANCH", MAIN);
-        let err = base_branch(dir.path()).expect_err("the production branch is refused");
+        let err = base_branch_with(Some(MAIN.to_owned()), dir.path())
+            .expect_err("the production branch is refused");
         assert!(
             err.contains(MAIN),
             "error must name the offending value: {err}"
@@ -1593,26 +1568,23 @@ mod tests {
             err.contains("DEVFLOW_BASE_BRANCH"),
             "error must identify the environment variable as the source: {err}"
         );
-        drop(env);
 
         // NEGATIVE CONTROL: with neither source set the resolver is `Ok`,
         // proving the refusal is about the VALUE and not about the presence
         // of a config file or an environment variable.
         std::fs::remove_file(dir.path().join("devflow.toml")).unwrap();
-        let resolved = base_branch(dir.path()).expect("neither source set means no refusal");
+        let resolved =
+            base_branch_with(None, dir.path()).expect("neither source set means no refusal");
         assert_eq!(resolved.value, DEVELOP);
         assert_eq!(resolved.source, BaseBranchSource::Default);
     }
 
     #[test]
     fn base_branch_errors_on_an_explicitly_configured_blank_or_flag_shaped_value() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-
         let dir = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
         std::fs::write(dir.path().join("devflow.toml"), "base_branch = \"   \"\n").unwrap();
         assert!(
-            base_branch(dir.path()).is_err(),
+            base_branch_with(None, dir.path()).is_err(),
             "a whitespace-only file value must not fall back"
         );
 
@@ -1622,15 +1594,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            base_branch(dir.path()).is_err(),
+            base_branch_with(None, dir.path()).is_err(),
             "a flag-shaped file value must not fall back"
         );
 
-        drop(_env);
         let clean = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::set("DEVFLOW_BASE_BRANCH", "--upload-pack=touch /tmp/x");
         assert!(
-            base_branch(clean.path()).is_err(),
+            base_branch_with(Some("--upload-pack=touch /tmp/x".to_owned()), clean.path()).is_err(),
             "a flag-shaped env value must not fall back"
         );
     }
@@ -1639,9 +1609,11 @@ mod tests {
     /// NOT move. Only the trunk is substituted.
     #[test]
     fn git_flow_for_project_replaces_develop_only() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+        const NAME: &str = "config::tests::git_flow_for_project_replaces_develop_only";
+        if !crate::test_support::in_child_test(NAME) {
+            return run_with_base_branch_env(NAME, "");
+        }
         let dir = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
         std::fs::write(
             dir.path().join("devflow.toml"),
             "base_branch = \"workspace/example\"\n",
@@ -1659,9 +1631,12 @@ mod tests {
     /// phase branch is not the process that read `DEVFLOW_BASE_BRANCH`.
     #[test]
     fn git_flow_for_run_prefers_the_persisted_base_over_ambient_config() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+        const NAME: &str =
+            "config::tests::git_flow_for_run_prefers_the_persisted_base_over_ambient_config";
+        if !crate::test_support::in_child_test(NAME) {
+            return run_with_base_branch_env(NAME, "");
+        }
         let dir = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
         // Ambient configuration deliberately disagrees with the persisted
         // value, so the two sources are distinguishable.
         std::fs::write(
@@ -1694,9 +1669,7 @@ mod tests {
     /// review round 2 closed for the value and left open for the file.
     #[test]
     fn base_branch_refuses_an_unparseable_config_rather_than_defaulting() {
-        let _lock = ENV_MUTEX.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
         // An unterminated string: the key is present and clearly intended,
         // but the file does not parse.
         std::fs::write(
@@ -1705,7 +1678,8 @@ mod tests {
         )
         .unwrap();
 
-        let err = base_branch(dir.path()).expect_err("an unparseable config must not fall back");
+        let err = base_branch_with(None, dir.path())
+            .expect_err("an unparseable config must not fall back");
         assert!(
             err.contains("devflow.toml"),
             "message must name the file the operator has to fix: {err}"
@@ -1719,7 +1693,8 @@ mod tests {
             "base_branch = \"workspace/example\"\n",
         )
         .unwrap();
-        let resolved = base_branch(dir.path()).expect("a parseable config still resolves");
+        let resolved =
+            base_branch_with(None, dir.path()).expect("a parseable config still resolves");
         assert_eq!(resolved.value, "workspace/example");
         assert_eq!(resolved.source, BaseBranchSource::ConfigFile);
 
@@ -1727,7 +1702,8 @@ mod tests {
         // `Default` arm, not an error. Without this the test also passes
         // against a `base_branch` that treats any unreadable file as fatal.
         std::fs::remove_file(dir.path().join("devflow.toml")).unwrap();
-        let defaulted = base_branch(dir.path()).expect("a missing config is not an error");
+        let defaulted =
+            base_branch_with(None, dir.path()).expect("a missing config is not an error");
         assert_eq!(defaulted.value, DEVELOP);
         assert_eq!(defaulted.source, BaseBranchSource::Default);
     }
@@ -1739,9 +1715,11 @@ mod tests {
     /// merged the phase branch into `main`.
     #[test]
     fn git_flow_for_run_refuses_a_persisted_base_that_start_would_have_rejected() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+        const NAME: &str = "config::tests::git_flow_for_run_refuses_a_persisted_base_that_start_would_have_rejected";
+        if !crate::test_support::in_child_test(NAME) {
+            return run_with_base_branch_env(NAME, "");
+        }
         let dir = tempfile::tempdir().unwrap();
-        let _env = EnvOverride::clear("DEVFLOW_BASE_BRANCH");
         std::fs::write(
             dir.path().join("devflow.toml"),
             "base_branch = \"workspace/from-file\"\n",

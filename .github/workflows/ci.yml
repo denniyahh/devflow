@@ -10,9 +10,9 @@ name: CI
 # VM because the image has no systemd user manager, and the user-unit tests
 # it runs (scripts/check.sh service) need one (52.2 D-07b).
 #
-# BOTH `main` and `develop` require FOUR status contexts: `Test`, `Clippy`
-# and `Format` from this file, plus `Build + test in devcontainer` from
-# .github/workflows/devcontainer.yml. Renaming or removing one blocks every
+# BOTH `main` and `develop` require FIVE status contexts: `Test`, `Clippy`,
+# `Format` and `Service tests (host user manager)` from this file, plus
+# `Build + test in devcontainer` from .github/workflows/devcontainer.yml. Renaming or removing one blocks every
 # future merge to that branch, because the required check would never report.
 #
 # Check BOTH before touching a workflow's job name or existence — classic
@@ -22,7 +22,7 @@ name: CI
 #   gh api repos/denniyahh/devflow/branches/<branch>/protection
 #   gh api repos/denniyahh/devflow/rules/branches/<branch>
 #
-# `Sequential 2-CPU check` below is deliberately NOT among those four. It is
+# `Sequential 2-CPU check` below is deliberately NOT among those five. It is
 # advisory (46-CONTEXT.md D-05): it carries the local gate's load shape, which
 # is the most timing-sensitive and therefore the most flake-prone thing CI
 # runs, and making it a merge blocker on day one is the reverse of the point.
@@ -34,6 +34,7 @@ name: CI
 
 on:
   push:
+    branches: [main, develop]
   pull_request:
     branches: [main, develop]
 
@@ -72,6 +73,11 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Assert CI image matches the devcontainer definition
         run: scripts/assert-image-parity.sh "mcr.microsoft.com/devcontainers/rust:2.0.13-1-bookworm"
+      # The gate runs cargo-nextest (54.5 D-07), which the image does not ship.
+      # scripts/install-nextest.sh is its single pin site: a checksum-verified
+      # release binary, never a `cargo install` here (D-09).
+      - name: Install the pinned cargo-nextest
+        run: scripts/install-nextest.sh
       - run: scripts/check.sh test
 
   clippy:
@@ -177,6 +183,11 @@ jobs:
           echo "unpinned_nproc=$unpinned"
           echo "pinned_nproc=$pinned"
           scripts/assert-cpu-pin.sh "$CPUS" "$unpinned" "$pinned"
+      # The gate runs cargo-nextest (54.5 D-07), which the image does not ship.
+      # scripts/install-nextest.sh is its single pin site: a checksum-verified
+      # release binary, never a `cargo install` here (D-09).
+      - name: Install the pinned cargo-nextest
+        run: scripts/install-nextest.sh
       # CPU affinity is inherited across fork/exec, so rustc and the test
       # harness threads all land under this mask. `--test-threads=N` is not a
       # substitute: it throttles the harness only, leaving compilation free.
@@ -194,7 +205,7 @@ jobs:
           "${CPU_PIN[@]}" scripts/check.sh all
 
   # ADVISORY, not required — like `Sequential 2-CPU check`, it is not among the
-  # four required contexts in the header comment. `cargo deny` reads the live
+  # required contexts in the header comment. `cargo deny` reads the live
   # RustSec advisory database, so a newly published advisory can turn this red
   # on a PR that changed nothing: worth seeing, not worth wedging a merge on.
   # Neither tool ships in the pinned image, so the job installs the versions
@@ -213,9 +224,8 @@ jobs:
         run: scripts/install-dep-tools.sh
       - run: scripts/check.sh deps
 
-  # ADVISORY for now, not among the four required contexts in the header:
-  # making it required is an operator step once it is seen green on GitHub
-  # (52.2-18). Last job on purpose: ci_parity_guards'
+  # One of the required contexts in the header (both rulesets list it). Last
+  # job on purpose: ci_parity_guards'
   # job_splitter_finds_exactly_the_live_ci_jobs compares the keys in file order.
   service:
     name: Service tests (host user manager)
@@ -232,12 +242,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      - name: Install cargo-nextest
-        # 0.9.152 is what `cargo nextest --version` printed on the developer
-        # host when this job was written (52.2-03).
-        run: |
-          set -euo pipefail
-          cargo install --locked cargo-nextest --version 0.9.152
+      # scripts/check.sh service runs cargo-nextest; scripts/install-nextest.sh
+      # is its single pin site (54.5 D-09), the same installer every gate path runs.
+      - name: Install the pinned cargo-nextest
+        run: scripts/install-nextest.sh
       - name: Negative control (target fails with the user bus unset)
         # A PROXY for an unreachable user manager, not a missing one: unsetting
         # the bus variables leaves `systemctl --user` nothing to connect

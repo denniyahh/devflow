@@ -2243,9 +2243,9 @@ mod tests {
     }
 
     /// `wait` with its deadline already passed over `phase`'s abort, with `lines` event
-    /// lines and `gates` gate files of other phases before it; the outcome and how long
-    /// it took.
-    fn wait_over_history(lines: usize, gates: u32) -> (WaitOutcome, Duration) {
+    /// lines and `gates` gate files of other phases before it; the outcome, how long it
+    /// took, and how long one read-and-parse pass over the same event log took.
+    fn wait_over_history(lines: usize, gates: u32) -> (WaitOutcome, Duration, Duration) {
         use std::fmt::Write as _;
         let dir = tempfile::tempdir().unwrap();
         let (root, phase) = (dir.path(), PhaseId::new(7654));
@@ -2272,21 +2272,40 @@ mod tests {
             "workflow_aborted",
             serde_json::json!({ "reason": "ended" }),
         );
+        let one_pass = one_log_pass(&log);
         let started = Instant::now();
         let outcome = wait(root, phase, &WaitFrom::Now, started);
-        (outcome, started.elapsed())
+        (outcome, started.elapsed(), one_pass)
+    }
+
+    /// How long reading `log` and parsing each of its lines once takes on this machine.
+    fn one_log_pass(log: &Path) -> Duration {
+        let started = Instant::now();
+        let text = std::fs::read_to_string(log).unwrap();
+        let parsed = text
+            .lines()
+            .filter(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
+            .count();
+        assert_eq!(parsed, text.lines().count(), "premise: every line parses");
+        started.elapsed()
     }
 
     #[test]
     fn a_large_history_does_not_delay_the_first_poll() {
-        let (large, large_took) = wait_over_history(100_000, 2_000);
-        let (empty, empty_took) = wait_over_history(0, 0);
-        eprintln!("large history: {large_took:?}; empty history: {empty_took:?}");
+        /// The first poll may cost a few passes over the log, never one per gate or line.
+        const MAX_PASSES: u32 = 3;
+        /// Fixed costs no history causes (the state check, the gate directory).
+        const FIXED_COST: Duration = Duration::from_millis(250);
+        let (large, large_took, one_pass) = wait_over_history(100_000, 2_000);
+        let (empty, empty_took, _) = wait_over_history(0, 0);
+        eprintln!(
+            "large history: {large_took:?}; one pass over it: {one_pass:?}; empty history: {empty_took:?}"
+        );
         assert_eq!(large.code, 1, "{}", large.line);
         assert_eq!(large, empty, "the same stop over both histories");
         assert!(
-            large_took < WAIT_BOUND / 2,
-            "the large history took {large_took:?}"
+            large_took < one_pass * MAX_PASSES + FIXED_COST,
+            "the large history took {large_took:?}, over {MAX_PASSES} passes of {one_pass:?}"
         );
     }
 

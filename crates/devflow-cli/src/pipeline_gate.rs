@@ -455,7 +455,7 @@ pub(crate) fn notify_run_end(
     kind: StopKind,
     context: &str,
 ) {
-    gates::fire_gate_notify_with_fallback(state.phase, stage, context, false, None);
+    crate::gate_notify::fire(state.phase, stage, context, false, None, &|| false);
     events::emit(
         project_root,
         state.phase,
@@ -1047,9 +1047,7 @@ pub(crate) fn fire_gate_notify_events(
             "gate_id": gate_id,
         }),
     );
-    gates::fire_gate_notify_with_fallback_cancellable(
-        phase, stage, context, unexpected, notify_cmd, cancel,
-    );
+    crate::gate_notify::fire(phase, stage, context, unexpected, notify_cmd, cancel);
     events::emit(
         project_root,
         phase,
@@ -1084,12 +1082,14 @@ pub(crate) struct QuestionNotifyWatch {
 }
 
 impl QuestionNotifyWatch {
-    /// Start watching `stage`'s question gate, or `None` when this process has no
-    /// notify command (unset or empty), so no thread runs for nothing. A thread that
+    /// Start watching `stage`'s question gate, or `None` when this process runs no
+    /// notify command (not armed, or the variable unset or empty), so no thread runs
+    /// for nothing. A thread that
     /// cannot be started is said on stderr and watches nothing.
     pub(crate) fn engage(project_root: &Path, phase: PhaseId, stage: Stage) -> Option<Self> {
-        let env = std::env::var_os(gates::GATE_NOTIFY_CMD_ENV);
-        gates::resolve_gate_notify_cmd(env.as_deref(), None)?;
+        if !crate::gate_notify::command_configured() {
+            return None;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let root = project_root.to_path_buf();
@@ -1188,7 +1188,7 @@ fn notify_question_gate(
         stop.load(Ordering::SeqCst)
             || !read_gate_file(root, phase, stage).is_some_and(|gate| gate.gate_id == gate_id)
     };
-    gates::fire_gate_notify_with_fallback_cancellable(phase, stage, &context, false, None, &cancel);
+    crate::gate_notify::fire(phase, stage, &context, false, None, &cancel);
     events::emit(
         root,
         phase,
@@ -1464,7 +1464,12 @@ pub(crate) fn read_gate_file(
     stage: Stage,
 ) -> Option<GateFile> {
     let text = std::fs::read_to_string(Gates::gate_path(project_root, phase, stage)).ok()?;
-    serde_json::from_str(&text).ok()
+    parse_gate_file(&text)
+}
+
+/// `text` as a gate file, or `None` when it does not parse.
+pub(crate) fn parse_gate_file(text: &str) -> Option<GateFile> {
+    serde_json::from_str(text).ok()
 }
 
 /// The context of a gate reopened after `refusal` (R10, never silent): what
@@ -2209,7 +2214,6 @@ mod tests {
             std::env::var_os(devflow_core::test_support::CHILD_TEST_ENV).is_some(),
             "abort-fixture test must run in a child with an agent-free PATH (999.80)"
         );
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2257,7 +2261,6 @@ mod tests {
     fn repeated_code_to_validate_transition_is_idempotent_on_the_counter() {
         const NAME: &str = "pipeline_gate::tests::repeated_code_to_validate_transition_is_idempotent_on_the_counter";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2340,7 +2343,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::consecutive_failures_are_independent_across_phases";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2506,6 +2508,7 @@ mod tests {
             run_in_a_child(NAME, None);
             return;
         }
+        crate::gate_notify::arm();
         let sentinels = tempfile::tempdir().unwrap();
         let sentinel = sentinels.path().join("state-command-fired");
 
@@ -2536,6 +2539,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
 
         run_a_gate_entry(PhaseId::new(5193), None);
     }
@@ -2628,6 +2632,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5541), Stage::Code);
@@ -2666,6 +2671,7 @@ mod tests {
             run_in_a_child(NAME, None);
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5542), Stage::Code);
@@ -2688,6 +2694,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5543), Stage::Code);
@@ -2713,6 +2720,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "; sleep 600");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5544), Stage::Code);
@@ -2769,6 +2777,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5561);
@@ -2797,6 +2806,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5562);
@@ -2901,6 +2911,7 @@ mod tests {
             run_with_an_appending_hook(NAME, "");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (phase, stage) = (PhaseId::new(5545), Stage::Code);
@@ -3356,7 +3367,6 @@ mod tests {
     fn transition_commits_only_its_fields() {
         const NAME: &str = "pipeline_gate::tests::transition_commits_only_its_fields";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -3418,7 +3428,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::a_pause_committed_after_the_copy_loaded_halts_the_transition";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5411);
@@ -3458,7 +3467,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::without_a_pause_the_transition_enters_the_next_stage";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -3540,7 +3548,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::a_pause_halts_the_gap_closure_move_from_validate_to_plan";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5414);
@@ -3625,7 +3632,6 @@ mod tests {
     fn a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix() {
         const NAME: &str = "pipeline_gate::tests::a_pause_halts_the_auto_loop_back_from_validate_to_code_keeping_the_fix";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5421);
@@ -3697,7 +3703,6 @@ mod tests {
     fn without_a_pause_the_auto_loop_back_launches_code() {
         const NAME: &str = "pipeline_gate::tests::without_a_pause_the_auto_loop_back_launches_code";
         enter_path_isolated_child!(NAME, agent_free_git_only_path_dir());
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5422);
@@ -3756,7 +3761,6 @@ mod tests {
     fn a_transition_clears_the_persisted_code_fix() {
         const NAME: &str = "pipeline_gate::tests::a_transition_clears_the_persisted_code_fix";
         enter_path_isolated_child!(NAME, waiting_codex_dir());
-        let _guard = env_lock();
         let code_state = |root: &Path, phase: PhaseId| {
             init_repo(root);
             let mut state =
@@ -3883,7 +3887,6 @@ mod tests {
         const NAME: &str =
             "pipeline_gate::tests::leaving_the_relaunched_stage_clears_the_relaunch_note";
         enter_path_isolated_child!(NAME, waiting_codex_dir());
-        let _guard = env_lock();
 
         // `transition` out of Plan and out of Code, each launching the next stage.
         for (number, from, to) in [
@@ -4823,6 +4826,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5433);
@@ -4860,6 +4864,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 

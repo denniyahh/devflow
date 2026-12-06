@@ -1195,12 +1195,27 @@ fn await_bound_answer(
 #[cfg(test)]
 const TEST_HOLD_WAIT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
+thread_local! {
+    /// The stages [`run_one_stage`] has begun on this runner thread, so the
+    /// `after_stop_check` hold skips the runner's first stage (run with the stop
+    /// token already engaged) and holds only before a later one.
+    static RUNNER_STAGES_BEGUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Test-only hold point (50-13): inside a supervisor's own advance (a stop
 /// token engaged), when `DEVFLOW_TEST_HOLD` is `<point>:<path>` for this
 /// `point`, write `<path>.held` and wait (bounded by [`TEST_HOLD_WAIT`]) until
 /// `<path>` exists, so a test can land a stop, a signal or a kill in a chosen
 /// window. A launch made outside an advance (the test's own first launch)
 /// never holds. Compiled out of non-test builds, together with every call.
+///
+/// Stop handshake (54.5-10, #333): a release whose content is `stop` returns
+/// only once this thread's stop token reads set, and then writes
+/// `<path>.stop-seen`. The signal dispatcher sets the token asynchronously
+/// after a SIGTERM, so a plain release can outrun it and let the held runner
+/// pass a stop check before the stop lands. On timeout nothing is written, so
+/// the test fails naming the handshake. Any other content releases at once.
 #[cfg(test)]
 pub(crate) fn test_hold(point: &str) {
     if with_stop_token(|_| ()).is_none() {
@@ -1220,6 +1235,15 @@ pub(crate) fn test_hold(point: &str) {
     let deadline = std::time::Instant::now() + TEST_HOLD_WAIT;
     while !release.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if std::fs::read_to_string(release).is_ok_and(|content| content == "stop") {
+        let stop_set = || with_stop_token(StopToken::stop_requested) == Some(true);
+        while !stop_set() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if stop_set() {
+            let _ = std::fs::write(format!("{path}.stop-seen"), "");
+        }
     }
 }
 
@@ -1441,9 +1465,7 @@ pub(crate) fn notify_within_stop_bound(
 ) {
     let started = std::time::Instant::now();
     let cancel = || started.elapsed() >= STOP_NOTIFY_BOUND;
-    devflow_core::gates::fire_gate_notify_with_fallback_cancellable(
-        phase, stage, context, false, None, &cancel,
-    );
+    crate::gate_notify::fire(phase, stage, context, false, None, &cancel);
     events::emit(
         project_root,
         phase,
@@ -1526,9 +1548,16 @@ fn run_one_stage(
     if token.stop_requested() {
         return Ok(Ok(None));
     }
+    // After the pre-launch check, before a stage after the runner's first begins.
+    #[cfg(test)]
+    if RUNNER_STAGES_BEGUN.with(std::cell::Cell::get) >= 1 {
+        test_hold("after_stop_check");
+    }
     if let Err(err) = begin_runner_stage(&launch) {
         return Ok(Err(err));
     }
+    #[cfg(test)]
+    RUNNER_STAGES_BEGUN.with(|begun| begun.set(begun.get() + 1));
     let stage = launch.state.stage;
     let agent = launch.state.agent;
     let relaunch = launch.relaunch.clone();
@@ -3995,10 +4024,198 @@ mod tests {
         );
     }
 
-    /// The 48-09 D-09 ENV_MUTEX-guarded `set_var`/`remove_var` calls already
-    /// in this crate's tests (preflight 19, pipeline_launch 7, pipeline_gate
-    /// 6, pipeline_outcomes 4; counted 2026-10-14 and again 2026-10-16).
-    const GUARDED_ENV_MUTATION_CEILING: usize = 36;
+    /// The core notify runners and the variable they read, spelled through `concat!` so
+    /// this file adds nothing to its own scan.
+    const NOTIFY_BYPASS_IDENTIFIERS: [&str; 4] = [
+        concat!("fire_gate", "_notify"),
+        concat!("fire_gate", "_notify_with_fallback"),
+        concat!("fire_gate", "_notify_with_fallback_cancellable"),
+        concat!("GATE_NOTIFY", "_CMD_ENV"),
+    ];
+
+    /// Each whole-identifier use of [`NOTIFY_BYPASS_IDENTIFIERS`] in comment-stripped
+    /// `source` before its top-level `mod tests {` line. A match is whole when the
+    /// characters on both sides are not `[A-Za-z0-9_]`, so `fire_gate_notify_events`
+    /// is not a use of `fire_gate_notify`.
+    fn notify_bypasses(source: &str) -> Vec<&'static str> {
+        let production = code_lines(source)
+            .take_while(|line| *line != "mod tests {")
+            .collect::<Vec<_>>()
+            .join("\n");
+        let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut found = Vec::new();
+        for identifier in NOTIFY_BYPASS_IDENTIFIERS {
+            for (at, _) in production.match_indices(identifier) {
+                let before = production[..at].chars().next_back();
+                let after = production[at + identifier.len()..].chars().next();
+                if !before.is_some_and(is_ident) && !after.is_some_and(is_ident) {
+                    found.push(identifier);
+                }
+            }
+        }
+        found
+    }
+
+    /// #372: CLI production code reaches the operator's notify command only through
+    /// `gate_notify::fire`, which runs nothing in an unarmed process, and reads the
+    /// variable only in `gate_notify.rs`.
+    #[test]
+    fn cli_production_code_runs_the_notify_hook_only_through_gate_notify() {
+        let planted = concat!(
+            "    devflow_core::gates::fire_gate",
+            "_notify_with_fallback(phase, stage, context, false, None);\n"
+        );
+        assert_eq!(
+            notify_bypasses(planted).len(),
+            1,
+            "planted control: a direct core notify call must be flagged"
+        );
+        let look_alike = concat!("    fire_gate", "_notify_events(root, phase, stage);\n");
+        assert!(
+            notify_bypasses(look_alike).is_empty(),
+            "planted control: fire_gate_notify_events is not a core notify call"
+        );
+
+        let mut offenders = Vec::new();
+        for path in cli_source_files() {
+            if path.ends_with("src/gate_notify.rs") || path.ends_with("src/test_support.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for identifier in notify_bypasses(&source) {
+                offenders.push(format!("{}: {identifier}", path.display()));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "CLI production code must run the notify hook only through gate_notify: {offenders:#?}"
+        );
+    }
+
+    /// The helpers that set or clear the notify variable on a child test's `Command`,
+    /// spelled through `concat!` so this file adds nothing to its own scan.
+    const NOTIFY_CHILD_HELPERS: [&str; 4] = [
+        concat!("notify_lines_from", "_a_child"),
+        concat!("run_in_a", "_child("),
+        concat!("run_with_an", "_appending_hook("),
+        concat!("the_finish_notify", "_context_from_a_child("),
+    ];
+
+    /// The child tests that stay unarmed: they prove an unarmed process runs nothing.
+    const UNARMED_NOTIFY_CHILD_TESTS: [&str; 2] = [
+        "an_unarmed_refused_relaunch_never_runs_the_notify_command",
+        "an_unarmed_staleness_refusal_never_runs_the_notify_command",
+    ];
+
+    /// Each test in comment-stripped `source` that calls one of
+    /// [`NOTIFY_CHILD_HELPERS`], by name, with whether it arms. A test runs from its
+    /// `#[test]` line to its function's closing `    }`, so a helper defined after it
+    /// is not part of it.
+    fn notify_child_tests(source: &str) -> Vec<(String, bool)> {
+        let arm = concat!("gate_notify::", "arm()");
+        let mut tests = Vec::new();
+        let mut lines = code_lines(source);
+        while let Some(line) = lines.next() {
+            if line.trim() != "#[test]" {
+                continue;
+            }
+            let body: Vec<&str> = lines.by_ref().take_while(|line| *line != "    }").collect();
+            let calls_a_helper = body
+                .iter()
+                .any(|line| NOTIFY_CHILD_HELPERS.iter().any(|h| line.contains(h)));
+            if !calls_a_helper {
+                continue;
+            }
+            let name = body
+                .iter()
+                .find_map(|line| line.trim_start().strip_prefix("fn "))
+                .and_then(|rest| rest.split('(').next())
+                .unwrap_or("<unnamed>");
+            let arms = body.iter().any(|line| line.contains(arm));
+            tests.push((name.to_string(), arms));
+        }
+        tests
+    }
+
+    /// The tests [`notify_child_tests`] finds unarmed, less the exempt regression tests.
+    fn unarmed_notify_child_tests(source: &str) -> Vec<String> {
+        notify_child_tests(source)
+            .into_iter()
+            .filter(|(name, arms)| !arms && !UNARMED_NOTIFY_CHILD_TESTS.contains(&name.as_str()))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// #372 (R1-C4): a child test whose parent sets or clears the notify variable arms
+    /// its child branch, or a negative child would pass without reaching the logic it
+    /// guards; only the two regression tests that prove an unarmed process runs
+    /// nothing stay unarmed.
+    #[test]
+    fn every_notify_child_test_arms_its_child_branch() {
+        let chunk = |name: &str, arming: &str| {
+            format!(
+                "    #[test]\n    fn {name}() {{\n        if !in_child_test(NAME) {{\n            \
+                 {}NAME, None);\n            return;\n        }}\n{arming}        work();\n    }}\n",
+                NOTIFY_CHILD_HELPERS[1]
+            )
+        };
+        assert_eq!(
+            unarmed_notify_child_tests(&chunk("a_child", "")),
+            vec!["a_child".to_string()],
+            "planted control: an unarmed child calling the helper must be reported"
+        );
+        let arming = concat!("        crate::gate_notify::", "arm();\n");
+        assert!(
+            unarmed_notify_child_tests(&chunk("a_child", arming)).is_empty(),
+            "planted control: an armed child must not be reported"
+        );
+        assert!(
+            unarmed_notify_child_tests(&chunk(UNARMED_NOTIFY_CHILD_TESTS[0], "")).is_empty(),
+            "planted control: an exempt regression test must not be reported"
+        );
+
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        let mut seen = Vec::new();
+        for file in [
+            "pipeline_gate.rs",
+            "pipeline_launch.rs",
+            "pipeline_outcomes.rs",
+            "staleness.rs",
+        ] {
+            let source = std::fs::read_to_string(src.join(file)).unwrap();
+            seen.extend(
+                notify_child_tests(&source)
+                    .into_iter()
+                    .map(|(name, _)| name),
+            );
+            for name in unarmed_notify_child_tests(&source) {
+                offenders.push(format!("{file}: {name}"));
+            }
+        }
+        // The live scan must reach the real child tests: both exempt tests (one in
+        // pipeline_outcomes.rs, one in staleness.rs) and the 18 armed callers counted
+        // when this scan was written.
+        for exempt in UNARMED_NOTIFY_CHILD_TESTS {
+            assert!(
+                seen.iter().any(|name| name == exempt),
+                "{exempt} not seen: {seen:?}"
+            );
+        }
+        assert!(
+            seen.len() >= 20,
+            "too few notify child tests seen: {seen:?}"
+        );
+        assert!(
+            offenders.is_empty(),
+            "every notify child test arms its child branch: {offenders:#?}"
+        );
+    }
+
+    /// The `set_var`/`remove_var` calls this crate may hold: none. 54.5 (#286)
+    /// moved the last ones onto child Commands and deleted the former env
+    /// lock; `tests/test_home_isolation.rs` guards both crates.
+    const GUARDED_ENV_MUTATION_CEILING: usize = 0;
 
     /// The process-env mutators, spelled through `concat!` so this file adds
     /// nothing to its own scan.
@@ -4052,9 +4269,8 @@ mod tests {
     }
 
     /// 50-10 Task 2: the hermetic variables reach a child test process only
-    /// through `extra_env`, never through a process-global mutation, and this
-    /// plan adds no other process-env mutation to the crate (the 36 guarded
-    /// 48-09 calls stay as they are).
+    /// through `extra_env`, never through a process-global mutation, and the
+    /// crate holds no other process-env mutation (54.5 #286).
     #[test]
     fn cli_source_sets_no_hermetic_env_var_and_adds_no_process_env_mutation() {
         let split_call = concat!(
@@ -4105,10 +4321,10 @@ mod tests {
             hermetic.is_empty(),
             "the hermetic variables must reach a child only through extra_env: {hermetic:#?}"
         );
-        assert!(
-            total <= GUARDED_ENV_MUTATION_CEILING,
-            "CLI source holds {total} set_var/remove_var calls, more than the \
-             {GUARDED_ENV_MUTATION_CEILING} ENV_MUTEX-guarded 48-09 calls"
+        assert_eq!(
+            total, GUARDED_ENV_MUTATION_CEILING,
+            "CLI source holds {total} set_var/remove_var calls; it must hold none \
+             (54.5 #286): set the variable on the child Command"
         );
     }
     /// 20c (review: Codex MEDIUM — resume semantics): a phase halted by
@@ -4136,7 +4352,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -4219,7 +4434,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4280,7 +4494,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4371,7 +4584,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4414,7 +4626,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4465,7 +4676,6 @@ mod tests {
         if run_resume_timeout_child(NAME).is_some() {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4509,7 +4719,6 @@ mod tests {
         if run_resume_timeout_child(NAME).is_some() {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4572,7 +4781,6 @@ mod tests {
         if run_resume_timeout_child(NAME).is_some() {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4621,7 +4829,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4686,7 +4893,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4784,7 +4990,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4845,7 +5050,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4924,7 +5128,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -4994,7 +5197,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5032,7 +5234,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5079,7 +5280,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5124,7 +5324,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5171,7 +5370,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5215,7 +5413,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5258,7 +5455,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5306,7 +5502,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -5446,7 +5641,6 @@ mod tests {
     fn a_resume_that_opens_no_gate_sets_the_pending_answer_aside_and_relaunches() {
         const NAME: &str = "pipeline_launch::tests::a_resume_that_opens_no_gate_sets_the_pending_answer_aside_and_relaunches";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5509,7 +5703,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::resume_reports_the_answers_it_set_aside_for_the_closed_gate";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5621,7 +5814,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::resume_says_nothing_of_a_claimed_pair_at_another_stage";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5651,7 +5843,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::resume_reports_a_claimed_pair_whose_gate_file_is_gone";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5693,7 +5884,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5764,7 +5954,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5826,7 +6015,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5881,7 +6069,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -5934,7 +6121,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -6017,7 +6203,6 @@ mod tests {
             assert!(printed.contains("so the run is live"), "{printed}");
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(85);
         let result = resume_with_launch_end(
@@ -6042,7 +6227,6 @@ mod tests {
         if run_resume_timeout_child(NAME).is_some() {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(86);
         let error = resume_with_launch_end(
@@ -6077,7 +6261,6 @@ mod tests {
         if run_resume_timeout_child(NAME).is_some() {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(87);
         let error = resume_with_launch_end(
@@ -6107,7 +6290,6 @@ mod tests {
         if run_resume_timeout_child(NAME).is_some() {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(88);
         let error =
@@ -6138,7 +6320,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -6187,7 +6368,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -6285,7 +6465,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -6319,7 +6498,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -6353,7 +6531,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -6409,7 +6586,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -6495,7 +6671,6 @@ mod tests {
         if parent_of_a_claude_and_codex_child(NAME, &[]) {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5144);
@@ -6525,7 +6700,6 @@ mod tests {
         if parent_of_a_claude_and_codex_child(NAME, &[]) {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -6570,7 +6744,6 @@ mod tests {
         if parent_of_a_claude_and_codex_child(NAME, &[]) {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5145);
@@ -6610,7 +6783,7 @@ mod tests {
         ) {
             return;
         }
-        let _guard = env_lock();
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5146);
@@ -6654,7 +6827,7 @@ mod tests {
         ) {
             return;
         }
-        let _guard = env_lock();
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5147);
@@ -6975,8 +7148,6 @@ mod tests {
     /// per-stage `preflight` hook instead of here.
     #[test]
     fn canary_runs_once_per_run() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7040,8 +7211,6 @@ mod tests {
     /// widening. Phase 52 removed the Claude legacy opt-out this test used before.
     #[test]
     fn canary_gate_only_applies_to_the_stream_launch_path() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7105,8 +7274,6 @@ mod tests {
     /// below fail for a reason that has nothing to do with what is under test.
     #[test]
     fn canary_gate_still_fires_for_a_widened_stage_without_the_opt_out() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7147,8 +7314,6 @@ mod tests {
     /// (a silent capability downgrade).
     #[test]
     fn absent_canary_refuses_to_launch() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7190,8 +7355,6 @@ mod tests {
     /// carries is a FALSE refusal).
     #[test]
     fn unverified_canary_refuses_to_launch_with_a_distinct_message() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7242,7 +7405,6 @@ mod tests {
     /// "both always say the same thing".
     #[test]
     fn recorded_canary_refusal_agrees_with_canary_gate_on_every_recorded_outcome() {
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7302,8 +7464,6 @@ mod tests {
     /// D-15: every run carries evidence of what was verified when.
     #[test]
     fn canary_outcome_is_persisted_and_emitted() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7355,8 +7515,6 @@ mod tests {
     /// Claude event, and reads `agy --version` rather than `claude --version`.
     #[test]
     fn antigravity_canary_outcome_emits_antigravity_provenance() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -7402,7 +7560,6 @@ mod tests {
     fn launch_stage_inner_refuses_at_code_when_the_canary_cannot_confirm() {
         const NAME: &str = "pipeline_launch::tests::launch_stage_inner_refuses_at_code_when_the_canary_cannot_confirm";
         enter_agent_free_child!(NAME, "claude");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -7967,8 +8124,6 @@ mod tests {
     /// could select legacy.
     #[test]
     fn parse_failure_does_not_trigger_a_fallback() {
-        let _guard = env_lock();
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -8783,7 +8938,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::a_handoff_reruns_the_delivery_canary_for_the_new_agent";
         enter_agent_free_child!(NAME, "claude");
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -8856,7 +9010,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::the_handoff_event_records_the_tree_it_hands_over";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -8918,7 +9071,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -9004,7 +9156,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let below_ceiling = mode::MAX_INFRA_FAILURES - 1;
 
         let with_fallback = tempfile::tempdir().unwrap();
@@ -9058,7 +9209,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::a_rate_limit_after_the_one_hop_waits_at_the_gate";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
         for (phase, fallback, consumed) in [
             (PhaseId::new(5166), AgentKind::Codex, true),
             (PhaseId::new(5167), AgentKind::Claude, false),
@@ -9107,7 +9257,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5168);
@@ -9270,7 +9419,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let codex = agents::driver_for(AgentKind::Codex);
         let code_prompt = |phase: PhaseId, fix: Option<prompt::FixType>| {
             codex.render_prompt(&prompt::StageIntent::Code {
@@ -9327,7 +9475,6 @@ mod tests {
     /// advances (here to its `--until plan` stop, so nothing launches).
     #[test]
     fn advance_refuses_a_stopped_state() {
-        let _guard = env_lock();
         for stopped in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -9375,7 +9522,6 @@ mod tests {
     /// `--until plan` stop with no gate.
     #[test]
     fn a_plan_success_over_an_uncommitted_plan_opens_the_plan_failure_gate() {
-        let _guard = env_lock();
         for committed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -9439,7 +9585,6 @@ mod tests {
     /// `--until plan` stop) and records no abort.
     #[test]
     fn the_abort_request_is_consumed_by_the_abort() {
-        let _guard = env_lock();
         for requested in [Some("stop"), None] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -9645,7 +9790,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5444);
         let (halted, probe) = plan_stage_end(dir.path(), phase, true, true);
@@ -9669,7 +9813,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5445);
         let (halted, probe) = plan_stage_end(dir.path(), phase, false, true);
@@ -9690,7 +9833,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5446);
         let (_, probe) = plan_stage_end(dir.path(), phase, false, false);
@@ -9751,7 +9893,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5447);
         let (halted, probe) = gate_answer_after(dir.path(), phase, true);
@@ -9794,7 +9935,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5448);
         let (_, probe) = gate_answer_after(dir.path(), phase, false);
@@ -9898,7 +10038,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5471);
         let (halted, probe) = relaunch_answer_after(
@@ -9932,7 +10071,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5472);
         let retry = crate::pipeline_outcomes::Answer::Approve(
@@ -9961,7 +10099,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5473);
         let (halted, probe) = relaunch_answer_after(
@@ -9995,7 +10132,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5474);
         let (_, probe) = relaunch_answer_after(
@@ -10025,7 +10161,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let phase = PhaseId::new(5475);
         let (_, probe) = relaunch_answer_after(
@@ -10056,7 +10191,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -10182,7 +10316,6 @@ mod tests {
     /// `agent_exited` and no abort, and routes its outcome to its `--until` stop.
     #[test]
     fn an_abort_published_before_the_server_died_still_ends_the_run() {
-        let _guard = env_lock();
         for answered in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -10378,7 +10511,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let codex = agents::driver_for(AgentKind::Codex);
         let code_prompt = |phase: PhaseId, fix: Option<prompt::FixType>| {
             codex.render_prompt(&prompt::StageIntent::Code {
@@ -10460,7 +10592,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let codex = agents::driver_for(AgentKind::Codex);
 
         let gaps_dir = tempfile::tempdir().unwrap();
@@ -10549,7 +10680,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let codex = agents::driver_for(AgentKind::Codex);
         let code_prompt = |phase: PhaseId, fix: Option<prompt::FixType>| {
             codex.render_prompt(&prompt::StageIntent::Code {
@@ -10619,7 +10749,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let gaps = Some(prompt::FixType::GapsOnly);
 
         let resume_dir = tempfile::tempdir().unwrap();
@@ -10723,7 +10852,6 @@ mod tests {
             devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, NAME);
             return;
         }
-        let _guard = env_lock();
         let codex = agents::driver_for(AgentKind::Codex);
 
         for (number, stage, infra) in [
@@ -11067,6 +11195,7 @@ mod tests {
             }
             return;
         }
+        crate::gate_notify::arm();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -11105,7 +11234,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::resume_records_a_new_launch_id_before_it_launches";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -11143,7 +11271,6 @@ mod tests {
     fn resume_clears_a_recorded_launch_failure() {
         const NAME: &str = "pipeline_launch::tests::resume_clears_a_recorded_launch_failure";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -11175,7 +11302,6 @@ mod tests {
         if run_resume_timeout_child(NAME).is_some() {
             return;
         }
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init_repo(root);
@@ -11217,7 +11343,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::resume_commits_its_unstop_and_keeps_a_concurrent_field";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -11279,7 +11404,6 @@ mod tests {
         const NAME: &str =
             "pipeline_launch::tests::resume_no_auto_answer_is_refused_when_already_off";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -11306,7 +11430,6 @@ mod tests {
     fn resume_no_auto_answer_is_refused_when_auto_answer_is_not_enabled() {
         const NAME: &str = "pipeline_launch::tests::resume_no_auto_answer_is_refused_when_auto_answer_is_not_enabled";
         enter_agent_free_child!(NAME, "codex");
-        let _guard = env_lock();
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -12430,7 +12553,6 @@ mod tests {
         if parent_of_a_past_reset_claude_child(NAME) {
             return;
         }
-        let _guard = env_lock();
         for (offset, (stopped, used)) in [(false, true), (true, true), (false, false)]
             .into_iter()
             .enumerate()
@@ -12491,7 +12613,6 @@ mod tests {
     /// The child half of a runner stop-ordering test: a Claude/Supervise state at `stage`
     /// in [`runner_child_root`], run by [`run_runner`], which must return `expected`.
     fn run_runner_in_stop_child(phase: PhaseId, stage: Stage, expected: i32, what: &str) {
-        let _guard = env_lock();
         let root = runner_child_root();
         std::fs::create_dir_all(&root).unwrap();
         init_repo(&root);
@@ -12525,15 +12646,17 @@ mod tests {
     /// The parent half of a runner stop-ordering test: run `name` in a hermetic child
     /// whose `claude` prints `marker`, with GSD answering `gsd` and `DEVFLOW_TEST_HOLD` at
     /// `hold`. With `approve`, approve the Validate gate once it opens. Once the hold is
-    /// reached, SIGTERM the child (the runner) and release it; return the hold dir and
-    /// the child's repo root once the child passed.
+    /// reached, SIGTERM the child (the runner) and release it; return the hold dir, the
+    /// child's repo root once the child passed, and `phase`'s `stage_launched` count
+    /// read when the hold was reached (before the SIGTERM).
     fn run_runner_stop_child(
         name: &str,
+        phase: PhaseId,
         hold: &str,
         marker: &str,
         gsd: &[devflow_core::gsd_reader::GsdStatus],
         approve: Option<PhaseId>,
-    ) -> (tempfile::TempDir, PathBuf) {
+    ) -> (tempfile::TempDir, PathBuf, usize) {
         let path_dir = runner_claude_dir(marker);
         let hold_dir = tempfile::Builder::new()
             .prefix("dfh")
@@ -12578,6 +12701,7 @@ mod tests {
         if !poll_until(TEST_HOLD_WAIT, || held.exists()) {
             fail(&mut child, format!("the hold was never reached: {hold}"));
         }
+        let launched_at_hold = stage_launched_count(&root, phase);
         let pid = libc::pid_t::try_from(child.id()).expect("a pid_t");
         // SAFETY: a plain kill(2) on the child this test spawned and has not reaped.
         assert_eq!(
@@ -12585,7 +12709,11 @@ mod tests {
             0,
             "SIGTERM the runner"
         );
-        std::fs::write(&release, "").unwrap();
+        // Release with `stop`: the held runner returns only once its stop token reads
+        // set. Published by rename, so the hold never reads a created-but-empty file.
+        let staged = hold_dir.path().join("release.tmp");
+        std::fs::write(&staged, "stop").unwrap();
+        std::fs::rename(&staged, &release).unwrap();
         if !poll_until(HANDOFF_STEP_WAIT, || {
             child.try_wait().is_ok_and(|status| status.is_some())
         }) {
@@ -12597,8 +12725,13 @@ mod tests {
         let output = child
             .wait_with_output()
             .expect("collect the child's output");
+        assert!(
+            hold_dir.path().join("release.stop-seen").exists(),
+            "the held runner never saw its stop token set; events:\n{}",
+            events()
+        );
         devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
-        (hold_dir, root)
+        (hold_dir, root, launched_at_hold)
     }
 
     /// A killed child's output, for a failure message.
@@ -12638,8 +12771,9 @@ mod tests {
             return;
         }
         use devflow_core::gsd_reader::GsdStatus;
-        let (_hold, root) = run_runner_stop_child(
+        let (_hold, root, _) = run_runner_stop_child(
             NAME,
+            phase,
             "after_commit",
             RUNNER_PASS_MARKER,
             &[GsdStatus::Passed, GsdStatus::GapsFound],
@@ -12678,8 +12812,9 @@ mod tests {
             return;
         }
         use devflow_core::gsd_reader::GsdStatus;
-        let (_hold, root) = run_runner_stop_child(
+        let (_hold, root, _) = run_runner_stop_child(
             NAME,
+            phase,
             "after_commit",
             RUNNER_PASS_MARKER,
             &[GsdStatus::Passed, GsdStatus::Passed],
@@ -12719,8 +12854,9 @@ mod tests {
             run_runner_in_stop_child(phase, Stage::Plan, STOPPED_EXIT_CODE, "stop not recorded");
             return;
         }
-        let (_hold, root) = run_runner_stop_child(
+        let (_hold, root, _) = run_runner_stop_child(
             NAME,
+            phase,
             "before_runner_stage",
             SUCCESS_MARKER,
             &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
@@ -12730,6 +12866,47 @@ mod tests {
             stage_launched_count(&root, phase),
             1,
             "the next stage launched after a stop"
+        );
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert!(
+            state.stopped && !state.finished,
+            "stop not recorded: {state:?}"
+        );
+        assert_eq!(
+            events_named(&root, "runner_stopped").len(),
+            1,
+            "stop not recorded: no runner_stopped event"
+        );
+    }
+
+    /// D-19 ordering (b), #333: a stop whose token is set after `run_one_stage`'s
+    /// pre-launch check (held at `after_stop_check` on the runner's second stage, with
+    /// one stage launched) lets that one stage launch, then stops the run: two
+    /// `stage_launched`, the run stopped and unfinished, one `runner_stopped`.
+    #[test]
+    fn a_stop_set_after_the_pre_launch_check_launches_that_stage_then_stops() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_set_after_the_pre_launch_check_launches_that_stage_then_stops";
+        let phase = PhaseId::new(5054);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(phase, Stage::Plan, STOPPED_EXIT_CODE, "stop not recorded");
+            return;
+        }
+        let (_hold, root, at_hold) = run_runner_stop_child(
+            NAME,
+            phase,
+            "after_stop_check",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+        );
+        assert_eq!(
+            at_hold, 1,
+            "the hold fired before a stage other than the second"
+        );
+        assert_eq!(
+            stage_launched_count(&root, phase),
+            2,
+            "the stage past its pre-launch check did not launch, or another followed it"
         );
         let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
         assert!(
@@ -13307,7 +13484,6 @@ mod tests {
     fn a_failed_spawn_delivers_nothing() {
         const NAME: &str = "pipeline_launch::tests::a_failed_spawn_delivers_nothing";
         enter_agent_free_child!(NAME, "claude");
-        let _guard = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut state = override_launch_state(root);
@@ -13451,6 +13627,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5551);
@@ -13473,6 +13650,7 @@ mod tests {
             assert_eq!(notify_lines_from_a_child(NAME, ""), Vec::<String>::new());
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5552);
@@ -13498,6 +13676,7 @@ mod tests {
             assert_eq!(lines.len(), 1, "the hook started: {lines:?}");
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5553);
@@ -13556,6 +13735,7 @@ mod tests {
             );
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5571);
@@ -13590,6 +13770,7 @@ mod tests {
             assert_eq!(notify_lines_from_a_child(NAME, "").len(), 1);
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5572);
@@ -13626,6 +13807,7 @@ mod tests {
             assert_eq!(notify_lines_from_a_child(NAME, "; sleep 600").len(), 1);
             return;
         }
+        crate::gate_notify::arm();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let phase = PhaseId::new(5573);

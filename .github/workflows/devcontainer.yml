@@ -24,6 +24,7 @@ name: Devcontainer
 
 on:
   push:
+    branches: [main, develop]
   pull_request:
     branches: [main, develop]
 
@@ -51,4 +52,6 @@ jobs:
             # #301: phase7_cli's waits get the CI-length budget; this container sees no CI.
             export DEVFLOW_E2E_POLL_BUDGET_SECS=30
             git config --global --add safe.directory "$PWD"
+            # The gate runs cargo-nextest, installed by its single pin site (54.5 D-09).
+            scripts/install-nextest.sh
             scripts/check.sh all

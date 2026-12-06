@@ -7,8 +7,8 @@
 //! code would otherwise trip a `dead_code` lint under `-D warnings`).
 //!
 //! Every item here is a mechanical, byte-for-byte relocation out of
-//! `main.rs`'s `mod tests` — no body was retyped or edited. `ENV_MUTEX` and
-//! these fixtures are used by exactly one shared `mod tests` today and by
+//! `main.rs`'s `mod tests` — no body was retyped or edited. These
+//! fixtures are used by exactly one shared `mod tests` today and by
 //! every future sibling cluster's own test module once the split lands
 //! (19c–19f), so they live in a module every future cluster can import
 //! rather than inside any one cluster.
@@ -93,70 +93,6 @@ pub(crate) fn gate_claim_files(root: &Path, phase: PhaseId, stage: Stage) -> Vec
         .collect();
     files.sort();
     files
-}
-
-/// Serializes tests that mutate process-global env vars (`set_var`/
-/// `remove_var` are process-wide and `cargo test` runs in parallel by
-/// default) so they don't race each other.
-///
-/// **D-04 invariant, stated explicitly: every remaining process-global env
-/// var is guarded by exactly one mutex, and no var is touched under two.** This
-/// invariant currently holds only by accident across three independent statics — this one, and
-/// two more in `devflow-core` (`gates.rs:348`, `config.rs:174`). Those two
-/// are safe today only because `devflow-core` and `devflow-cli` compile
-/// into different test binaries, so their env mutations can never race each
-/// other's process. Nothing in the type system or a lint enforces the
-/// invariant across that crate boundary — it is true today only because no
-/// env var is currently guarded by more than one of the three statics.
-///
-/// `PATH` is no longer process-global in this crate's tests: child fixtures
-/// supply a directory-only value through `run_test_in_child`. This mutex
-/// currently guards the two deferred process-global variables
-/// `DEVFLOW_GATE_TIMEOUT_SECS` and `DEVFLOW_GATE_NOTIFY_CMD`. A future author adding another mutated variable to
-/// this crate's tests is joining this set — guard it here, not with a new
-/// mutex (D-02: per-module mutexes were rejected on measured evidence that
-/// one process-global variable can span multiple future target clusters).
-///
-/// One static suffices for the whole `devflow` binary crate after the
-/// `main.rs` split (19c–19f): every D-05 target module stays inside this
-/// same binary crate, so `cargo test -p devflow` compiles them all into
-/// exactly one test binary regardless of how many modules the split
-/// creates — the one-instance-per-process guarantee this mutex depends on
-/// is preserved by construction, not by convention.
-pub(crate) static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
-/// Acquire [`ENV_MUTEX`], recovering the guard if a previous holder panicked.
-///
-/// **This is the intended entry point; do not call `ENV_MUTEX.lock().unwrap()`
-/// directly.** A failing assertion can otherwise become a `PoisonError` panic
-/// in every subsequent env-mutating test in the binary. This function prevents
-/// that amplification. Measured on
-/// this suite: a single induced `assert!(false)` under the lock reported **25
-/// failures (24 of them `PoisonError`)** through `.lock().unwrap()`, and
-/// **exactly 1** through this accessor.
-///
-/// **Why recovering a poisoned guard is CORRECT here, not merely convenient.**
-/// Poison exists to warn that a panic may have left data behind the lock in a
-/// half-mutated state. The data this mutex guards is not the `()` payload — it
-/// is the process environment, and every mutation of it in this crate's tests
-/// is restored on the unwinding path by an RAII guard rather than by a trailing
-/// statement. `Drop` runs during unwinding, so by the time the poisoned guard is handed to
-/// the next test, the state that poisoning would warn about has already been
-/// restored. That is the whole argument, and it is conditional:
-///
-/// **Without those guards this accessor WOULD be unsound.** It is stated
-/// plainly because the failure is silent — a future author who replaces
-/// unwind-safe cleanup with a trailing restoration call will see no compiler error and no failing test. They will instead hand the next
-/// test half-restored process-global state. If you are removing an unwind-safe
-/// guard, you are changing this function's premise.
-///
-/// Directly mutated env vars inside a lock region are still the caller's
-/// responsibility to restore — this accessor does not make an unguarded
-/// `set_var` safe on its own.
-pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    ENV_MUTEX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Build a real git repo (main + develop, with a Cargo.toml committed) so
@@ -335,33 +271,6 @@ pub(crate) fn agent_free_git_only_path_dir() -> tempfile::TempDir {
     dir
 }
 
-/// RAII guard that REPLACES `PATH` with an [`agent_free_git_only_path_dir`]
-/// for the scope it is bound in, and restores the previous `PATH` on EVERY
-/// exit path of that scope — including a path on which a later assertion
-/// panics (WR-05).
-///
-/// Same reasoning as [`env_lock`]'s RAII premise, applied to a different resource:
-/// a plain trailing `set_var("PATH", original)` only runs on the success path,
-/// since Rust abandons the rest of a function's statements the instant a panic
-/// begins unwinding, so it is the language's own `Drop` guarantee — not a call
-/// ordering convention — that makes the restore unconditional.
-///
-/// What the trailing-statement shape costs when a region does panic is
-/// specific and compounding: `PATH` stays pointed at the neutral tempdir,
-/// whose `TempDir` the same unwind then drops and DELETES, so every other
-/// parallel test thread inherits a `PATH` naming a directory that no longer
-/// exists; and the panic poisons [`ENV_MUTEX`], turning every subsequent
-/// `ENV_MUTEX.lock().unwrap()` into a `PoisonError` panic. One legible
-/// failing assertion becomes a cascade across the whole binary.
-///
-/// The guard owns the `TempDir`, so the neutral directory outlives every use
-/// of the `PATH` that names it. `Drop` restores the captured value first and
-/// only then drops the `TempDir` (a type's own `Drop::drop` runs before its
-/// fields are dropped), so `PATH` never transiently names a deleted directory.
-///
-/// **The caller must already hold [`ENV_MUTEX`].** `set_var` is process-wide
-/// and `cargo test` runs in parallel; this guard makes the restore
-/// unconditional, it does not make the mutation safe on its own.
 /// Name of the environment variable that puts a re-executed test binary into
 /// CHILD mode: present means this process was spawned by
 /// [`run_test_without_git`], and its value is the fixture root the parent
@@ -392,7 +301,7 @@ pub(crate) fn child_no_git_root() -> Option<PathBuf> {
 ///
 /// This replaces the former process-global empty-`PATH` experiment (46-06,
 /// review finding C-01). Every test thread in the same binary used to see the
-/// emptied `PATH`, which is why `d525f9a` added `env_lock()` to 47 siblings
+/// emptied `PATH`, which is why `d525f9a` added the former env lock to 47 siblings
 /// and still missed tests that reach `git` only through a helper. Moving the
 /// window into a child removes the hazard instead of serialising around it.
 ///
@@ -846,12 +755,10 @@ mod tests {
     /// measures the harness against the real spawn path rather than an
     /// approximation of it.
     ///
-    /// Takes `env_lock()` although it mutates nothing: the PARENT half resolves
-    /// `git` through the process `PATH` twice and asserts that `PATH` is
-    /// byte-identical across the child run, while sibling tests still replace
-    /// `PATH` under `ENV_MUTEX` (999.38). Without the lock a sibling's stub
-    /// directory can land between those reads and fail this test for a reason
-    /// unrelated to the harness, as a full `check.sh test` run did on 2026-09-11.
+    /// The PARENT half resolves `git` through the process `PATH` twice and
+    /// asserts that `PATH` is byte-identical across the child run. It once
+    /// took the former env lock because sibling tests replaced `PATH`
+    /// process-wide (999.38); no test mutates the environment now (54.5 #286).
     #[test]
     fn an_empty_path_child_cannot_resolve_git_while_the_parent_still_can() {
         const NAME: &str = "test_support::tests::\
@@ -874,7 +781,6 @@ mod tests {
         }
 
         // PARENT half.
-        let _env = env_lock();
         let dir = tempfile::tempdir().unwrap();
         let path_before = std::env::var_os("PATH");
 

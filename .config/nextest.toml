@@ -1,0 +1,34 @@
+# cargo-nextest configuration for the gate (54.5 D-07, D-08).
+#
+# `scripts/check.sh test` (the gate: host, pinned container, CI) and
+# `scripts/check.sh service` both run with no `--profile`, so both read
+# [profile.default] below.
+#
+# Retries are NOT configured here: `--retries 0` sits on check.sh's command
+# line, where it outranks any profile and an exported NEXTEST_RETRIES, so a
+# test that fails and then passes still fails the gate (D-08).
+
+[profile.default]
+# End a hung test instead of wedging the gate (D-08). nextest's built-in
+# default reports slow tests and terminates none.
+#
+# Limit: 60 s x 5 = 300 s. Measured (54.5-03): the slowest test on the
+# slowest gate paths was
+# devflow::build_provenance build_dirty_flips_false_to_true_across_a_working_tree_edit_after_rebuild
+# at 81.4 s, on `scripts/check-in-container.sh test` (the pinned image under
+# the 2-CPU pin, the measured proxy for CI's `Sequential 2-CPU check`); in the
+# baseline run before this file existed it took 57.9 s and
+# pipeline_outcomes::tests::the_approve_path_takes_the_route_approve_route_names
+# led at 78.1 s. The slowest host `scripts/check.sh service` test (service_e2e)
+# took 19.2 s. 300 s is the smallest whole number of 60 s periods at least
+# 3 x 81.4 s, and stays above every in-test poll budget (TEST_HOLD_WAIT,
+# REPLY_WAIT and the container's DEVFLOW_E2E_POLL_BUDGET_SECS, 30 s each).
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Fail a leaky test (D-10, D-11). Scope: nextest sees only a descendant that
+# still holds the test's stdout or stderr one second after the test ends; such
+# a test fails. Runners the fake `systemd-run` (tests/common/mod.rs) starts
+# redirect their stdio, so they are not seen: the recorded-PID control in
+# 54.5-05-SUMMARY.md shows a runner surviving its test with no leak status.
+# No recorded-PID runner leak check is claimed here.
+leak-timeout = { period = "1s", result = "fail" }
