@@ -1464,7 +1464,12 @@ pub(crate) fn read_gate_file(
     stage: Stage,
 ) -> Option<GateFile> {
     let text = std::fs::read_to_string(Gates::gate_path(project_root, phase, stage)).ok()?;
-    serde_json::from_str(&text).ok()
+    parse_gate_file(&text)
+}
+
+/// `text` as a gate file, or `None` when it does not parse.
+pub(crate) fn parse_gate_file(text: &str) -> Option<GateFile> {
+    serde_json::from_str(text).ok()
 }
 
 /// The context of a gate reopened after `refusal` (R10, never silent): what

@@ -2808,13 +2808,29 @@ pub(crate) fn read_pending_gate(
     let Some(stage) = stage else {
         return PendingGate::StageUnknown;
     };
-    match crate::pipeline_gate::read_gate_file(project_root, phase, stage) {
+    pending_gate_from_read(
+        &Gates::gate_path(project_root, phase, stage),
+        stage,
+        |path: &Path| std::fs::read_to_string(path),
+    )
+}
+
+/// The pending gate at `path`, read with `read`.
+fn pending_gate_from_read(
+    path: &Path,
+    stage: Stage,
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> PendingGate {
+    match read(path)
+        .ok()
+        .and_then(|text| crate::pipeline_gate::parse_gate_file(&text))
+    {
         Some(gate) => PendingGate::Read {
             stage,
             kind: gate.gate_kind,
             gate_id: gate.gate_id,
         },
-        None if Gates::gate_path(project_root, phase, stage).exists() => PendingGate::Unreadable,
+        None if path.exists() => PendingGate::Unreadable,
         None => PendingGate::NotWritten,
     }
 }
@@ -8449,6 +8465,68 @@ mod tests {
     use devflow_core::gates::AnswerRead;
     use devflow_core::gates::WaiterRegistration;
     use devflow_core::test_support::{gate_answer_files, with_answer_before_publish};
+
+    /// A whole gate file's text for `stage`, built from a real [`GateFile`].
+    fn gate_file_text(stage: Stage, gate_id: &str) -> String {
+        let file = GateFile {
+            phase: PhaseId::new(545),
+            stage,
+            context: "ctx".to_owned(),
+            timestamp: "0".to_owned(),
+            gate_id: gate_id.to_owned(),
+            gate_kind: Some(GateKind::StageFailure),
+            gsd_status: None,
+            not_before: None,
+        };
+        serde_json::to_string_pretty(&file).unwrap()
+    }
+
+    /// #414, D-20: a gate published between a read that found no file and anything
+    /// after it is reported from that read, as not written, never as unreadable.
+    #[test]
+    fn a_gate_published_after_a_failed_read_reads_as_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        let stage = Stage::Code;
+        let pending = pending_gate_from_read(&path, stage, |path: &Path| {
+            let missing = std::fs::read_to_string(path);
+            std::fs::write(path, gate_file_text(stage, "g414")).unwrap();
+            missing
+        });
+        assert_eq!(pending, PendingGate::NotWritten);
+    }
+
+    /// Control for #414: a gate file that exists and does not parse still reads as
+    /// unreadable.
+    #[test]
+    fn a_malformed_gate_file_reads_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let pending = pending_gate_from_read(&path, Stage::Code, |path: &Path| {
+            std::fs::read_to_string(path)
+        });
+        assert_eq!(pending, PendingGate::Unreadable);
+    }
+
+    /// Control for #414: a gate published before the read reads as that gate.
+    #[test]
+    fn a_gate_published_before_the_read_reads_as_its_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.json");
+        let stage = Stage::Code;
+        std::fs::write(&path, gate_file_text(stage, "g414")).unwrap();
+        let pending =
+            pending_gate_from_read(&path, stage, |path: &Path| std::fs::read_to_string(path));
+        assert_eq!(
+            pending,
+            PendingGate::Read {
+                stage,
+                kind: Some(GateKind::StageFailure),
+                gate_id: "g414".to_owned(),
+            }
+        );
+    }
 
     /// 54.3 R2-C1: each `start` state is its own launch: two fresh states for one phase,
     /// built back to back (whole-second `started_at` cannot tell them apart), carry
