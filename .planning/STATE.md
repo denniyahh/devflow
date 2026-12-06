@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.5"
 current_phase_name: Test isolation and flaky tests
 status: executing
-stopped_at: Completed 54.5-08-PLAN.md
-last_updated: "2026-12-06T08:39:04.071Z"
+stopped_at: Completed 54.5-09-PLAN.md
+last_updated: "2026-12-06T08:43:02.273Z"
 last_activity: 2026-12-05
 last_activity_desc: Phase 54.5 execution started
-state_head: 1105fbefb8ab99e8e20ca37759a9f9d31171706a
+state_head: df6d5a108a78dfed5c3547c759d2f9964a7018cb
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 182
-  completed_plans: 177
+  completed_plans: 178
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.5 (Test isolation and flaky tests) — EXECUTING
-Plan: 11 of 15
+Plan: 12 of 15
 Status: Ready to execute
 Last activity: 2026-12-05 — Phase 54.5 execution started
 
@@ -1213,6 +1213,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: 54.5-07: campaign worst case counts timeout's 30 s kill margin per row: R = 324498 s
 - [Phase 54.5]: Before-fix campaign: #333 (recipe, 1/40) and #422 (host, 1/50) reproduced; #414 #408 #383 #354 #310 #265 0 named failures; sibling failures recorded, not counted
 - [Phase 54.5]: #414 fixed per D-17a (visible race) though before-fix loops showed 0 of 50 host and image; pending gate classified from one read
+- [Phase 54.5]: #422: ask watch waits (bounded by REPLY_WAIT) for the first question_asked event; NO_REPLY_WATCH stays 2 s
 
 ## Roadmap Evolution
 
@@ -1499,11 +1500,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P07 | 39 min | 3 tasks | 9 files |
 | Phase 54.5 P13 | 15 min | 2 tasks | 1 files |
 | Phase 54.5 P08 | 5 min | 2 tasks | 3 files |
+| Phase 54.5 P09 | 3 min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-06T08:39:00.310Z
-**Stopped at:** Completed 54.5-08-PLAN.md
+**Last session:** 2026-12-06T08:42:58.514Z
+**Stopped at:** Completed 54.5-09-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
