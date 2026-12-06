@@ -12879,6 +12879,47 @@ mod tests {
         );
     }
 
+    /// D-19 ordering (b), #333: a stop whose token is set after `run_one_stage`'s
+    /// pre-launch check (held at `after_stop_check` on the runner's second stage, with
+    /// one stage launched) lets that one stage launch, then stops the run: two
+    /// `stage_launched`, the run stopped and unfinished, one `runner_stopped`.
+    #[test]
+    fn a_stop_set_after_the_pre_launch_check_launches_that_stage_then_stops() {
+        const NAME: &str = "pipeline_launch::tests::a_stop_set_after_the_pre_launch_check_launches_that_stage_then_stops";
+        let phase = PhaseId::new(5054);
+        if devflow_core::test_support::in_child_test(NAME) {
+            run_runner_in_stop_child(phase, Stage::Plan, STOPPED_EXIT_CODE, "stop not recorded");
+            return;
+        }
+        let (_hold, root, at_hold) = run_runner_stop_child(
+            NAME,
+            phase,
+            "after_stop_check",
+            SUCCESS_MARKER,
+            &[devflow_core::gsd_reader::GsdStatus::Passed; 4],
+            None,
+        );
+        assert_eq!(
+            at_hold, 1,
+            "the hold fired before a stage other than the second"
+        );
+        assert_eq!(
+            stage_launched_count(&root, phase),
+            2,
+            "the stage past its pre-launch check did not launch, or another followed it"
+        );
+        let state = workflow::load_state(&root, phase).expect("a stopped run keeps its state");
+        assert!(
+            state.stopped && !state.finished,
+            "stop not recorded: {state:?}"
+        );
+        assert_eq!(
+            events_named(&root, "runner_stopped").len(),
+            1,
+            "stop not recorded: no runner_stopped event"
+        );
+    }
+
     /// Review r2 agy-3: the runner exits 0 only for a run that reads finished, stopped
     /// at its `--until` stage, or halted by a pause (#342). Every other row, including
     /// an absent state (an abort cleared it) and a stop with a pause still pending,
