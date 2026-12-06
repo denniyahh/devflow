@@ -12693,7 +12693,11 @@ mod tests {
             0,
             "SIGTERM the runner"
         );
-        std::fs::write(&release, "").unwrap();
+        // Release with `stop`: the held runner returns only once its stop token reads
+        // set. Published by rename, so the hold never reads a created-but-empty file.
+        let staged = hold_dir.path().join("release.tmp");
+        std::fs::write(&staged, "stop").unwrap();
+        std::fs::rename(&staged, &release).unwrap();
         if !poll_until(HANDOFF_STEP_WAIT, || {
             child.try_wait().is_ok_and(|status| status.is_some())
         }) {
@@ -12705,6 +12709,11 @@ mod tests {
         let output = child
             .wait_with_output()
             .expect("collect the child's output");
+        assert!(
+            hold_dir.path().join("release.stop-seen").exists(),
+            "the held runner never saw its stop token set; events:\n{}",
+            events()
+        );
         devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
         (hold_dir, root, launched_at_hold)
     }
