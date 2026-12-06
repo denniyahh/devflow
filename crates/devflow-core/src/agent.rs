@@ -1002,9 +1002,13 @@ mod tests {
 
     #[test]
     fn discover_stray_devflow_processes_rejects_the_999_47_false_positive_shape() {
+        use std::os::unix::process::CommandExt;
         // The exact false-positive class 999.47 measured: a process that
         // merely mentions a devflow-looking path as an argument, not
-        // structurally shaped like either layer.
+        // structurally shaped like either layer. It runs in a group of its
+        // own: a TERM that lands before the shell records `$child` leaves
+        // its trap nothing to kill, and only the group teardown below then
+        // reaches the forked `sleep` holding the test's stdio (#449).
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             // A lone `sleep 30` is eligible for a shell tail-exec, which
@@ -1013,6 +1017,7 @@ mod tests {
             // trap reap the child when this test cleans up the fixture.
             .arg("trap 'kill \"$child\"; exit 0' TERM INT; sleep 30 & child=$!; wait \"$child\"")
             .arg("/tmp/devflow-scratch/looks-like-devflow")
+            .process_group(0)
             .spawn()
             .expect("spawn 999.47-shaped fixture");
         let pid = child.id();
@@ -1052,6 +1057,15 @@ mod tests {
             "TERM must reach the fixture shell so its trap reaps the sleep child"
         );
         let _ = child.wait();
+        let pgid = libc::pid_t::try_from(pid).expect("pid fits pid_t");
+        // SAFETY: `pgid` is the group this test created for its own fixture
+        // with `process_group(0)`, never 0, 1 or the test's own group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        crate::test_support::wait_until(
+            std::time::Duration::from_secs(5),
+            "the fixture's process group to exit",
+            || crate::test_support::live_group_members(pid).is_empty(),
+        );
 
         assert!(
             !found.iter().any(|p| p.pid == pid),
