@@ -584,14 +584,24 @@ fn assert_only_the_first_gate_stays(fixture: &AskFixture, first: &str) {
     );
 }
 
-/// Watch for `window` that `open_gate` stays `first` and `asked` (the count of
-/// `question_asked` events) stays 1.
+/// Wait (bounded by `REPLY_WAIT`) for the first `question_asked` event, then
+/// watch for `window` that `open_gate` stays `first` and `asked` (the count of
+/// `question_asked` events) stays 1. The server opens the gate first and
+/// records the event second, so a watch that counts at once can read 0.
 fn watch_only_the_first_gate(
     first: &str,
     window: Duration,
     mut open_gate: impl FnMut() -> Option<String>,
     mut asked: impl FnMut() -> usize,
 ) {
+    let waiting = Instant::now();
+    while asked() == 0 {
+        assert!(
+            waiting.elapsed() < REPLY_WAIT,
+            "the first gate opened but no question_asked event followed within {REPLY_WAIT:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let started = Instant::now();
     while started.elapsed() < window {
         let open = open_gate();
