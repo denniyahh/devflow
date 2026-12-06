@@ -7,3 +7,4 @@ host	devflow	nextest	-p devflow --bin devflow	-	pipeline_launch::tests::a_stop_a
 host	devflow	nextest	-p devflow --bin devflow	-	pipeline_launch::tests::a_stop_during_the_next_stage_launch_is_recorded_as_stopped	50	-	298	900
 host	devflow	nextest	-p devflow --bin devflow	--test-threads 16	pipeline_launch::tests::a_stop_after_gate_approval_is_recorded_as_stopped	40	test(=commands::tests::status_and_doctor_name_a_held_state_write_lock) | test(/^pipeline_launch::tests::/)	747	2241
 host	devflow	nextest	-p devflow --bin devflow	--test-threads 16	pipeline_launch::tests::a_stop_during_the_next_stage_launch_is_recorded_as_stopped	40	test(=commands::tests::status_and_doctor_name_a_held_state_write_lock) | test(/^pipeline_launch::tests::/)	752	2256
+host	devflow-core	nextest	-p devflow-core --lib	-	monitor::tests::both_arms_meet_every_supervisor_responsibility_with_a_non_claude_adapter	50	-	170	900
