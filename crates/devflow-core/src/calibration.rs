@@ -89,6 +89,12 @@ const CALIBRATION_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// How often a waiting proposal write tries the calibration lock again.
 const CALIBRATION_LOCK_POLL: Duration = Duration::from_millis(50);
 
+/// The lock paths of [`try_with_calibration_lock`] calls that found the lock
+/// busy and are about to wait for it. Tests read it to act while a writer is
+/// known to be waiting, so a change lands during the wait, not after a sleep.
+#[cfg(test)]
+static CALIBRATION_LOCK_WAITERS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// [`with_calibration_lock`] that waits at most `wait` for the lock, trying
 /// it every [`CALIBRATION_LOCK_POLL`]. `Ok(None)` when it stayed busy, so `f`
 /// did not run. Proposal writes use it; `devflow calibration approve`, the
@@ -106,10 +112,20 @@ fn try_with_calibration_lock<T>(
         .truncate(false)
         .open(calibration_lock_path(project_root))?;
     let started = Instant::now();
+    #[cfg(test)]
+    let mut recorded_wait = false;
     loop {
         match file.try_lock() {
             Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                #[cfg(test)]
+                if !recorded_wait {
+                    recorded_wait = true;
+                    CALIBRATION_LOCK_WAITERS
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(calibration_lock_path(project_root));
+                }
                 std::thread::sleep(CALIBRATION_LOCK_POLL);
             }
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
@@ -1586,17 +1602,41 @@ mod tests {
         assert_eq!(history_lines(&root).len(), 2);
     }
 
-    #[test]
-    fn a_busy_calibration_lock_is_given_up_within_its_wait() {
-        let (_dir, root) = project();
-        write_events(&root, &agreeing_labels(0, 20));
+    /// Take `root`'s calibration lock; dropping the file releases it.
+    fn hold_calibration_lock(root: &Path) -> std::fs::File {
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(calibration_lock_path(&root))
+            .open(calibration_lock_path(root))
             .unwrap();
         lock.lock().unwrap();
+        lock
+    }
+
+    /// Wait until a writer has found `root`'s calibration lock busy and is
+    /// waiting for it.
+    fn wait_until_a_writer_waits_on(root: &Path) {
+        let lock_path = calibration_lock_path(root);
+        let started = Instant::now();
+        while started.elapsed() < CALIBRATION_LOCK_WAIT {
+            let waiting = CALIBRATION_LOCK_WAITERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&lock_path);
+            if waiting {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the writer never reached the busy calibration lock");
+    }
+
+    #[test]
+    fn a_busy_calibration_lock_is_given_up_within_its_wait() {
+        let (_dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 20));
+        let lock = hold_calibration_lock(&root);
 
         let (sender, receiver) = mpsc::channel();
         let root_writer = root.clone();
@@ -2695,12 +2735,21 @@ mod tests {
     }
 
     /// A `devflow.toml` pin added after a proposal was measured refuses the
-    /// write under the lock, and the refusal says so (#428).
+    /// write under the lock, and the refusal says so (#428). The pin changes
+    /// after the writer is known to be waiting on the lock, so a threshold
+    /// read taken before the lock would miss it (D-05).
     #[test]
-    fn a_pin_added_before_the_writer_takes_the_lock_refuses_the_proposal() {
+    fn a_pin_changed_while_the_writer_waits_on_the_lock_refuses_the_proposal() {
         let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        let lock = hold_calibration_lock(&root);
+        let root_writer = root.clone();
+        let writer = std::thread::spawn(move || commit_proposal(&root_writer, &proposal));
+        wait_until_a_writer_waits_on(&root);
         write_toml(&root, "[auto_answer]\nenabled = true\nthreshold = 0.95\n");
-        let refusal = commit_proposal(&root, &proposal)
+        drop(lock);
+        let refusal = writer
+            .join()
+            .unwrap()
             .expect_err("a proposal measured without the pin was written")
             .to_string();
         assert!(
