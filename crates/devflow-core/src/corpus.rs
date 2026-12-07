@@ -947,6 +947,16 @@ pub struct ScoredEntry {
     pub error: Option<String>,
     /// The input tokens the response reported, if any.
     pub input_tokens: Option<u64>,
+    /// Whether the entry was sent to Jev: false for a `blocking-human` or a
+    /// not-sendable entry (D-02). A line written before this field existed
+    /// reads as true.
+    #[serde(default = "sent_by_default")]
+    pub sent: bool,
+}
+
+/// `ScoredEntry::sent` for a `scores.jsonl` line without the key.
+fn sent_by_default() -> bool {
+    true
 }
 
 impl ScoredEntry {
@@ -978,6 +988,12 @@ impl ScoredEntry {
         Self::unscored(entry, Vec::new(), None)
     }
 
+    /// An `entry` that is not [`crate::auto_answer::sendable`], never sent to
+    /// Jev (D-02).
+    pub fn not_sendable(entry: &CorpusEntry) -> Self {
+        Self::unscored(entry, Vec::new(), None)
+    }
+
     fn unscored(entry: &CorpusEntry, precedent_ids: Vec<String>, error: Option<String>) -> Self {
         Self {
             entry_id: entry.id.clone(),
@@ -993,6 +1009,7 @@ impl ScoredEntry {
             picked_recommended: picked(&entry.answer, entry.recommended.as_deref()),
             error,
             input_tokens: None,
+            sent: true,
         }
     }
 
@@ -2448,6 +2465,7 @@ mod tests {
             picked_recommended: false,
             error: None,
             input_tokens: None,
+            sent: true,
         }
     }
 
@@ -2515,6 +2533,29 @@ mod tests {
                 agreeing: 20
             }
         );
+    }
+
+    #[test]
+    fn a_not_sendable_entry_is_not_counted_as_sent() {
+        let mut recommended = entry("events:bad", CorpusSource::Events, 1, "Recommended: b");
+        recommended.recommended = Some("a".to_string());
+        let mut sent = agreeing(0.9, 0.9);
+        sent.recommended_known = true;
+        let scores = vec![sent, ScoredEntry::not_sendable(&recommended)];
+        let report = MeasurementReport::new("m", Vec::new(), &scores);
+        assert_eq!(report.requests, 1, "{report:?}");
+        assert_eq!(report.baseline_overall.known, 1, "{report:?}");
+    }
+
+    #[test]
+    fn an_old_scores_line_without_sent_reads_as_sent() {
+        let mut line = serde_json::to_value(agreeing(0.9, 0.9)).expect("serialize");
+        line.as_object_mut()
+            .expect("an object")
+            .remove("sent")
+            .expect("the line carries sent");
+        let read: ScoredEntry = serde_json::from_value(line).expect("deserialize");
+        assert!(read.sent, "{read:?}");
     }
 
     #[test]

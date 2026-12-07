@@ -175,6 +175,50 @@ fn scoring_a_synthetic_corpus_writes_a_counts_only_report() {
     );
 }
 
+#[test]
+fn a_not_sendable_entry_is_skipped_and_not_counted_as_sent() {
+    let home = HermeticHome::new();
+    let project = TempDir::new().expect("create the project");
+    let data = TempDir::new().expect("create the data dir");
+    let events = [
+        asked("q1", "Which retry budget fits the poll", 10),
+        answered("q1", json!({"option_id": "a"}), 11),
+        asked("q2", "Recommended: b", 20),
+        answered("q2", json!({"option_id": "a"}), 21),
+    ];
+    let devflow = project.path().join(".devflow");
+    std::fs::create_dir_all(&devflow).expect("create .devflow");
+    let lines: String = events.iter().map(|e| format!("{e}\n")).collect();
+    std::fs::write(devflow.join("events.jsonl"), lines).expect("write events");
+    let fake = answering_fake(2);
+
+    let output = hermetic_devflow(&home)
+        .arg("__auto-answer-score")
+        .arg("--project")
+        .arg(project_arg("solo", project.path()))
+        .env("DEVFLOW_DATA_DIR", data.path())
+        .env("TYPESAFE_BASE_URL", fake.url())
+        .env("TYPESAFE_API_KEY", TEST_KEY)
+        .output()
+        .expect("run devflow __auto-answer-score");
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+
+    let report = std::fs::read_to_string(data.path().join("triage/report.md"))
+        .expect("report.md is written");
+    assert_eq!(fake.request_count(), 1, "report:\n{report}");
+    for line in [
+        "Requests: 1\n",
+        "Overall: 1 of 1 questions with a known recommendation",
+    ] {
+        assert!(report.contains(line), "report lacks `{line}`:\n{report}");
+    }
+}
+
 /// Each captured request's body as JSON.
 fn request_bodies(fake: &FakeJev) -> Vec<Value> {
     fake.requests()
