@@ -6505,7 +6505,7 @@ fn calibration_approve_report_with(
         )));
     }
     calibration::with_calibration_lock(project_root, || {
-        let proposal = approvable_proposal(project_root, proposal_id, &config)?;
+        let (proposal, locked) = approvable_proposal(project_root, proposal_id, &config)?;
         append(project_root, proposal_id, &approved_by).map_err(|error| {
             CliError::Message(format!(
                 "the approval of proposal {proposal_id} was not recorded ({error}); nothing is \
@@ -6513,7 +6513,7 @@ fn calibration_approve_report_with(
             ))
         })?;
         match calibration::current_epoch(project_root, &config.model) {
-            Ok(epoch) if epoch == proposal.epoch => Ok(approval_text(&proposal, &config)),
+            Ok(epoch) if epoch == proposal.epoch => Ok(approval_text(&proposal, &locked)),
             Ok(_) => Err(CliError::Message(format!(
                 "the approval of proposal {proposal_id} was recorded, but a question scored by \
                  another model reached .devflow/events.jsonl while it was written: a new \
@@ -6535,17 +6535,18 @@ fn calibration_approve_report_with(
 }
 
 /// The proposal `proposal_id` names, when an approval of it may be written
-/// now: it is the pending proposal for the configured model in its current
-/// calibration epoch (read under the lock, R2-C2, so no proposal or approval
-/// lands between the check and the append), measured with
-/// the devflow.toml thresholds set now (R2-C3), inside the floors (DR-9),
-/// and within the move cap of the thresholds in force now, resolved again
-/// under the lock (R3-C2, DR-3). Runs under the calibration lock.
+/// now, with the `[auto_answer]` table read under the lock: it is the
+/// pending proposal for the configured model in its current calibration
+/// epoch (read under the lock, R2-C2, so no proposal or approval lands
+/// between the check and the append), and against the thresholds resolved
+/// again under the lock (R3-C2, DR-3, #428) it was measured with the
+/// devflow.toml thresholds set now (R2-C3), lies inside the floors (DR-9),
+/// and within the move cap. Runs under the calibration lock.
 fn approvable_proposal(
     project_root: &Path,
     proposal_id: &str,
     config: &AutoAnswerConfig,
-) -> Result<Proposal, CliError> {
+) -> Result<(Proposal, AutoAnswerConfig), CliError> {
     let refused = |text: String| Err(CliError::Message(text));
     let history = calibration::read_history(project_root).map_err(|error| {
         CliError::Message(format!(
@@ -6618,25 +6619,26 @@ fn approvable_proposal(
             ));
         }
     }
-    let set_now = InForce::of(config);
-    if proposal.explicit_threshold != set_now.explicit_threshold
-        || proposal.explicit_pre_check_threshold != set_now.explicit_pre_check_threshold
+    // A pin added, or an approval landed, after the read before the lock
+    // changes what is in force: resolve the thresholds again under the lock
+    // and judge the pins, floors and cap by that read. A config that cannot
+    // be resolved again records nothing and names the read's own warning
+    // (DR-3, #428).
+    let (locked, now) =
+        calibration::in_force_now_explained(project_root, &config.model).map_err(|reason| {
+            CliError::Message(format!(
+                "the thresholds in force could not be resolved again under the calibration lock \
+                 ({reason}); nothing was written"
+            ))
+        })?;
+    if proposal.explicit_threshold != now.explicit_threshold
+        || proposal.explicit_pre_check_threshold != now.explicit_pre_check_threshold
     {
         return refused(format!(
             "proposal {proposal_id} was measured with other devflow.toml thresholds than those \
              set now; nothing was written. The next proposal is measured with the current ones"
         ));
     }
-    // An approval that landed after this proposal was measured moves the
-    // reference its cap counts from: resolve the thresholds in force again
-    // under the lock (the read above already printed the warnings). A
-    // config that cannot be resolved again records nothing (DR-3).
-    let now = calibration::in_force_now(project_root, &config.model).map_err(|reason| {
-        CliError::Message(format!(
-            "the thresholds in force could not be resolved again under the calibration lock \
-             ({reason}); nothing was written"
-        ))
-    })?;
     // Only a hand-edited history holds one; config would ignore it (DR-9).
     if let Some(key) = calibration::outside_floors(proposal, &now) {
         return refused(format!(
@@ -6650,7 +6652,7 @@ fn approvable_proposal(
              value in force now; nothing was written. A later proposal is measured from it"
         ));
     }
-    Ok(proposal.clone())
+    Ok((proposal.clone(), locked))
 }
 
 /// What an approval of `proposal` puts in force, and which devflow.toml
