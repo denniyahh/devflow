@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-15-PLAN.md
-last_updated: "2026-12-07T15:42:59.032Z"
+stopped_at: Completed 54.6-05-PLAN.md
+last_updated: "2026-12-07T15:54:19.953Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: 33e8943b928ffdb22e1fe490de53cca1c4b9882a
+state_head: b7f3121c779caf84a58c11a9755731b631012802
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 196
+  completed_plans: 197
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 15 of 18
+Plan: 16 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1234,6 +1234,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-08: calibration e2e controls need a scratch delay longer than gate answer's ~8 s follow window; a 1 s delay is masked
 - [Phase 54.6]: 54.6-15: a logs capture restarts when the open handle's (dev, ino) differs from the cursor's or the file is shorter than the offset; a missing file keeps the cursor
 - [Phase 54.6]: 54.6-15: at a rollover follow_poll calls finish(WaitEnd::CaptureRestarted) before the restart line and the new capture's bytes
+- [Phase 54.6]: 54.6-05: in_force_now_explained explains a skip_reason refusal by the locked read's warnings when it wrote any; other refusals are the reason followed by the warnings
+- [Phase 54.6]: 54.6-05: record_if_due after an intervening approval stays Ok(None) (it measures from the post-approval config); the cap Err is asserted on commit_proposal only
 
 ## Roadmap Evolution
 
@@ -1539,11 +1541,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P02 | 12min | 3 tasks | 6 files |
 | Phase 54.6 P08 | 5min | 2 tasks | 3 files |
 | Phase 54.6 P15 | 9m | 2 tasks | 2 files |
+| Phase 54.6 P05 | 12m | 3 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-07T15:42:54.140Z
-**Stopped at:** Completed 54.6-15-PLAN.md
+**Last session:** 2026-12-07T15:54:14.475Z
+**Stopped at:** Completed 54.6-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
