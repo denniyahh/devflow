@@ -6133,7 +6133,8 @@ fn state_stage(project_root: &Path, phase: PhaseId) -> Option<Stage> {
 /// runner has left the stage, [`post_exit_line`]); when the state is gone; or when a
 /// quiescent poll finds the runner NotLive, which is how a hard-killed runner that
 /// wrote no exit file looks (review codex-9). A liveness read error ends it with that
-/// error. An operator can always Ctrl-C sooner.
+/// error. Each end first closes `collapse`'s open `devflow_ask` waits (D-15). An
+/// operator can always Ctrl-C sooner.
 fn follow_capture(
     project_root: &Path,
     phase: PhaseId,
@@ -6160,6 +6161,7 @@ fn follow_capture(
         // Quiescent only if no rollover happened AND no new bytes appeared.
         let quiescent = base == offset && new_offset == offset;
         if exit_path.exists() && quiescent {
+            finish_capture(collapse, WaitEnd::OutputEnded);
             if let Ok(code) = std::fs::read_to_string(&exit_path) {
                 eprintln!("== agent exited with code {} ==", code.trim());
             }
@@ -6174,16 +6176,19 @@ fn follow_capture(
         // case: every launch saves its state before it spawns (D-01), so there is no run
         // still to start here.
         if !state_exists && quiescent {
+            finish_capture(collapse, WaitEnd::OutputEnded);
             eprintln!("== phase {phase}'s state is gone and no exit code was recorded ==");
             return Ok(());
         }
         if quiescent {
             let liveness = runner_liveness(project_root, phase).map_err(|why| {
+                finish_capture(collapse, WaitEnd::OutputEnded);
                 CliError::Message(format!(
                     "phase {phase}: whether its run is live could not be read: {why}"
                 ))
             })?;
             if liveness == RunnerLiveness::NotLive {
+                finish_capture(collapse, WaitEnd::OutputEnded);
                 eprintln!("== phase {phase}: {} ==", run_line(project_root, phase)?);
                 return Ok(());
             }
