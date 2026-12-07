@@ -6470,6 +6470,19 @@ fn calibration_approve_report_by(
     answerer: Result<String, CliError>,
     append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
 ) -> Result<String, CliError> {
+    calibration_approve_report_with(project_root, proposal_id, answerer, || {}, append)
+}
+
+/// [`calibration_approve_report_by`], calling `after_config_read` right after
+/// the `[auto_answer]` table is read before the lock, so a test can change
+/// the files between that read and the one under the lock (#429).
+fn calibration_approve_report_with(
+    project_root: &Path,
+    proposal_id: &str,
+    answerer: Result<String, CliError>,
+    after_config_read: impl FnOnce(),
+    append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
+) -> Result<String, CliError> {
     let approved_by = answerer?;
     if approved_by.starts_with("agent:") {
         return Err(CliError::Message(format!(
@@ -6484,6 +6497,7 @@ fn calibration_approve_report_by(
         )));
     }
     let config = config::auto_answer_config(project_root);
+    after_config_read();
     if let Some(reason) = calibration::skip_reason(&config) {
         return Err(CliError::Message(format!(
             "calibration approve needs an enabled [auto_answer] table in devflow.toml with no \
@@ -21983,8 +21997,8 @@ mod tests {
 
     /// Approve `id` in `root` as the operator while this test holds the
     /// calibration lock: the approver reads its config before the lock and
-    /// then waits on it, `between` runs, and the lock is released. The
-    /// approval's result and how many appends it made.
+    /// signals that read, `between` runs once the signal arrives, and the
+    /// lock is released. The approval's result and how many appends it made.
     fn approve_while_locked(
         root: &Path,
         id: &str,
@@ -21992,23 +22006,32 @@ mod tests {
     ) -> (Result<String, String>, usize) {
         let appends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (sender, receiver) = std::sync::mpsc::channel();
+        let (read_sender, read_receiver) = std::sync::mpsc::channel();
         let approver = calibration::with_calibration_lock(root, || {
             let root_b = root.to_path_buf();
             let id_b = id.to_string();
             let appends_b = std::sync::Arc::clone(&appends);
             let approver = std::thread::spawn(move || {
-                let result =
-                    calibration_approve_report_by(&root_b, &id_b, Ok("op".into()), |r, i, by| {
+                let result = calibration_approve_report_with(
+                    &root_b,
+                    &id_b,
+                    Ok("op".into()),
+                    || read_sender.send(()).unwrap(),
+                    |r, i, by| {
                         appends_b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         calibration::append_approval(r, i, by)
-                    })
-                    .map_err(|error| error.to_string());
+                    },
+                )
+                .map_err(|error| error.to_string());
                 sender.send(result).unwrap();
             });
-            assert!(
-                receiver.recv_timeout(OVERLAP_WAIT).is_err(),
-                "the approver ran inside the test's lock"
-            );
+            // A hang guard only: the signal is sent before the lock is
+            // requested, so it arrives at once unless the approver is broken.
+            read_receiver
+                .recv_timeout(OVERLAP_WAIT)
+                .unwrap_or_else(|error| {
+                    panic!("the approver never signalled its first config read ({error})")
+                });
             between(root);
             approver
         })
