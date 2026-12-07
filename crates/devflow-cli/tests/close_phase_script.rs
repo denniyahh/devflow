@@ -694,3 +694,26 @@ fn pr_stops_when_the_cutter_exits_non_zero() {
     assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
     assert_refused(&out, "the cut exited 3");
 }
+
+#[test]
+fn pr_proceeds_when_a_silent_cutter_exits_zero() {
+    let fixture = Fixture::new("passed");
+    let out = fixture.run("pr");
+    assert_eq!(
+        fixture.log_lines("push-count"),
+        1,
+        "the push after the cut ran: {}",
+        describe(&out)
+    );
+    let cut_log = std::fs::metadata(fixture.state_dir().join("cut.log")).expect("cut.log exists");
+    assert_eq!(cut_log.len(), 0, "a silent step leaves an empty log");
+}
+
+#[test]
+fn pr_stops_when_a_silent_cutter_exits_three() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-exit", "3");
+    let out = fixture.run("pr");
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+    assert_refused(&out, "the cut exited 3");
+}
