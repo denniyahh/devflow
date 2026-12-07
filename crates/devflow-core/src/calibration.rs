@@ -1519,6 +1519,58 @@ mod tests {
         assert_eq!(history_lines(&root).len(), 1);
     }
 
+    /// A project with a due window, both thresholds pinned in devflow.toml
+    /// (so resolving them under the lock never reads the history), and a
+    /// calibration history holding one torn line.
+    fn pinned_project_with_damaged_history() -> (TempDir, PathBuf, AutoAnswerConfig) {
+        let (dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 20));
+        std::fs::write(
+            root.join("devflow.toml"),
+            "[auto_answer]\nenabled = true\nthreshold = 0.92\npre_check_threshold = 0.80\n",
+        )
+        .unwrap();
+        std::fs::write(calibration_path(&root), "{\"record\": \"propos\n").unwrap();
+        let config = crate::config::auto_answer_config_to(&root, &mut std::io::sink());
+        (dir, root, config)
+    }
+
+    fn assert_damage_refusal(error: &std::io::Error) {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let text = error.to_string();
+        assert!(
+            text.contains("the calibration history is damaged"),
+            "{text}"
+        );
+        assert!(text.contains("1 unreadable line(s)"), "{text}");
+    }
+
+    #[test]
+    fn a_damaged_history_refuses_a_due_proposal() {
+        let (_dir, root, config) = pinned_project_with_damaged_history();
+        let before = std::fs::read(calibration_path(&root)).unwrap();
+
+        let error = record_if_due(&root, &config)
+            .expect_err("a proposal was recorded over a damaged history");
+
+        assert_damage_refusal(&error);
+        assert_eq!(std::fs::read(calibration_path(&root)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_damaged_history_refuses_a_committed_proposal() {
+        let (_dir, root, config) = pinned_project_with_damaged_history();
+        let proposal = propose(&window(&root, &config).unwrap(), &InForce::of(&config))
+            .expect("20 agreeing labels must prepare a proposal");
+        let before = std::fs::read(calibration_path(&root)).unwrap();
+
+        let error = commit_proposal(&root, &proposal)
+            .expect_err("a proposal was committed over a damaged history");
+
+        assert_damage_refusal(&error);
+        assert_eq!(std::fs::read(calibration_path(&root)).unwrap(), before);
+    }
+
     fn overridden(qid: &str, ts: u64, answer: Value, by: &str) -> Value {
         json!({
             "v": 1, "ts": ts, "phase": 54, "event": "question_overridden",
