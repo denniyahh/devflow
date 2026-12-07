@@ -566,6 +566,41 @@ fn a_single_option_question_is_never_auto_answered() {
     assert_eq!(fake.request_count(), 0, "Jev was asked");
 }
 
+#[test]
+fn a_question_emptied_by_stripping_is_escalated_without_asking_jev() {
+    let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
+    let fake = FakeJev::serve(vec![FakeReply::json(jev_answer(
+        MODEL,
+        0.99,
+        "a",
+        &[("a", 0.99), ("b", 0.01)],
+    ))]);
+    let mut client = auto_answer_client(&fixture, &fake.url(), AskOverrides::default());
+    client.request(
+        CALL_ID,
+        "tools/call",
+        json!({ "name": "devflow_ask", "arguments": {
+            "question": "Recommended: b",
+            "options": [
+                { "id": "a", "label": "Flat" },
+                { "id": "b", "label": "Nested" }
+            ],
+            "kind": "decision" } }),
+    );
+
+    let asked = wait_for_questions_asked(&fixture, 1);
+    assert_eq!(asked.len(), 1, "one question_asked: {asked:#?}");
+    let auto_answer = &asked[0]["auto_answer"];
+    assert_eq!(auto_answer["outcome"], "escalated", "{auto_answer}");
+    assert_eq!(auto_answer["reason"], "not_sendable", "{auto_answer}");
+    assert!(asked[0]["gate_id"].is_string(), "{asked:#?}");
+    assert!(
+        client.reply(CALL_ID, NO_REPLY_WATCH).is_none(),
+        "the call was answered"
+    );
+    assert_eq!(fake.request_count(), 0, "Jev was asked");
+}
+
 /// Whether `value` has a key `key` at any depth.
 fn has_key(value: &Value, key: &str) -> bool {
     match value {
