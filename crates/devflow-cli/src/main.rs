@@ -32,6 +32,8 @@ mod phase_worktree;
 
 mod service;
 
+mod log_collapse;
+
 mod commands;
 use commands::{
     GateAnswerKind, cleanup, discard, doctor, gate_list, gate_respond, gate_show, gate_sweep,
