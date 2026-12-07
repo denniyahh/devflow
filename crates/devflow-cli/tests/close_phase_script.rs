@@ -89,6 +89,10 @@ const FAKE_CUTTER: &str = r#"#!/usr/bin/env bash
 printf '%s|%s\n' "$PWD" "$*" >> "$FAKE_DIR/cutter.log"
 git branch -f feature/phase-7.1-pr feature/phase-7.1
 if [ -f "$FAKE_DIR/cutter-out" ]; then cat "$FAKE_DIR/cutter-out"; fi
+if [ -f "$FAKE_DIR/cutter-log-to-dir" ]; then
+    log="$(cat "$FAKE_DIR/cutter-log-to-dir")"
+    rm -f "$log" && mkdir "$log"
+fi
 if [ -f "$FAKE_DIR/cutter-exit" ]; then exit "$(cat "$FAKE_DIR/cutter-exit")"; fi
 "#;
 
@@ -716,4 +720,22 @@ fn pr_stops_when_a_silent_cutter_exits_three() {
     let out = fixture.run("pr");
     assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
     assert_refused(&out, "the cut exited 3");
+}
+
+#[test]
+fn pr_stops_when_the_cut_log_cannot_be_read_back() {
+    // The cutter swaps cut.log for a directory once it has written: the directory stands
+    // in for any log the script cannot read back after the cut exited 0.
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: done\n");
+    let cut_log = fixture.cut_log_path();
+    fixture.ctl("cutter-log-to-dir", &cut_log.display().to_string());
+    let out = fixture.run("pr");
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+    assert_refused(&out, "could not read");
+    assert!(
+        combined(&out).contains(&cut_log.display().to_string()),
+        "the error names the cut log: {}",
+        describe(&out)
+    );
 }
