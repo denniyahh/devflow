@@ -401,8 +401,10 @@ pub fn jev_request(spec: &QuestionSpec, precedents: &[Precedent], model: &str) -
         "question".into(),
         json!(strip_recommendation(&spec.question)),
     );
-    if let Some(context) = &spec.context {
-        state.insert("context".into(), json!(strip_recommendation(context)));
+    if let Some(context) = spec.context.as_deref().map(strip_recommendation)
+        && has_content(&context)
+    {
+        state.insert("context".into(), json!(context));
     }
     state.insert("options".into(), options_state(&spec.options));
     let precedents: Vec<Value> = precedents.iter().map(precedent_state).collect();
@@ -422,19 +424,16 @@ pub fn jev_request(spec: &QuestionSpec, precedents: &[Precedent], model: &str) -
     })
 }
 
-/// The options as Jev's `state` carries them.
+/// The options as Jev's `state` carries them, each label and description
+/// without its recommendation; a description left without content is omitted.
 fn options_state(options: &[QuestionOption]) -> Value {
     let options = options
         .iter()
         .map(|option| {
             let mut entry = Map::new();
             entry.insert("id".into(), json!(option.id));
-            entry.insert(
-                "label".into(),
-                json!(strip_recommended_marker(&option.label).0),
-            );
-            if let Some(description) = &option.description {
-                let description = strip_recommended_marker(description).0;
+            entry.insert("label".into(), json!(strip_recommendation(&option.label)));
+            if let Some(description) = stripped_description(option) {
                 entry.insert("description".into(), json!(description));
             }
             Value::Object(entry)
@@ -443,54 +442,145 @@ fn options_state(options: &[QuestionOption]) -> Value {
     Value::Array(options)
 }
 
-/// One precedent as Jev's `state` carries it.
+/// One precedent as Jev's `state` carries it, its question stripped like the
+/// live one (#356).
 pub(crate) fn precedent_state(precedent: &Precedent) -> Value {
     let answer = match &precedent.answer {
         PrecedentAnswer::Option { option_id } => json!({"option": option_id}),
         PrecedentAnswer::OwnWords { text } => json!({"own_words": text}),
     };
     json!({
-        "question": precedent.question,
+        "question": strip_recommendation(&precedent.question),
         "options": options_state(&precedent.options),
         "operator_answer": answer,
     })
 }
 
-/// Line prefixes, compared ignoring ASCII case, that mark a line of free
-/// text as a recommendation (D-10).
-const RECOMMENDATION_LINE_PREFIXES: [&str; 2] = ["Recommended:", "I recommend"];
+/// Markup that may sit directly before a recommendation marker: list,
+/// quote, heading and emphasis characters (a numbered item is handled in
+/// [`markup_start`]).
+const MARKUP_CHARS: [char; 6] = ['-', '*', '+', '#', '>', '_'];
 
-/// Whether `line`, leading whitespace aside, starts with a recommendation
-/// prefix.
-fn is_recommendation_line(line: &str) -> bool {
-    let line = line.trim_start();
-    RECOMMENDATION_LINE_PREFIXES.iter().any(|prefix| {
-        line.get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+/// Free text without its recommendation (D-01): every line is cut where its
+/// earliest marker starts ([`recommendation_start`]) and right-trimmed, and a
+/// cut line left with no letter or digit is dropped. Lines keep their order.
+/// There is no sentence parsing: a marker takes the rest of its line. Text
+/// with no marker is returned unchanged; whitespace-only text is returned
+/// empty.
+fn strip_recommendation(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    if !text
+        .lines()
+        .any(|line| recommendation_start(line).is_some())
+    {
+        return text.to_string();
+    }
+    text.lines()
+        .filter_map(|line| match recommendation_start(line) {
+            Some(start) => {
+                let kept = line[..start].trim_end();
+                has_content(kept).then_some(kept)
+            }
+            None => Some(line),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `text` holds a letter or a digit.
+fn has_content(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// The byte index where the earliest recommendation marker on `line` begins,
+/// including the markup and spaces directly before it (D-01). Markers,
+/// matched ignoring ASCII case: the whole word `recommended` or
+/// `recommendation` followed, after optional emphasis and spaces, by `:`; a
+/// `(` or `[` group whose first word is `recommended`; a whitespace-dash
+/// `recommended` tail; and the whole words `I recommend` / `We recommend`.
+fn recommendation_start(line: &str) -> Option<usize> {
+    let lower = line.to_ascii_lowercase();
+    let words = lower
+        .match_indices("recommend")
+        .map(|(index, _)| index)
+        .filter(|&index| word_starts_at(&lower, index))
+        .filter_map(|index| labelled_marker(&lower, index).or(pronoun_marker(&lower, index)));
+    let groups = lower
+        .char_indices()
+        .filter(|&(index, ch)| {
+            matches!(ch, '(' | '[') && starts_with_recommended(&lower[index + 1..])
+        })
+        .map(|(index, _)| index);
+    let earliest = words
+        .chain(groups)
+        .chain(trailing_recommended_dash(&lower))
+        .min()?;
+    Some(markup_start(line, earliest))
+}
+
+/// Whether a word starts at byte `index` of `text`: the character before it,
+/// if any, is not a letter or digit.
+fn word_starts_at(text: &str, index: usize) -> bool {
+    !text[..index]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric)
+}
+
+/// `index` when the word there is `recommended` or `recommendation` and a
+/// colon follows it, after optional emphasis and spaces.
+fn labelled_marker(lower: &str, index: usize) -> Option<usize> {
+    let rest = &lower[index..];
+    let word_end = rest
+        .find(|ch: char| !ch.is_alphanumeric())
+        .unwrap_or(rest.len());
+    let is_marker_word = matches!(&rest[..word_end], "recommended" | "recommendation");
+    let after = rest[word_end..]
+        .trim_start_matches(|ch: char| ch == '*' || ch == '_' || ch.is_whitespace());
+    (is_marker_word && after.starts_with(':')).then_some(index)
+}
+
+/// Where `I recommend` or `We recommend` starts, when the whole word
+/// `recommend` at `index` follows the pronoun.
+fn pronoun_marker(lower: &str, index: usize) -> Option<usize> {
+    let word_end = index + "recommend".len();
+    let whole_word = !lower[word_end..].starts_with(char::is_alphanumeric);
+    let before = &lower[..index];
+    let pronoun_end = before.trim_end().len();
+    if !whole_word || pronoun_end == before.len() {
+        return None;
+    }
+    ["i", "we"].iter().find_map(|pronoun| {
+        let start = pronoun_end.checked_sub(pronoun.len())?;
+        (lower[..pronoun_end].ends_with(pronoun) && word_starts_at(lower, start)).then_some(start)
     })
 }
 
-/// Free text (a question or its context) without the recommendation (D-10):
-/// a recommendation line is dropped and a marker is stripped from every
-/// other line, which keep their order. Work is per line because
-/// [`strip_recommended_marker`] collapses whitespace, newlines included.
-/// Text with no recommendation is returned unchanged.
-fn strip_recommendation(text: &str) -> String {
-    let mut changed = false;
-    let mut kept = Vec::new();
-    for line in text.lines() {
-        if is_recommendation_line(line) {
-            changed = true;
-            continue;
-        }
-        let (stripped, removed) = strip_recommended_marker(line);
-        changed |= removed;
-        kept.push(stripped);
+/// `marker` moved back over the markup and spaces directly before it: list,
+/// quote, heading and emphasis characters, and a numbered item (`1.`, `1)`).
+fn markup_start(line: &str, marker: usize) -> usize {
+    let mut start = marker;
+    loop {
+        let before = line[..start].trim_end();
+        let without_markup = before.trim_end_matches(MARKUP_CHARS);
+        let without_number = before
+            .strip_suffix(['.', ')'])
+            .map(|rest| rest.trim_end_matches(|ch: char| ch.is_ascii_digit()))
+            .filter(|rest| {
+                let has_digits = rest.len() + 1 < before.len();
+                has_digits && (rest.is_empty() || rest.ends_with(char::is_whitespace))
+            });
+        let next = if without_markup.len() < before.len() {
+            without_markup.len()
+        } else if let Some(rest) = without_number {
+            rest.len()
+        } else {
+            return start;
+        };
+        start = next;
     }
-    if !changed {
-        return text.to_string();
-    }
-    kept.join("\n")
 }
 
 /// `text` without a recommendation marker, and whether one was removed (D-10).
@@ -552,13 +642,22 @@ fn trailing_recommended_dash(text: &str) -> Option<usize> {
     })
 }
 
-/// An option's `pick` criterion: `label — description`, or the label alone.
+/// An option's `pick` criterion, both parts without their recommendation:
+/// `label — description`, or the label alone when the description is absent
+/// or left without content.
 fn criterion(option: &QuestionOption) -> String {
-    let (label, _) = strip_recommended_marker(&option.label);
-    match &option.description {
-        Some(description) => format!("{label} — {}", strip_recommended_marker(description).0),
+    let label = strip_recommendation(&option.label);
+    match stripped_description(option) {
+        Some(description) => format!("{label} — {description}"),
         None => label,
     }
+}
+
+/// An option's description without its recommendation, or `None` when it is
+/// absent or left without a letter or digit.
+fn stripped_description(option: &QuestionOption) -> Option<String> {
+    let description = strip_recommendation(option.description.as_deref()?);
+    has_content(&description).then_some(description)
 }
 
 /// The scores a Jev response gives `spec`. A missing or malformed field is a
