@@ -21118,7 +21118,8 @@ mod tests {
         );
         assert_eq!(
             calibration,
-            "  calibration: event log unreadable (1 unreadable line(s) in .devflow/events.jsonl)"
+            "  calibration: event log unreadable (1 unreadable line(s) in \
+             .devflow/events.jsonl (line 41))"
         );
 
         let whole = calibration_project("");

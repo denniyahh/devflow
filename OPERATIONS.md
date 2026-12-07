@@ -383,7 +383,11 @@ unreadable `.devflow/events.jsonl`, or any line in it that is not a JSON
 object, leaves the calibration unknown, so no approved calibration is applied,
 every question goes to you unscored, and `status` names the event log as the
 reason (`event log unreadable (<n> unreadable line(s) in
-.devflow/events.jsonl)`). A damaged line in `.devflow/calibration.jsonl` is
+.devflow/events.jsonl (lines <a>, <b>, …))`), naming the first five unreadable
+lines by their 1-based numbers. To repair the log, remove or fix those lines
+of `.devflow/events.jsonl`; a torn last line left by a killed writer is safe
+to delete, and an event written after it already starts on its own line. A
+damaged line in `.devflow/calibration.jsonl` is
 treated the same way, since it may be the approval in force: no approved
 calibration is applied, the keys `devflow.toml` does not set send every
 question to you, and `status` shows `history unreadable (<n> unreadable

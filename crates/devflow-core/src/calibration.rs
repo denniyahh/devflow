@@ -195,13 +195,37 @@ fn epoch_boundary(log: &[Value], model: &str) -> Option<(usize, String)> {
 /// none either.
 fn read_log(project_root: &Path) -> std::io::Result<Vec<Value>> {
     let (log, unreadable) = corpus::read_events_strict(project_root)?;
-    if unreadable > 0 {
+    if !unreadable.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{unreadable} unreadable line(s) in .devflow/events.jsonl"),
+            format!(
+                "{} unreadable line(s) in .devflow/events.jsonl ({})",
+                unreadable.len(),
+                named_lines(&unreadable)
+            ),
         ));
     }
     Ok(log)
+}
+
+/// How many unreadable line numbers an error names before it elides the rest.
+const NAMED_LINES_MAX: usize = 5;
+
+/// `line N` or `lines N, M, …` for the operator to repair: the first
+/// [`NAMED_LINES_MAX`] numbers, then `…` when there are more.
+fn named_lines(numbers: &[usize]) -> String {
+    let shown: Vec<String> = numbers
+        .iter()
+        .take(NAMED_LINES_MAX)
+        .map(ToString::to_string)
+        .collect();
+    let more = if numbers.len() > NAMED_LINES_MAX {
+        ", …"
+    } else {
+        ""
+    };
+    let noun = if numbers.len() == 1 { "line" } else { "lines" };
+    format!("{noun} {}{more}", shown.join(", "))
 }
 
 /// `model`'s calibration epoch (R1-C2): the `"{ts}:{question_id}"` of the
@@ -1875,7 +1899,7 @@ mod tests {
         let (_empty_dir, empty_root) = project();
         let (events, unreadable) = corpus::read_events_strict(&empty_root).unwrap();
         assert!(events.is_empty());
-        assert_eq!(unreadable, 0);
+        assert!(unreadable.is_empty());
     }
 
     const FIRST_ID: &str = "00000000000000a1";
@@ -3090,7 +3114,7 @@ mod tests {
         write_events(&root, &agreeing_labels(0, 20));
         append_raw(&root, r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#);
 
-        let expected = "1 unreadable line(s) in .devflow/events.jsonl";
+        let expected = "1 unreadable line(s) in .devflow/events.jsonl (line 41)";
         let epoch = current_epoch(&root, MODEL);
         assert_eq!(
             epoch.as_ref().map_err(ToString::to_string).err().as_deref(),
@@ -3140,6 +3164,12 @@ mod tests {
             Some("2 unreadable line(s) in .devflow/events.jsonl (lines 3, 21)"),
             "{both:?}"
         );
+    }
+
+    #[test]
+    fn unreadable_line_numbers_past_five_are_elided() {
+        assert_eq!(named_lines(&[1, 2, 3, 4, 5]), "lines 1, 2, 3, 4, 5");
+        assert_eq!(named_lines(&[1, 2, 3, 4, 5, 6]), "lines 1, 2, 3, 4, 5, …");
     }
 
     /// A project whose approved proposal P (no epoch) sets pre-check 0.40
