@@ -451,4 +451,46 @@ mod tests {
             "a second finish wrote output"
         );
     }
+
+    /// A writer whose every write fails, as a closed terminal does.
+    struct ClosedWriter;
+
+    impl Write for ClosedWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_at_finish_leaves_no_open_wait() {
+        let beat = heartbeat("toolu_A", 1, Some(30));
+        let mut collapse = HeartbeatCollapse::default();
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        collapse
+            .feed(format!("{beat}partial").as_bytes(), &mut out, &mut notes)
+            .unwrap();
+        assert!(
+            collapse
+                .finish(WaitEnd::OutputEnded, &mut ClosedWriter, &mut notes)
+                .is_err(),
+            "a failed stdout write must be returned"
+        );
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        collapse
+            .finish(WaitEnd::OutputEnded, &mut out, &mut notes)
+            .unwrap();
+        assert!(
+            out.is_empty(),
+            "the held fragment survived the failed finish: {out:?}"
+        );
+        assert!(
+            notes.is_empty(),
+            "a wait stayed open after the failed finish: {}",
+            String::from_utf8_lossy(&notes)
+        );
+    }
 }
