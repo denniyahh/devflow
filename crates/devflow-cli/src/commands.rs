@@ -13,6 +13,7 @@
 use crate::CliError;
 use crate::config_parse;
 use crate::config_parse::GATE_ESCALATION_THRESHOLD_SECS;
+use crate::log_collapse::{Collapsing, HeartbeatCollapse, WaitEnd};
 use crate::phase_worktree::{ensure_phase_worktree, leftover_refusal, unmerged_commits};
 use crate::pipeline_gate::print_dry_run;
 use crate::pipeline_launch::single_active_phase;
@@ -6111,11 +6112,13 @@ pub(crate) fn logs(
         )));
     }
     eprintln!("== phase {phase}: {} ==", path.display());
-    let offset = print_capture_from(&path, 0)?;
+    let mut collapse = HeartbeatCollapse::default();
+    let offset = print_capture_from(&path, 0, &mut collapse)?;
     if !follow {
+        finish_capture(&mut collapse, WaitEnd::OutputEnded);
         return Ok(());
     }
-    follow_capture(project_root, phase, &path, offset)
+    follow_capture(project_root, phase, &path, offset, &mut collapse)
 }
 
 /// The stage the phase's state names, `None` when it does not load.
@@ -6136,6 +6139,7 @@ fn follow_capture(
     phase: PhaseId,
     path: &Path,
     mut offset: u64,
+    collapse: &mut HeartbeatCollapse,
 ) -> Result<(), CliError> {
     let exit_path = agent_result::exit_code_path(project_root, phase);
     let state_path = workflow::state_path(project_root, phase);
@@ -6152,7 +6156,7 @@ fn follow_capture(
             eprintln!("== capture restarted (next stage) — following from the top ==");
             followed_stage = state_stage(project_root, phase);
         }
-        let new_offset = print_capture_from(path, base)?;
+        let new_offset = print_capture_from(path, base, collapse)?;
         // Quiescent only if no rollover happened AND no new bytes appeared.
         let quiescent = base == offset && new_offset == offset;
         if exit_path.exists() && quiescent {
@@ -6766,11 +6770,32 @@ fn rollover_offset(path: &Path, offset: u64) -> u64 {
     }
 }
 
-/// Print the capture file's contents from `offset`, returning the new offset.
-/// A missing file is treated as empty (it may not exist yet under --follow).
-fn print_capture_from(path: &Path, offset: u64) -> Result<u64, CliError> {
-    let stdout = std::io::stdout();
-    write_capture_from(path, offset, &mut stdout.lock())
+/// Print the capture file's contents from `offset` through `collapse` (D-15: a
+/// `devflow_ask` call's heartbeats become waiting and closing lines on stderr),
+/// returning the new offset. A missing file is treated as empty (it may not exist
+/// yet under --follow).
+fn print_capture_from(
+    path: &Path,
+    offset: u64,
+    collapse: &mut HeartbeatCollapse,
+) -> Result<u64, CliError> {
+    let mut sink = Collapsing {
+        collapse,
+        out: std::io::stdout().lock(),
+        notes: std::io::stderr().lock(),
+    };
+    write_capture_from(path, offset, &mut sink)
+}
+
+/// End `collapse`'s output: print its held partial line and close its open waits
+/// with `end`. A failed write to the terminal is ignored, as [`write_capture_from`]
+/// ignores one.
+fn finish_capture(collapse: &mut HeartbeatCollapse, end: WaitEnd) {
+    let _ = collapse.finish(
+        end,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    );
 }
 
 fn write_capture_from(

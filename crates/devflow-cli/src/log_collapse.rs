@@ -48,9 +48,16 @@ impl HeartbeatCollapse {
         &mut self,
         chunk: &[u8],
         out: &mut impl Write,
-        _notes: &mut impl Write,
+        notes: &mut impl Write,
     ) -> std::io::Result<()> {
-        out.write_all(chunk)
+        let mut lines = std::mem::take(&mut self.fragment);
+        lines.extend_from_slice(chunk);
+        let complete = lines.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        self.fragment = lines.split_off(complete);
+        for line in lines.split_inclusive(|&b| b == b'\n') {
+            self.line(line, out, notes)?;
+        }
+        Ok(())
     }
 
     /// Write the held partial line as it is, close every open wait in first-seen
@@ -60,12 +67,136 @@ impl HeartbeatCollapse {
     /// A write to `out` or `notes` failed.
     pub(crate) fn finish(
         &mut self,
-        _end: WaitEnd,
-        _out: &mut impl Write,
-        _notes: &mut impl Write,
+        end: WaitEnd,
+        out: &mut impl Write,
+        notes: &mut impl Write,
     ) -> std::io::Result<()> {
+        out.write_all(&std::mem::take(&mut self.fragment))?;
+        for wait in std::mem::take(&mut self.waits) {
+            close(&wait, &end, notes)?;
+        }
         Ok(())
     }
+
+    /// One complete line: a `devflow_ask` heartbeat is withheld, every other line
+    /// reaches `out`, after the closing line of any open wait it answers.
+    fn line(
+        &mut self,
+        line: &[u8],
+        out: &mut impl Write,
+        notes: &mut impl Write,
+    ) -> std::io::Result<()> {
+        let Some(value) = json_object(line) else {
+            return out.write_all(line);
+        };
+        if let Some((id, elapsed)) = ask_heartbeat(&value) {
+            return self.heartbeat(id, elapsed, notes);
+        }
+        for id in tool_result_ids(&value) {
+            if let Some(index) = self.waits.iter().position(|wait| wait.id == id) {
+                close(&self.waits.remove(index), &WaitEnd::Answered, notes)?;
+            }
+        }
+        out.write_all(line)
+    }
+
+    /// Count a heartbeat of call `id`; its first opens the wait and writes the
+    /// waiting line.
+    fn heartbeat(
+        &mut self,
+        id: &str,
+        elapsed: Option<u64>,
+        notes: &mut impl Write,
+    ) -> std::io::Result<()> {
+        let index = match self.waits.iter().position(|wait| wait.id == id) {
+            Some(index) => index,
+            None => {
+                writeln!(
+                    notes,
+                    "== devflow_ask {id}: waiting for an answer (its heartbeats are not printed) =="
+                )?;
+                self.waits.push(OpenWait {
+                    id: id.to_string(),
+                    heartbeats: 0,
+                    last_elapsed_seconds: None,
+                });
+                self.waits.len() - 1
+            }
+        };
+        let wait = &mut self.waits[index];
+        wait.heartbeats += 1;
+        if elapsed.is_some() {
+            wait.last_elapsed_seconds = elapsed;
+        }
+        Ok(())
+    }
+}
+
+/// The interval Claude Code sends a pending call's heartbeats at.
+const HEARTBEAT_INTERVAL_SECONDS: u64 = 30;
+
+/// Write `wait`'s closing line for `end`.
+fn close(wait: &OpenWait, end: &WaitEnd, notes: &mut impl Write) -> std::io::Result<()> {
+    let outcome = match end {
+        WaitEnd::Answered => "answered",
+        WaitEnd::OutputEnded => "no answer in the capture",
+        WaitEnd::CaptureRestarted => "no answer before the capture restarted",
+    };
+    let count = wait.heartbeats;
+    let noun = if count == 1 {
+        "heartbeat"
+    } else {
+        "heartbeats"
+    };
+    let span = match wait.last_elapsed_seconds {
+        Some(elapsed) => format!("{elapsed} s ({count} {noun})"),
+        None => format!("{count} {noun}, one every {HEARTBEAT_INTERVAL_SECONDS} s"),
+    };
+    writeln!(
+        notes,
+        "== devflow_ask {}: {outcome} after {span} ==",
+        wait.id
+    )
+}
+
+/// `line` parsed as JSON when its first non-blank byte is `{`.
+fn json_object(line: &[u8]) -> Option<serde_json::Value> {
+    let first = line.iter().find(|b| !b.is_ascii_whitespace())?;
+    if *first != b'{' {
+        return None;
+    }
+    serde_json::from_slice(line).ok()
+}
+
+/// The call id and `elapsed_time_seconds` of a Claude Code heartbeat for a
+/// `devflow_ask` call; `None` for every other line.
+fn ask_heartbeat(value: &serde_json::Value) -> Option<(&str, Option<u64>)> {
+    if value.get("type")?.as_str()? != "tool_progress"
+        || !value.get("heartbeat")?.as_bool()?
+        || !value.get("tool_name")?.as_str()?.ends_with("devflow_ask")
+    {
+        return None;
+    }
+    let id = value.get("parent_tool_use_id")?.as_str()?;
+    let elapsed = value
+        .get("elapsed_time_seconds")
+        .and_then(serde_json::Value::as_u64);
+    Some((id, elapsed))
+}
+
+/// The `tool_use_id`s of the `tool_result`s in a `user` line.
+fn tool_result_ids(value: &serde_json::Value) -> Vec<&str> {
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("user") {
+        return Vec::new();
+    }
+    value
+        .pointer("/message/content")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(serde_json::Value::as_str) == Some("tool_result"))
+        .filter_map(|item| item.get("tool_use_id")?.as_str())
+        .collect()
 }
 
 /// A writer that feeds everything written to it through a [`HeartbeatCollapse`].
