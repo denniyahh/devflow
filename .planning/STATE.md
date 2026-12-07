@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-24-PLAN.md
-last_updated: "2026-12-07T21:22:10.627Z"
+stopped_at: Completed 54.6-25-PLAN.md
+last_updated: "2026-12-07T21:40:52.422Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: be06e1a1125849f88b165932b3b6fb40dc1d8602
+state_head: b9d8105190c213f7cca333f4c7b5faee07ea4a84
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 208
-  completed_plans: 206
+  completed_plans: 207
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 25 of 26
+Plan: 26 of 26
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1245,6 +1245,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-22: D-05 lock tests use a #[cfg(test)] waiter record keyed by lock path so a test changes the pin or approves while the writer is known to wait on the lock
 - [Phase 54.6]: 54.6-23: FIFO publish tests share status_published_over_a_fifo with a 10 s bound that kills and reaps the writer before failing
 - [Phase 54.6]: 54.6-24: fixture_scan's process-group check reads code only (code_text); string_literals unchanged, so literals in a trailing comment are still read as scripts
+- [Phase 54.6]: 54.6-25: ends_torn opens its own read handle; an unreadable log is not torn, so a write-only log takes its event without a prefix (prefix and line stay one write_all)
+- [Phase 54.6]: 54.6-25: follow_poll keeps dropping finish's error; finish now resets before writing, which makes that harmless
 
 ## Roadmap Evolution
 
@@ -1560,11 +1562,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P22 | 12min | 2 tasks | 1 files |
 | Phase 54.6 P23 | 15min | 2 tasks | 1 files |
 | Phase 54.6 P24 | 7min | 2 tasks | 1 files |
+| Phase 54.6 P25 | 15min | 3 tasks | 4 files |
 
 ## Session
 
-**Last session:** 2026-12-07T21:21:57.700Z
-**Stopped at:** Completed 54.6-24-PLAN.md
+**Last session:** 2026-12-07T21:40:34.629Z
+**Stopped at:** Completed 54.6-25-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
