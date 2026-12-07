@@ -359,12 +359,14 @@ echo "==> Audit passed: '$PR_BRANCH' carries ZERO personal/agent artifacts."
 # or phase-side range. Two empty line comparisons are benign only when neither
 # side changed content (the blobs at the base and the PR match, and so do the
 # blobs at the phase side's start and the source branch). A file changed only
-# by an unreplayed commit or a merge resolution (5) is left to wsx.
+# by an unreplayed commit or a merge resolution (5) is left to wsx. Every
+# content diff here passes --no-textconv, so a repository's diff drivers cannot
+# change what is compared.
 
 # Prints the changed lines of path $3 between $1 and $2, hunk headers dropped,
 # so two diffs of the same change on different bases print the same lines.
 hunk_lines() {
-    git diff -U0 --no-color --no-ext-diff --no-renames "$1" "$2" -- "$3" \
+    git diff -U0 --no-color --no-ext-diff --no-textconv --no-renames "$1" "$2" -- "$3" \
         | awk '/^@@/{h=1;next} h&&/^[-+\\]/{print}'
 }
 
@@ -382,7 +384,7 @@ first_replayed_parent() {
 
 # Succeeds when path $3 shows as binary between $1 and $2.
 binary_between() {
-    grep -q $'^-\t-\t' <<< "$(git diff --numstat --no-renames "$1" "$2" -- "$3")"
+    grep -q $'^-\t-\t' <<< "$(git diff --numstat --no-textconv --no-renames "$1" "$2" -- "$3")"
 }
 
 # Prints the blob id of path $2 at revision $1, or nothing when it is absent.
@@ -425,7 +427,7 @@ DIFFERING=""
 BENIGN=""
 while IFS= read -r f; do
     [ -n "$f" ] || continue
-    if git diff --quiet "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
+    if git diff --quiet --no-textconv "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
         continue
     fi
     PARENT="$(first_replayed_parent "$f")"
