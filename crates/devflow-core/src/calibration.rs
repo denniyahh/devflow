@@ -1122,6 +1122,22 @@ pub fn prepare_proposal(
     Ok(propose(&window, &InForce::of(config)))
 }
 
+/// An `InvalidData` error naming the damage when `history` has an unreadable
+/// line: a dropped line may be a proposal or the approval in force, so no
+/// proposal is written over it (#427).
+fn refuse_damage(history: &CalibrationHistory) -> std::io::Result<()> {
+    match history.damage() {
+        Some(damage) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the calibration history is damaged ({damage}); nothing was written. Repair or \
+                 remove the damaged line(s)"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Append `proposal` with `append` unless, under the calibration lock, the
 /// re-read history shows it is no longer [`due`] or already holds a
 /// proposal for its model with the same `last_label` (R1-C5), or it now
@@ -1129,6 +1145,8 @@ pub fn prepare_proposal(
 /// when it was appended. A lock still busy after [`CALIBRATION_LOCK_WAIT`]
 /// appends nothing and returns an error of kind `WouldBlock` for the caller
 /// to print; the next label retries it (WR-02, #425).
+/// A re-read history with an unreadable line appends nothing and returns an
+/// `InvalidData` error (#427).
 pub(crate) fn commit_proposal_with(
     project_root: &Path,
     proposal: &Proposal,
@@ -1136,6 +1154,7 @@ pub(crate) fn commit_proposal_with(
 ) -> std::io::Result<bool> {
     let committed = try_with_calibration_lock(project_root, CALIBRATION_LOCK_WAIT, || {
         let history = read_history(project_root)?;
+        refuse_damage(&history)?;
         let repeated = history.proposals.iter().any(|existing| {
             existing.model == proposal.model && existing.last_label == proposal.last_label
         });
@@ -1268,7 +1287,8 @@ pub fn skip_reason(config: &AutoAnswerConfig) -> Option<&'static str> {
 /// only when this call appended it. Due-ness is checked before any write
 /// and the lock is taken only when there is a proposal to write, so a
 /// project below [`TRIGGER_LABELS`] labels gets no `.devflow/` entry. An
-/// unreadable event log or history is returned as an error. Under a
+/// unreadable event log or history, or a history with an unreadable line, is
+/// returned as an error. Under a
 /// [`skip_reason`] it returns `Ok(None)` before reading any file.
 pub fn record_if_due(
     project_root: &Path,
@@ -1278,7 +1298,9 @@ pub fn record_if_due(
         return Ok(None);
     }
     let window = window(project_root, config)?;
-    if !due(&window, &read_history(project_root)?) {
+    let history = read_history(project_root)?;
+    refuse_damage(&history)?;
+    if !due(&window, &history) {
         return Ok(None);
     }
     let Some(proposal) = propose(&window, &InForce::of(config)) else {
