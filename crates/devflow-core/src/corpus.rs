@@ -1673,6 +1673,10 @@ mod tests {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(ids, ["events:q1", "events:q2"]);
+        assert_eq!(
+            report.entries[0].order, 2,
+            "a re-asked question must keep its later ask (first-ask-wins keeps ts 1)"
+        );
     }
 
     #[test]
