@@ -929,4 +929,65 @@ mod tests {
         assert_eq!(lines[0]["event"], "probe");
         assert_eq!(lines[0]["question_id"], "q-1");
     }
+
+    /// The unprivileged uid and gid the root branch of the write-only test
+    /// switches to, so that mode bits stop a read.
+    const NOBODY: u32 = 65534;
+
+    #[test]
+    fn a_write_only_event_log_takes_the_append() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        let devflow_dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&devflow_dir).unwrap();
+        std::fs::write(
+            &path,
+            "{\"v\":1,\"ts\":4,\"phase\":7,\"event\":\"intact\"}\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let as_root = unsafe { libc::geteuid() } == 0;
+        if as_root {
+            for owned in [dir.path(), devflow_dir.as_path(), path.as_path()] {
+                std::os::unix::fs::chown(owned, Some(NOBODY), Some(NOBODY)).unwrap();
+            }
+            for traversable in [dir.path(), devflow_dir.as_path()] {
+                std::fs::set_permissions(traversable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            // SAFETY: setfsuid changes only this test thread's filesystem uid;
+            // it is restored to 0 below before anything else reads the log.
+            unsafe { libc::setfsuid(NOBODY) };
+        }
+        let read_write = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path);
+        let emitted = try_emit(
+            dir.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({"question_id": "q-1"}),
+        );
+        if as_root {
+            // SAFETY: restores the filesystem uid this test changed above.
+            unsafe { libc::setfsuid(0) };
+        }
+        assert_eq!(
+            read_write.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "precondition: the log must refuse a read-write open"
+        );
+        emitted.expect("a write-only log takes the append");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "one intact line and the event: {text:?}");
+        let last: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(last["event"], "probe");
+    }
 }
