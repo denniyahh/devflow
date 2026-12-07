@@ -1213,8 +1213,9 @@ pub(crate) fn commit_proposal_with(
         }
         if let Some(key) = exceeds_cap(proposal, &now) {
             return Err(std::io::Error::other(format!(
-                "the proposal would loosen the {key} threshold by more than 0.05 from the value \
-                 in force now; nothing was written. The next label measures from it"
+                "the proposal would loosen the {key} threshold by more than \
+                 {MAX_LOOSENING_STEP} from the value in force now; nothing was written. The \
+                 next label measures from it"
             )));
         }
         append(project_root, proposal)?;
