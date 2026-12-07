@@ -1352,6 +1352,79 @@ mod tests {
     }
 
     #[test]
+    fn neutral_text_reaches_jev_unchanged() {
+        for text in [
+            "The recommended Rust layout",
+            "Keep it (not recommended for CI)",
+        ] {
+            let spec = QuestionSpec {
+                question: text.to_string(),
+                context: Some(text.to_string()),
+                ..spec(
+                    vec![option("a", text, Some(text)), option("b", "Nested", None)],
+                    None,
+                )
+            };
+            let precedents = [precedent_asking(text, text)];
+            let request = jev_request(&spec, &precedents, MODEL);
+            let state = &request["state"];
+            assert_eq!(state["question"], text, "question");
+            assert_eq!(state["context"], text, "context");
+            assert_eq!(state["options"][0]["label"], text, "label");
+            assert_eq!(state["options"][0]["description"], text, "description");
+            assert_eq!(
+                state["precedents"][0]["question"], text,
+                "precedent question"
+            );
+            assert_eq!(
+                state["precedents"][0]["options"][0]["label"], text,
+                "precedent label"
+            );
+        }
+        let neutral = Precedent {
+            question: "Which layout?".to_string(),
+            options: vec![option("a", "Flat", Some("one module"))],
+            answer: PrecedentAnswer::Option {
+                option_id: "a".to_string(),
+            },
+        };
+        assert_eq!(
+            precedent_state(&neutral),
+            json!({
+                "question": "Which layout?",
+                "options": [{"id": "a", "label": "Flat", "description": "one module"}],
+                "operator_answer": {"option": "a"},
+            })
+        );
+    }
+
+    #[test]
+    fn stripping_keeps_non_ascii_text_before_the_marker() {
+        let spec = spec(
+            vec![
+                option("a", "Größe — Recommended: b", None),
+                option("b", "Größe Recommended: b", None),
+            ],
+            None,
+        );
+        let request = jev_request(&spec, &[], MODEL);
+        assert_eq!(request["state"]["options"][0]["label"], "Größe");
+        assert_eq!(request["state"]["options"][1]["label"], "Größe");
+        assert_eq!(strip_recommendation("Résumé layout"), "Résumé layout");
+        assert_eq!(strip_recommendation("RECOMMENDED: b"), "");
+        assert_eq!(strip_recommendation("recommended: b"), "");
+    }
+
+    #[test]
+    fn stripping_empty_input_returns_empty() {
+        assert_eq!(strip_recommendation(""), "");
+        assert_eq!(strip_recommendation("   "), "");
+        for markup in ["-", "**", " — "] {
+            assert!(!has_content(markup), "{markup:?}");
+        }
+    }
+
+    #[test]
     fn a_description_or_context_left_empty_is_omitted() {
         let spec = QuestionSpec {
             context: Some("Recommended: b".to_string()),
