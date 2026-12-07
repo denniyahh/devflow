@@ -2721,10 +2721,6 @@ mod tests {
         assert!(refusal.contains("by more than 0.05"), "{refusal}");
         assert!(refusal.contains("nothing was written"), "{refusal}");
         assert!(!holds_proposal(&root, &p2.proposal_id));
-        // record_if_due measures from the configuration resolved after the
-        // approval, so it never prepares the stale P2 and writes nothing.
-        assert_eq!(record_if_due(&root, &resolve(&root)).unwrap(), None);
-        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
 
         let (_control_dir, control) = a_project_with_pending_p1();
         let p2 = prepare_proposal(&control, &resolve(&control))
@@ -2732,6 +2728,48 @@ mod tests {
             .unwrap();
         assert!(commit_proposal(&control, &p2).unwrap(), "P2 was refused");
         assert!(holds_proposal(&control, &p2.proposal_id));
+    }
+
+    /// Run `record_if_due` with the configuration resolved before any
+    /// approval while the test holds the lock; once the writer is known to
+    /// be waiting, `during_wait` runs, then the lock is released.
+    fn record_if_due_while_the_lock_is_held(
+        root: &Path,
+        during_wait: impl FnOnce(&Path),
+    ) -> std::io::Result<Option<Proposal>> {
+        let stale = crate::config::auto_answer_config_to(root, &mut std::io::sink());
+        let lock = hold_calibration_lock(root);
+        let root_writer = root.to_path_buf();
+        let writer = std::thread::spawn(move || record_if_due(&root_writer, &stale));
+        wait_until_a_writer_waits_on(root);
+        during_wait(root);
+        drop(lock);
+        writer.join().unwrap()
+    }
+
+    /// An approval appended while `record_if_due` waits on the lock moves the
+    /// reference its cap counts from; the proposal measured before it now
+    /// loosens past the cap and is refused, so a threshold read taken before
+    /// the lock would miss it (D-05).
+    #[test]
+    fn record_if_due_with_a_pre_approval_config_refuses_past_the_cap() {
+        let (_dir, root) = a_project_with_pending_p1();
+        let refusal = record_if_due_while_the_lock_is_held(&root, |root| approve(root, FIRST_ID))
+            .expect_err("a proposal past the cap was written")
+            .to_string();
+        assert!(refusal.contains("by more than 0.05"), "{refusal}");
+        assert!(refusal.contains("nothing was written"), "{refusal}");
+        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
+    }
+
+    /// With nothing changed during the wait, the same sequence appends the
+    /// proposal.
+    #[test]
+    fn record_if_due_with_a_pre_approval_config_appends_when_nothing_changes() {
+        let (_dir, root) = a_project_with_pending_p1();
+        let appended = record_if_due_while_the_lock_is_held(&root, |_| {}).unwrap();
+        assert!(appended.is_some(), "the proposal was not appended");
+        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
     }
 
     /// A `devflow.toml` pin added after a proposal was measured refuses the
