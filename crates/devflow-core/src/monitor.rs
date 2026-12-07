@@ -3643,15 +3643,22 @@ kill -9 $$
     /// `SigBlk`, ...). Panics when the field cannot be read: an absent field
     /// must not read as "clear".
     #[cfg(target_os = "linux")]
-    fn signal_mask(pid: u32, field: &str) -> u64 {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+    fn signal_mask(pid: u32, field: &str) -> Result<u64, String> {
+        signal_mask_at(Path::new(&format!("/proc/{pid}/status")), field)
+    }
+
+    /// The named signal mask of a `status` file laid out as
+    /// `/proc/<pid>/status` is.
+    #[cfg(target_os = "linux")]
+    fn signal_mask_at(status: &Path, field: &str) -> Result<u64, String> {
+        let text = std::fs::read_to_string(status)
             .expect("/proc/<pid>/status must be readable for a live child");
-        let hex = status
+        let hex = text
             .lines()
             .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
-            .unwrap_or_else(|| panic!("/proc/{pid}/status has no {field} line"))
+            .unwrap_or_else(|| panic!("{} has no {field} line", status.display()))
             .trim();
-        u64::from_str_radix(hex, 16).expect("signal masks are hex")
+        Ok(u64::from_str_radix(hex, 16).expect("signal masks are hex"))
     }
 
     const WORKTREE_CAPTURE_TEST: &str =
@@ -5285,8 +5292,8 @@ exit 0
         /// read once and must be empty.
         pub(super) fn sigblk_clear(agent_pid: u32, grandchild_pid: u32) -> Result<(), String> {
             sigblk_clear_by(
-                || Ok(super::signal_mask(agent_pid, "SigBlk")),
-                || Ok(super::signal_mask(grandchild_pid, "SigBlk")),
+                || super::signal_mask(agent_pid, "SigBlk"),
+                || super::signal_mask(grandchild_pid, "SigBlk"),
                 SIGBLK_SAMPLES,
                 SIGBLK_SAMPLE_GAP,
             )
@@ -5361,6 +5368,78 @@ exit 0
             Duration::ZERO,
         );
         assert_eq!(verdict, Ok(()));
+    }
+
+    /// #383: a leader that never clears TERM and INT fails the row after
+    /// the bound's number of samples, with the row's message.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sigblk_leader_that_stays_blocked_fails_with_the_row_message() {
+        use responsibilities as r;
+        let mut calls = 0;
+        let verdict = r::sigblk_clear_by(
+            || {
+                calls += 1;
+                Ok(0xffff_fffe_7ffb_feff)
+            },
+            || Ok(0),
+            5,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            verdict,
+            Err("SigBlk leader fffffffe7ffbfeff, inherited 0000000000000000".to_string())
+        );
+        assert_eq!(calls, 5, "the leader is sampled exactly the bound");
+    }
+
+    /// #383: the inherited mask is the property; any bit in it fails the
+    /// row even when the leader is clear.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_zero_inherited_sigblk_fails_the_row() {
+        use responsibilities as r;
+        let verdict = r::sigblk_clear_by(|| Ok(0x1_0000), || Ok(0x4002), 5, Duration::ZERO);
+        assert_eq!(
+            verdict,
+            Err("SigBlk leader 0000000000010000, inherited 0000000000004002".to_string())
+        );
+    }
+
+    /// #383: a status file that disappears while the leader is polled is
+    /// the row's error, naming the file, not a panic.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_status_file_that_vanishes_mid_poll_is_the_row_error_not_a_panic() {
+        use responsibilities as r;
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let status = dir.path().join("status");
+        std::fs::write(&status, "Name:\tsh\nSigBlk:\tfffffffe7ffbfeff\n").expect("write status");
+        let verdict = r::sigblk_clear_by(
+            || {
+                let mask = signal_mask_at(&status, "SigBlk");
+                let _ = std::fs::remove_file(&status);
+                mask
+            },
+            || Ok(0),
+            5,
+            Duration::ZERO,
+        );
+        let error = verdict.expect_err("a vanished status fails the row");
+        assert!(error.contains("cannot read"), "{error}");
+        assert!(error.contains(&status.display().to_string()), "{error}");
+    }
+
+    /// #383: a status with no mask line is an error naming the field,
+    /// never a clear mask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_status_without_the_mask_line_is_an_error_not_clear() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let status = dir.path().join("status");
+        std::fs::write(&status, "Name:\tsh\n").expect("write status");
+        let error = signal_mask_at(&status, "SigBlk").expect_err("no SigBlk line");
+        assert!(error.contains("SigBlk"), "{error}");
     }
 
     /// #383: a reader that sees a file [`published_by`] wrote sees all of
