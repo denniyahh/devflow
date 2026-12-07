@@ -1071,9 +1071,7 @@ fn a_mode_only_difference_is_reported() {
     let fixture = Fixture::new();
     fixture.write_commit("feat(52.1): add m", "m.sh", "echo m\n");
     // The bit is set on disk too, so the working tree stays clean for the cut.
-    let script = fixture.work().join("m.sh");
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("make m.sh executable");
+    devflow_core::test_support::write_executable(&fixture.work().join("m.sh"), "echo m\n");
     fixture.git(&["update-index", "--chmod=+x", "m.sh"]);
     fixture.git(&["commit", "-q", "-m", "chore: make m executable"]);
 
