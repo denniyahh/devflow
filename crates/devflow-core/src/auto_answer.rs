@@ -879,11 +879,10 @@ fn options_sendable(options: &[QuestionOption]) -> bool {
         .all(|option| text_sendable(&option.label) && !id_carries_recommendation(&option.id))
 }
 
-/// Whether `text` keeps a letter or digit once a `(Recommended)` marker and
-/// every recommendation line are removed.
+/// Whether `text` keeps a letter or digit once its recommendation is removed,
+/// judged on the same stripped text the Jev request carries.
 fn text_sendable(text: &str) -> bool {
-    let (unmarked, _) = strip_recommended_marker(text);
-    has_content(&strip_recommendation(&unmarked))
+    has_content(&strip_recommendation(text))
 }
 
 /// Whether an option id names a recommendation: it contains `recommend`,
@@ -900,7 +899,7 @@ pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
 /// Recommendation inputs and what each keeps once stripped: the input cut at
 /// its marker and right-trimmed. Sources: the issue inputs of #355 and #358,
 /// and the forms D-03 adds (emphasis before the colon, a full stop after the
-/// marker, markup before it).
+/// marker, markup before it), and a marker group that opens the text.
 #[cfg(test)]
 pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("Which layout? Recommended: b", "Which layout?"),
@@ -917,6 +916,8 @@ pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("I recommend option a (e.g. flat). Which layout?", ""),
     ("> We recommend b", ""),
     ("1) recommendation: b", ""),
+    ("(Recommended) Use SQLite", ""),
+    ("(Recommended: b) Which layout?", ""),
 ];
 
 #[cfg(test)]
