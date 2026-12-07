@@ -785,7 +785,7 @@ mod tests {
         let escape = dir.path().join("opencode.setpgid.py");
         let script = "#!/bin/sh\npython3 \"$0.setpgid.py\" \"$0.setpgid-status\" &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwhile [ ! -e \"$0.setpgid-status\" ]; do :; done\nexit 0\n";
         let python = format!(
-            "import os, sys, time\nstatus = sys.argv[1]\ntry:\n    os.setpgid(0, 0)\nexcept OSError as error:\n    open(status, 'w', encoding='utf-8').write(str(error.errno))\n    raise\nopen(status, 'w', encoding='utf-8').write('0')\ntime.sleep({sleep_secs})\n"
+            "import os, sys, time\nstatus = sys.argv[1]\ndef publish(value):\n    with open(status + '.tmp', 'w', encoding='utf-8') as staged:\n        staged.write(value)\n    os.replace(status + '.tmp', status)\ntry:\n    os.setpgid(0, 0)\nexcept OSError as error:\n    publish(str(error.errno))\n    raise\npublish('0')\ntime.sleep({sleep_secs})\n"
         );
         crate::test_support::write_executable(&stub, script);
         std::fs::write(&escape, python).expect("write setpgid escape helper");
@@ -797,6 +797,11 @@ mod tests {
     /// Decides whether a pipe-holder fixture's recorded escape status proves
     /// the guard denied the syscall: `0` means the escape succeeded.
     fn child_status_checked(status: &str) -> Result<(), String> {
+        if status.trim().is_empty() {
+            return Err(
+                "the status file was read before its writer finished: it is empty".to_string(),
+            );
+        }
         if status.trim() == "0" {
             return Err(format!(
                 "the escape syscall succeeded (status {:?})",
@@ -1434,11 +1439,12 @@ mod tests {
         }
         let status = std::fs::read_to_string(&status_path)
             .expect("the guarded fixture records the setpgid exit status");
-        assert_ne!(
-            status.trim(),
-            "0",
-            "the guarded probe must deny setpgid rather than merely timing out after it succeeds"
-        );
+        child_status_checked(&status).unwrap_or_else(|why| {
+            panic!(
+                "the guarded probe must deny setpgid rather than merely timing out after it succeeds; {}: {why}",
+                status_path.display()
+            )
+        });
         let pid = hanging_stub_child_pid(&stub_dir);
         // One reading decides: the poll hands back the observation that ended
         // it, so a second, later read cannot contradict the one that stopped
