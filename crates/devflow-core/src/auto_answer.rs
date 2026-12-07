@@ -921,8 +921,10 @@ pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
 /// Recommendation inputs and what each keeps once stripped: the input cut at
 /// its marker and right-trimmed. Sources: the issue inputs of #355 and #358,
 /// and the forms D-03 adds (emphasis before the colon, a full stop after the
-/// marker, markup before it), a marker group that opens the text, and
-/// emphasis inside a group or after a dash.
+/// marker, markup before it), a marker group that opens the text,
+/// emphasis inside a group or after a dash, and the forms of #472 item 12
+/// (emphasis around `I recommend`, a line-start dash, an attached dash, a
+/// dash run, and a `recommendation` group).
 #[cfg(test)]
 pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("Which layout? Recommended: b", "Which layout?"),
@@ -943,6 +945,14 @@ pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("(Recommended: b) Which layout?", ""),
     ("Use SQLite (**Recommended**)", "Use SQLite"),
     ("Use SQLite — _Recommended_", "Use SQLite"),
+    ("I **recommend** b", ""),
+    ("**I** recommend b", ""),
+    ("- Recommended", ""),
+    ("- **Recommended**", ""),
+    ("Use SQLite—Recommended", "Use SQLite"),
+    ("Use SQLite -- recommended", "Use SQLite"),
+    ("[Recommendation] Use SQLite", ""),
+    ("(Recommendation) Use SQLite", ""),
 ];
 
 #[cfg(test)]
