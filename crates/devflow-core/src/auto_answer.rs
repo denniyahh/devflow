@@ -860,6 +860,17 @@ pub fn sendable(spec: &QuestionSpec) -> bool {
     text_sendable(&spec.question) && options_sendable(&spec.options)
 }
 
+/// Whether `precedent` can be sent to Jev (D-02): the [`sendable`] test on
+/// its question and options, and its recorded answer id carries no
+/// recommendation.
+pub(crate) fn precedent_sendable(precedent: &Precedent) -> bool {
+    let answer_sendable = match &precedent.answer {
+        PrecedentAnswer::Option { option_id } => !id_carries_recommendation(option_id),
+        PrecedentAnswer::OwnWords { .. } => true,
+    };
+    answer_sendable && text_sendable(&precedent.question) && options_sendable(&precedent.options)
+}
+
 /// Whether every option label keeps content once the recommendation is
 /// removed and no option id carries a recommendation (D-02).
 fn options_sendable(options: &[QuestionOption]) -> bool {

@@ -807,7 +807,10 @@ pub fn select_precedent_entries<'a>(
     let target = question_words(&spec.question, &spec.options);
     let mut ranked: Vec<(f64, &CorpusEntry)> = entries
         .iter()
-        .filter(|entry| Some(entry.id.as_str()) != exclude_entry_id)
+        .filter(|entry| {
+            Some(entry.id.as_str()) != exclude_entry_id
+                && crate::auto_answer::precedent_sendable(&entry.precedent())
+        })
         .map(|entry| {
             (
                 jaccard(&target, &question_words(&entry.question, &entry.options)),
