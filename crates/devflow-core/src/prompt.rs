@@ -1885,6 +1885,20 @@ mod tests {
         insta::assert_snapshot!(prompt);
     }
 
+    #[test]
+    fn the_ask_instructions_name_jev_for_an_auto_answer() {
+        let prompt = render_claude_style(&StageIntent::Code {
+            phase: PhaseId::new(47),
+            fix: Some(FixType::FullExecute),
+            fix_note: None,
+            relaunch_note: None,
+            reverify_report: None,
+        });
+        assert!(prompt.contains("devflow_ask"), "precondition: {prompt}");
+        assert!(!prompt.contains("auto-answer policy"), "{prompt}");
+        assert!(prompt.contains("Jev"), "{prompt}");
+    }
+
     /// D-15 (47-CONTEXT.md): one named, reviewed `insta` baseline per adapter
     /// for the policy-carrying `FullExecute` fix prompt, captured exactly as
     /// each adapter delivers it through `driver_for(kind).render_prompt`.
