@@ -794,6 +794,42 @@ mod tests {
         dir
     }
 
+    /// Decides whether a pipe-holder fixture's recorded escape status proves
+    /// the guard denied the syscall: `0` means the escape succeeded.
+    fn child_status_checked(status: &str) -> Result<(), String> {
+        if status.trim() == "0" {
+            return Err(format!(
+                "the escape syscall succeeded (status {:?})",
+                status.trim()
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_file_held_open_empty_fails_the_status_check() {
+        let dir = tempfile::tempdir().expect("create status dir");
+        let status_path = dir.path().join("opencode.setpgid-status");
+        // The writer has created the file but not written to it yet.
+        let _writer = std::fs::File::create(&status_path).expect("create status file");
+        let status = std::fs::read_to_string(&status_path).expect("read status file");
+        assert_eq!(status, "");
+        // The old `assert_ne!(status.trim(), "0")` check passes on this read.
+        assert_ne!(status.trim(), "0");
+        let verdict = child_status_checked(&status);
+        let why = verdict.expect_err("an empty status must not pass the check");
+        assert!(
+            why.contains("empty"),
+            "the refusal must name an empty status: {why}"
+        );
+    }
+
+    #[test]
+    fn the_status_check_refuses_zero_and_accepts_a_signal_status() {
+        assert!(child_status_checked("0\n").is_err());
+        assert_eq!(child_status_checked("143\n"), Ok(()));
+    }
+
     fn hanging_stub_child_pid(stub_dir: &tempfile::TempDir) -> u32 {
         std::fs::read_to_string(stub_dir.path().join("opencode.pid"))
             .expect("hanging stub records its sleep pid")
