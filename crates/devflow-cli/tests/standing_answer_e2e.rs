@@ -657,9 +657,23 @@ fn the_operator_overrides_a_rule_answer_from_the_ledger() {
 /// reaches end of file before the next open can join the same pipe.
 const FIFO_READER_DRAIN: Duration = Duration::from_millis(250);
 
+/// The writer serving a FIFO made by [`serve_two_files`].
+struct FifoServer;
+
+impl FifoServer {
+    /// How many readers the writer has served.
+    fn served(&self) -> usize {
+        0
+    }
+}
+
+impl Drop for FifoServer {
+    fn drop(&mut self) {}
+}
+
 /// Make `path` a FIFO whose first opener reads `first` and every later
 /// opener reads `later`, served by a detached writer thread.
-fn serve_two_files(path: &std::path::Path, first: String, later: String) {
+fn serve_two_files(path: &std::path::Path, first: String, later: String) -> FifoServer {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path without NUL");
@@ -681,6 +695,51 @@ fn serve_two_files(path: &std::path::Path, first: String, later: String) {
             std::thread::sleep(FIFO_READER_DRAIN);
         }
     });
+    FifoServer
+}
+
+/// How long dropping a [`FifoServer`] may take to stop its writer.
+const FIFO_WRITER_STOP_BOUND: Duration = Duration::from_secs(2);
+
+#[test]
+fn a_fifo_served_twice_counts_two_readers() {
+    let dir = tempfile::tempdir().expect("create a scratch dir");
+    let path = dir.path().join("served.toml");
+    let fifo = serve_two_files(&path, "first".to_string(), "later".to_string());
+
+    assert_eq!(std::fs::read_to_string(&path).expect("first read"), "first");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("second read"),
+        "later"
+    );
+    assert_eq!(fifo.served(), 2);
+
+    let started = std::time::Instant::now();
+    drop(fifo);
+    assert!(
+        started.elapsed() < FIFO_WRITER_STOP_BOUND,
+        "stopping the writer took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_fifo_read_once_counts_one_reader() {
+    let dir = tempfile::tempdir().expect("create a scratch dir");
+    let path = dir.path().join("served.toml");
+    let fifo = serve_two_files(&path, "first".to_string(), "later".to_string());
+
+    assert_eq!(std::fs::read_to_string(&path).expect("only read"), "first");
+    assert_eq!(fifo.served(), 1);
+
+    // The writer is now waiting for a second reader that never comes.
+    let started = std::time::Instant::now();
+    drop(fifo);
+    assert!(
+        started.elapsed() < FIFO_WRITER_STOP_BOUND,
+        "stopping the writer took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -690,7 +749,7 @@ fn one_question_takes_its_rules_and_auto_answer_from_one_read_of_devflow_toml() 
     // rule and auto-answer off, the second's research-first rule sends a
     // `skip` recommendation to the operator. Only the first file's rules
     // paired with the second file's auto-answer let Jev answer it.
-    serve_two_files(
+    let fifo = serve_two_files(
         &fixture.root().join("devflow.toml"),
         "[auto_answer]\nenabled = false\n".to_string(),
         format!("{AUTO_ANSWER_ON}\n{RESEARCH_FIRST}"),
@@ -706,4 +765,5 @@ fn one_question_takes_its_rules_and_auto_answer_from_one_read_of_devflow_toml() 
         fixture.events_named("question_answered").is_empty(),
         "the question was answered"
     );
+    assert_eq!(fifo.served(), 1, "devflow.toml was not read exactly once");
 }
