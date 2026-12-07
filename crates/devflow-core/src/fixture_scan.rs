@@ -212,3 +212,84 @@ fn no_shell_fixture_backgrounds_a_child_outside_its_own_process_group() {
         unexplained.join("\n")
     );
 }
+
+/// The 999.47 fixture's script line in `agent.rs`, as written in the source.
+const FIXTURE_SCRIPT_LINE: &str = r#"            .arg("trap 'kill \"$child\"; exit 0' TERM INT; sleep 30 & child=$!; wait \"$child\"")"#;
+const FIXTURE_SCRIPT: &str =
+    r#"trap 'kill \"$child\"; exit 0' TERM INT; sleep 30 & child=$!; wait \"$child\""#;
+
+/// The 999.47 fixture with its builder head on line 3; `grouped` adds the
+/// `.process_group(0)` f5f5460 gave it.
+fn planted_999_47_fixture(grouped: bool) -> String {
+    let mut lines = vec![
+        "#[test]",
+        "fn planted() {",
+        concat!(
+            "    let mut child = std::process::",
+            "Command::",
+            "new(\"sh\")"
+        ),
+        "        .arg(\"-c\")",
+        FIXTURE_SCRIPT_LINE,
+    ];
+    if grouped {
+        lines.push("        .process_group(0)");
+    }
+    lines.extend(["        .spawn();", "}"]);
+    lines.join("\n")
+}
+
+/// A `sh -c <script>` builder with no `.process_group(0)`.
+fn planted_shell_script(script: &str) -> String {
+    [
+        concat!("    let mut command = ", "Command::", "new(\"sh\");").to_owned(),
+        format!("    command.arg(\"-c\").arg(\"{script}\");"),
+    ]
+    .join("\n")
+}
+
+#[test]
+fn the_fixture_before_f5f5460_is_reported_naming_its_file_and_line() {
+    let findings = background_child_findings(&planted_999_47_fixture(false));
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let (line, literal) = &findings[0];
+    let message = finding_message("planted.rs", *line, literal);
+    assert!(message.starts_with("planted.rs:3: "), "{message}");
+    assert!(message.ends_with(FIXTURE_SCRIPT), "{message}");
+}
+
+#[test]
+fn the_fixture_after_f5f5460_passes() {
+    let findings = background_child_findings(&planted_999_47_fixture(true));
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_script_joined_by_double_ampersand_is_not_a_background() {
+    let findings = background_child_findings(&planted_shell_script("true && sleep 1"));
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_redirect_ampersand_is_not_a_background() {
+    let script = "echo x >/dev/null 2>&1; cat <&0 &>/dev/null";
+    let findings = background_child_findings(&planted_shell_script(script));
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn every_background_child_allowlist_entry_matches_a_finding() {
+    let found: Vec<String> = workspace_findings()
+        .iter()
+        .map(|(relative, _, literal)| allowlist_token(relative, literal))
+        .collect();
+    let allowlist = load_allowlist();
+    let stale: Vec<&str> = allowlisted_tokens(&allowlist, ALLOWLIST_KIND)
+        .into_iter()
+        .filter(|token| !found.iter().any(|finding| finding == token))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "stale `{ALLOWLIST_KIND}` allowlist entries match no finding of the scan: {stale:?}"
+    );
+}
