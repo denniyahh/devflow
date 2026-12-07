@@ -1716,6 +1716,119 @@ mod tests {
             .sum()
     }
 
+    /// The ids `select_precedent_entries` picks for `spec` from `entries`.
+    fn selected_ids(entries: &[CorpusEntry], spec: &QuestionSpec) -> Vec<String> {
+        select_precedent_entries(entries, spec, None)
+            .into_iter()
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    /// One entry like the poll question that carries `input` on `surface`.
+    fn carrying(input: &str, surface: &str) -> CorpusEntry {
+        let mut bad = entry(
+            "bad",
+            CorpusSource::Events,
+            2,
+            "How long should the poll wait?",
+        );
+        match surface {
+            "option id" => bad.options = options(&[("a", "Thirty seconds"), (input, "One minute")]),
+            "answer id" => {
+                bad.answer = PrecedentAnswer::Option {
+                    option_id: input.to_string(),
+                }
+            }
+            "question" => bad.question = input.to_string(),
+            "label" => bad.options = options(&[("a", input)]),
+            other => panic!("unknown surface {other}"),
+        }
+        bad
+    }
+
+    #[test]
+    fn a_precedent_that_is_not_sendable_is_never_selected() {
+        let question = spec("How long should the poll wait?", &[("a", "Thirty seconds")]);
+        let mut cases: Vec<(String, &str)> = Vec::new();
+        for &(input, kept) in crate::auto_answer::RECOMMENDATION_CASES {
+            cases.push((input.to_string(), "option id"));
+            cases.push((input.to_string(), "answer id"));
+            if kept.is_empty() {
+                cases.push((input.to_string(), "question"));
+                cases.push((input.to_string(), "label"));
+            }
+        }
+        cases.push(("(Recommended)".to_string(), "label"));
+        for id in ["(Recommended)", "recommended-a"] {
+            cases.push((id.to_string(), "option id"));
+            cases.push((id.to_string(), "answer id"));
+        }
+        for (input, surface) in cases {
+            let entries = vec![
+                carrying(&input, surface),
+                entry("neutral", CorpusSource::Events, 1, "Pick a poll budget"),
+            ];
+            assert_eq!(
+                selected_ids(&entries, &question),
+                vec!["neutral".to_string()],
+                "input {input:?} as the precedent {surface} was selected"
+            );
+            let precedents: Vec<Precedent> = select_precedent_entries(&entries, &question, None)
+                .into_iter()
+                .map(CorpusEntry::precedent)
+                .collect();
+            let body = crate::auto_answer::jev_request(&question, &precedents, "m")
+                .to_string()
+                .to_ascii_lowercase();
+            assert!(
+                !body.contains("recommend"),
+                "input {input:?} as the precedent {surface} reached Jev: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_precedent_does_not_use_the_budget() {
+        let question = spec("How long should the poll wait?", &[("a", "Thirty seconds")]);
+        let mut entries = vec![carrying("recommended-a", "answer id")];
+        for index in 0..MAX_PRECEDENTS {
+            entries.push(entry(
+                &format!("neutral{index}"),
+                CorpusSource::Events,
+                index as u64,
+                "How long should the build wait?",
+            ));
+        }
+        let ids = selected_ids(&entries, &question);
+        assert_eq!(ids.len(), MAX_PRECEDENTS, "{ids:?}");
+        assert!(!ids.contains(&"bad".to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn a_precedent_with_a_marker_in_its_question_is_sent_stripped() {
+        let question = spec("Which layout?", &[("a", "Thirty seconds")]);
+        let marked = entry(
+            "marked",
+            CorpusSource::Events,
+            1,
+            "Which layout? Recommended: b",
+        );
+        let entries = vec![marked];
+        assert_eq!(
+            selected_ids(&entries, &question),
+            vec!["marked".to_string()]
+        );
+        let precedents: Vec<Precedent> = select_precedent_entries(&entries, &question, None)
+            .into_iter()
+            .map(CorpusEntry::precedent)
+            .collect();
+        let request = crate::auto_answer::jev_request(&question, &precedents, "m");
+        assert_eq!(
+            request["state"]["precedents"][0]["question"],
+            "Which layout?"
+        );
+    }
+
     #[test]
     fn only_operator_answers_are_labels() {
         let (_dir, root) = project();
