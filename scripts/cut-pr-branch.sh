@@ -375,7 +375,7 @@ hunk_lines() {
 first_replayed_parent() {
     local hash
     for hash in "${INCLUDED_HASHES[@]}"; do
-        if grep -Fxq -- "$1" <<< "$(git diff-tree --no-commit-id --name-only -r "$hash")"; then
+        if grep -Fxq -- "$1" <<< "$(git -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$hash")"; then
             git rev-parse --verify --quiet "$hash^" || true
             return 0
         fi
@@ -413,8 +413,8 @@ no_content_change() {
         && [ "$(blob_at "$2" "$1")" = "$(blob_at "$ORIG_BRANCH" "$1")" ]
 }
 
-TOUCHED_SET="$(for HASH in "${INCLUDED_HASHES[@]}"; do git diff-tree --no-commit-id --name-only -r "$HASH"; done | grep -v -E "$FORBIDDEN_REGEX" | sort -u || true)"
-CHANGED_SET="$(git diff --name-only "$BASE_REF" "$PR_BRANCH" | sort -u)"
+TOUCHED_SET="$(for HASH in "${INCLUDED_HASHES[@]}"; do git -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$HASH"; done | grep -v -E "$FORBIDDEN_REGEX" | sort -u || true)"
+CHANGED_SET="$(git -c core.quotePath=false diff --name-only "$BASE_REF" "$PR_BRANCH" | sort -u)"
 UNEXPLAINED="$(comm -13 <(echo "$TOUCHED_SET") <(echo "$CHANGED_SET") | grep -v '^$' || true)"
 if [ -n "$UNEXPLAINED" ]; then
     echo "error: '$PR_BRANCH' changes paths no replayed commit touched:" >&2
@@ -427,6 +427,13 @@ DIFFERING=""
 BENIGN=""
 while IFS= read -r f; do
     [ -n "$f" ] || continue
+    # Git still C-quotes a name holding a double quote, a backslash or a
+    # control character under core.quotePath=false, and the quoted string
+    # matches nothing as a pathspec, so such a path cannot be judged here.
+    if [ "${f:0:1}" = '"' ]; then
+        DIFFERING+="  $f"$'\n'
+        continue
+    fi
     if git diff --quiet --no-textconv "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
         continue
     fi
