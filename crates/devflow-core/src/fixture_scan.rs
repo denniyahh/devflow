@@ -6,6 +6,10 @@
 //! allowlisted in `doc-check-allowlist.toml` under kind `background_child`
 //! with the reason it is grouped there.
 //!
+//! The scanned builders are `Command::new` of `sh`, `bash`, `/bin/sh`,
+//! `/bin/bash`, `/usr/bin/sh` or `/usr/bin/bash`. A builder's window is its
+//! head line and the next ten uncommented lines.
+//!
 //! Only one-line string literals inside the builder's window are read. A
 //! script built by a function or a literal split across lines is out of
 //! reach; nextest's leak check stays the backstop for those.
@@ -15,8 +19,15 @@ use crate::doc_check::{
 };
 
 /// Shell names whose `Command` builders are scanned.
-const SHELLS: [&str; 3] = ["sh", "bash", "/bin/sh"];
-/// Source lines after a builder's head that belong to its chain.
+const SHELLS: [&str; 6] = [
+    "sh",
+    "bash",
+    "/bin/sh",
+    "/bin/bash",
+    "/usr/bin/sh",
+    "/usr/bin/bash",
+];
+/// Uncommented source lines after a builder's head that belong to its chain.
 const CHAIN_WINDOW_LINES: usize = 10;
 /// The allowlist kind of a builder whose child is grouped elsewhere.
 const ALLOWLIST_KIND: &str = "background_child";
@@ -33,7 +44,7 @@ fn background_child_findings(source: &str) -> Vec<(usize, String)> {
         if !is_shell_head(head_line) {
             continue;
         }
-        let window = chain_window(&lines[position..], head);
+        let window = chain_window(&lines[position..]);
         if window.iter().any(|line| line.contains(OWN_PROCESS_GROUP)) {
             continue;
         }
@@ -57,17 +68,16 @@ fn is_shell_head(line: &str) -> bool {
     })
 }
 
-/// The head line plus the uncommented lines up to `CHAIN_WINDOW_LINES` after
-/// it, stopping before the next builder.
-fn chain_window<'a>(lines: &[(usize, &'a str)], head: usize) -> Vec<&'a str> {
-    let mut window = vec![lines[0].1];
-    for &(number, line) in &lines[1..] {
-        if number > head + CHAIN_WINDOW_LINES || line.contains(BUILDER) {
-            break;
-        }
-        window.push(line);
-    }
-    window
+/// The head line (`lines[0]`) plus up to `CHAIN_WINDOW_LINES` uncommented
+/// lines after it, stopping before the next builder. Comment lines are
+/// already gone from `lines`, so they do not use up the window.
+fn chain_window<'a>(lines: &[(usize, &'a str)]) -> Vec<&'a str> {
+    let following = lines[1..]
+        .iter()
+        .take(CHAIN_WINDOW_LINES)
+        .map(|&(_, line)| line)
+        .take_while(|line| !line.contains(BUILDER));
+    std::iter::once(lines[0].1).chain(following).collect()
 }
 
 /// The one-line string literals of `line`, as written in the source: plain
