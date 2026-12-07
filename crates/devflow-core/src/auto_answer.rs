@@ -750,11 +750,59 @@ pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
     score >= threshold
 }
 
+/// Recommendation inputs and what each keeps once stripped: the input cut at
+/// its marker and right-trimmed. Sources: the issue inputs of #355 and #358,
+/// and the forms D-03 adds (emphasis before the colon, a full stop after the
+/// marker, markup before it).
+#[cfg(test)]
+pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
+    ("Which layout? Recommended: b", "Which layout?"),
+    ("- Recommended: b", ""),
+    ("**Recommended:** b", ""),
+    ("> Recommended: b", ""),
+    ("* I recommend b", ""),
+    ("We recommend b.", ""),
+    ("Recommendation: b", ""),
+    ("I recommend reading the RFC before choosing.", ""),
+    ("I recommend b; which do you pick?", ""),
+    ("**Recommended**: b", ""),
+    ("Recommended: 2. Use SQLite.", ""),
+    ("I recommend option a (e.g. flat). Which layout?", ""),
+    ("> We recommend b", ""),
+    ("1) recommendation: b", ""),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MODEL: &str = "jev-1.14.0";
+
+    /// A label with `suffix` after it, as a stripped label must read.
+    fn sqlite_label(suffix: &str) -> String {
+        format!("Use SQLite {suffix}").trim_end().to_string()
+    }
+
+    /// Fails when the serialised `request` holds the word `recommend`.
+    fn assert_no_recommendation(request: &Value, input: &str, surface: &str) {
+        let body = serde_json::to_string(request)
+            .expect("the request serializes")
+            .to_ascii_lowercase();
+        assert!(
+            !body.contains("recommend"),
+            "input {input:?} as the {surface} reached Jev: {body}"
+        );
+    }
+
+    fn precedent_asking(question: &str, label: &str) -> Precedent {
+        Precedent {
+            question: question.to_string(),
+            options: vec![option("a", label, None)],
+            answer: PrecedentAnswer::Option {
+                option_id: "a".to_string(),
+            },
+        }
+    }
 
     fn option(id: &str, label: &str, description: Option<&str>) -> QuestionOption {
         QuestionOption {
@@ -1111,6 +1159,116 @@ mod tests {
         ] {
             assert_eq!(strip_recommended_marker(kept), (kept.to_string(), false));
         }
+    }
+
+    #[test]
+    fn no_recommendation_reaches_jev_from_the_question_or_context() {
+        for &(input, kept) in RECOMMENDATION_CASES {
+            let spec = QuestionSpec {
+                question: input.to_string(),
+                ..two_options()
+            };
+            let request = jev_request(&spec, &[], MODEL);
+            assert_no_recommendation(&request, input, "question");
+            assert_eq!(request["state"]["question"], kept, "question {input:?}");
+
+            let spec = QuestionSpec {
+                context: Some(format!("{input}\nkeep the old path")),
+                ..two_options()
+            };
+            let request = jev_request(&spec, &[], MODEL);
+            assert_no_recommendation(&request, input, "context");
+            let context = if kept.is_empty() {
+                "keep the old path".to_string()
+            } else {
+                format!("{kept}\nkeep the old path")
+            };
+            assert_eq!(request["state"]["context"], context, "context {input:?}");
+        }
+    }
+
+    #[test]
+    fn no_recommendation_reaches_jev_from_an_option_label_or_description() {
+        for &(input, kept) in RECOMMENDATION_CASES {
+            let label = sqlite_label(kept);
+            let labelled = spec(
+                vec![
+                    option("a", &format!("Use SQLite {input}"), None),
+                    option("b", "Nested", None),
+                ],
+                None,
+            );
+            let request = jev_request(&labelled, &[], MODEL);
+            assert_no_recommendation(&request, input, "label");
+            assert_eq!(
+                request["state"]["options"][0]["label"], label,
+                "label {input:?}"
+            );
+            let criterion = request["questions"]["pick"]["criteria"]["a"]
+                .as_str()
+                .expect("the criterion is a string");
+            assert!(
+                criterion.starts_with(&label),
+                "criterion {criterion:?} for label {input:?}"
+            );
+
+            let described = spec(
+                vec![
+                    option("a", "Flat", Some(input)),
+                    option("b", "Nested", None),
+                ],
+                None,
+            );
+            let request = jev_request(&described, &[], MODEL);
+            assert_no_recommendation(&request, input, "description");
+            let entry = &request["state"]["options"][0];
+            let criterion = &request["questions"]["pick"]["criteria"]["a"];
+            if kept.is_empty() {
+                assert!(
+                    entry.get("description").is_none(),
+                    "description {input:?}: {entry}"
+                );
+                assert_eq!(criterion, "Flat", "criterion for description {input:?}");
+            } else {
+                assert_eq!(entry["description"], kept, "description {input:?}");
+                assert_eq!(*criterion, format!("Flat — {kept}"), "criterion {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_recommendation_reaches_jev_from_a_precedent() {
+        for &(input, kept) in RECOMMENDATION_CASES {
+            let precedents = [precedent_asking(input, &format!("Use SQLite {input}"))];
+            let request = jev_request(&two_options(), &precedents, MODEL);
+            assert_no_recommendation(&request, input, "precedent");
+            let precedent = &request["state"]["precedents"][0];
+            assert_eq!(precedent["question"], kept, "precedent question {input:?}");
+            assert_eq!(
+                precedent["options"][0]["label"],
+                sqlite_label(kept),
+                "precedent label {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_description_or_context_left_empty_is_omitted() {
+        let spec = QuestionSpec {
+            context: Some("Recommended: b".to_string()),
+            ..spec(
+                vec![
+                    option("a", "Flat", Some("(Recommended)")),
+                    option("b", "Nested", None),
+                ],
+                None,
+            )
+        };
+        let request = jev_request(&spec, &[], MODEL);
+        let state = &request["state"];
+        assert!(state.get("context").is_none(), "context: {state}");
+        assert!(state["options"][0].get("description").is_none(), "{state}");
+        assert_eq!(request["questions"]["pick"]["criteria"]["a"], "Flat");
     }
 
     fn unparsable(body: &Value) -> String {
