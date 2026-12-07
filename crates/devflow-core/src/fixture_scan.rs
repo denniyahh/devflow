@@ -45,7 +45,10 @@ fn background_child_findings(source: &str) -> Vec<(usize, String)> {
             continue;
         }
         let window = chain_window(&lines[position..]);
-        if window.iter().any(|line| line.contains(OWN_PROCESS_GROUP)) {
+        if window
+            .iter()
+            .any(|line| code_text(line).contains(OWN_PROCESS_GROUP))
+        {
             continue;
         }
         let backgrounding = window
@@ -103,6 +106,33 @@ fn string_literals(line: &str) -> Vec<String> {
     literals
 }
 
+/// The code of `line`: its text outside string and char literals, up to a
+/// `//` that starts outside a literal. An unterminated literal ends the code.
+fn code_text(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut code = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let end = match chars[index] {
+            '/' if chars.get(index + 1) == Some(&'/') => break,
+            '"' => plain_literal(&chars, index).map(|(_, end)| end),
+            'r' if raw_hashes(&chars, index).is_some() => {
+                raw_literal(&chars, index).map(|(_, end)| end)
+            }
+            '\'' => Some(char_literal_end(&chars, index)),
+            other => {
+                code.push(other);
+                Some(index + 1)
+            }
+        };
+        let Some(end) = end else {
+            break;
+        };
+        index = end;
+    }
+    code
+}
+
 type Scanned = Option<(Option<String>, usize)>;
 
 fn plain_literal(chars: &[char], open: usize) -> Scanned {
@@ -143,10 +173,11 @@ fn raw_literal(chars: &[char], open: usize) -> Scanned {
 }
 
 /// The index after a char literal opening at `open`, or after the quote of a
-/// lifetime.
+/// lifetime. After a backslash the escaped character is skipped, so `'\''`,
+/// `'\\'`, `'\n'` and `'\u{..}'` each end at their own closing quote.
 fn char_literal_end(chars: &[char], open: usize) -> usize {
     if chars.get(open + 1) == Some(&'\\') {
-        return (open + 2..chars.len())
+        return (open + 3..chars.len())
             .find(|&at| chars[at] == '\'')
             .map_or(open + 1, |close| close + 1);
     }
