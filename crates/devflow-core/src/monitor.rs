@@ -3640,25 +3640,27 @@ kill -9 $$
     }
 
     /// The named signal mask of `pid`'s `/proc/<pid>/status` (`SigCgt`,
-    /// `SigBlk`, ...). Panics when the field cannot be read: an absent field
-    /// must not read as "clear".
+    /// `SigBlk`, ...). An unreadable status or an absent field is an `Err`,
+    /// never a clear mask.
     #[cfg(target_os = "linux")]
     fn signal_mask(pid: u32, field: &str) -> Result<u64, String> {
         signal_mask_at(Path::new(&format!("/proc/{pid}/status")), field)
     }
 
     /// The named signal mask of a `status` file laid out as
-    /// `/proc/<pid>/status` is.
+    /// `/proc/<pid>/status` is. An unreadable file, an absent field or a
+    /// value that is not hex is an `Err`, never a clear mask.
     #[cfg(target_os = "linux")]
     fn signal_mask_at(status: &Path, field: &str) -> Result<u64, String> {
         let text = std::fs::read_to_string(status)
-            .expect("/proc/<pid>/status must be readable for a live child");
+            .map_err(|error| format!("cannot read {}: {error}", status.display()))?;
         let hex = text
             .lines()
             .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
-            .unwrap_or_else(|| panic!("{} has no {field} line", status.display()))
+            .ok_or_else(|| format!("{} has no {field} line", status.display()))?
             .trim();
-        Ok(u64::from_str_radix(hex, 16).expect("signal masks are hex"))
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("{} {field} is not hex: {hex:?}", status.display()))
     }
 
     const WORKTREE_CAPTURE_TEST: &str =
