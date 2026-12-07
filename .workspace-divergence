@@ -21,6 +21,9 @@ only scripts/hooks/pre-commit.d
 only crates/devflow-cli/tests/progress_row_hook.rs
 only crates/devflow-cli/tests/fixtures/progress-row
 
+# Proves the real pre-commit dispatcher runs the Progress-row drop-in (#363); needs the workspace-only drop-ins
+only crates/devflow-cli/tests/pre_commit_dispatcher.rs
+
 # Tests the VALIDATION.md sign-off pre-commit drop-in, which develop does not have
 only crates/devflow-cli/tests/nyquist_signoff_hook.rs
 only crates/devflow-cli/tests/fixtures/nyquist-signoff
