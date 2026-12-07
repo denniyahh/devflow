@@ -148,13 +148,14 @@ fn append_event(
             source,
         });
     }
+    // Write-only, so a log the process may only write still takes the event;
+    // the torn-line check reads through its own handle.
     std::fs::OpenOptions::new()
-        .read(true)
         .create(true)
         .append(true)
         .open(&path)
         .and_then(|mut f| {
-            let record = if ends_torn(&f)? {
+            let record = if ends_torn(&path)? {
                 format!("\n{line}\n")
             } else {
                 format!("{line}\n")
@@ -165,9 +166,14 @@ fn append_event(
 }
 
 /// Whether the log's last byte is not a newline: a writer killed mid-line
-/// left a torn last line that the next event must not be glued onto.
-fn ends_torn(file: &std::fs::File) -> std::io::Result<bool> {
+/// left a torn last line that the next event must not be glued onto. The
+/// log is read through its own handle; a log that cannot be opened for
+/// reading is not torn, so its event is appended without a newline prefix.
+fn ends_torn(path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::FileExt;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(false);
+    };
     let len = file.metadata()?.len();
     if len == 0 {
         return Ok(false);
