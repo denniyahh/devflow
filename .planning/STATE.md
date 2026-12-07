@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-19-PLAN.md
-last_updated: "2026-12-07T20:46:48.165Z"
+stopped_at: Completed 54.6-20-PLAN.md
+last_updated: "2026-12-07T20:54:19.923Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: cdeea14b9272a9f7044c8dd028d495c91284d0b2
+state_head: 86d405f0b820e18002305c7692b77332299c74f6
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 208
-  completed_plans: 201
+  completed_plans: 202
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 20 of 26
+Plan: 21 of 26
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1240,6 +1240,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-06: the unreadable event-line error names the first five line numbers and elides the rest with an ellipsis (#426)
 - [Phase 54.6]: 54.6-07: question_config_to and status read standing-answer rules through a variant without the file-level warning; the auto-answer read owns it, so a broken devflow.toml warns once (#429)
 - [Phase 54.6]: 54.6-19: marker widening goes into Jev-only helpers; strip_recommended_marker stays at develop behaviour (D-01a)
+- [Phase 54.6]: 54.6-20: a fidelity path with no replayed parent, or one git still C-quotes, warns before any comparison
 
 ## Roadmap Evolution
 
@@ -1550,11 +1551,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P06 | 12min | 2 tasks | 5 files |
 | Phase 54.6 P07 | 12 min | 2 tasks | 3 files |
 | Phase 54.6 P19 | 15min | 3 tasks | 2 files |
+| Phase 54.6 P20 | 5 min | 3 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-07T20:46:42.606Z
-**Stopped at:** Completed 54.6-19-PLAN.md
+**Last session:** 2026-12-07T20:54:09.028Z
+**Stopped at:** Completed 54.6-20-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps

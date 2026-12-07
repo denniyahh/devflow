@@ -805,7 +805,7 @@ Recast by the operator's category review 2026-12-05.
      on the parent commit.
   2. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.5
-**Plans:** 19/26 plans executed
+**Plans:** 20/26 plans executed
 
 Plans:
 **Wave 1**
@@ -838,7 +838,7 @@ Plans:
 
 **Gap closure, Wave 1** *(UAT gaps from the operator's diff review, #472)*
 - [x] 54.6-19-PLAN.md — G-54.6-6, G-54.6-17 (G-54.6-5): public marker stripper frozen again; eight more forms and mined labels stripped before Jev
-- [ ] 54.6-20-PLAN.md — G-54.6-7, G-54.6-8, G-54.6-9: cut fidelity catches binary rewrites, ignores textconv, judges non-ASCII paths
+- [x] 54.6-20-PLAN.md — G-54.6-7, G-54.6-8, G-54.6-9: cut fidelity catches binary rewrites, ignores textconv, judges non-ASCII paths
 - [ ] 54.6-21-PLAN.md — G-54.6-10: close-phase.sh stops on an unreadable cut log
 - [ ] 54.6-22-PLAN.md — G-54.6-11: calibration lock tests catch a read taken before the lock
 - [ ] 54.6-23-PLAN.md — G-54.6-12: setpgid stub waits per call; in-place status writes fail a test
@@ -1120,7 +1120,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
-| 54.6. Auto-answer correctness and close-out tooling | 19/26 | In Progress | - |
+| 54.6. Auto-answer correctness and close-out tooling | 20/26 | In Progress | - |
 | 54.7. Unattended dead ends | 0/0 | Not started | - |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
