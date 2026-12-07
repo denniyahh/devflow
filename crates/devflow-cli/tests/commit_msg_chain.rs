@@ -231,3 +231,16 @@ fn a_passing_global_guard_lets_an_exempt_subject_through() {
     );
     assert!(fixture.stub_ran(), "the global guard did not run");
 }
+
+#[test]
+fn a_subject_the_local_check_refuses_never_reaches_the_global_guard() {
+    let fixture = Fixture::new(PASSING_STUB);
+    let before = fixture.head();
+
+    let out = fixture.commit("bad subject", &[]);
+    assert_refused(&fixture, &out, &before, LOCAL_REFUSAL);
+    assert!(
+        !fixture.stub_ran(),
+        "the global guard ran on a subject the local check refused"
+    );
+}
