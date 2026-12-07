@@ -820,7 +820,8 @@ no by-hand exception). Recast 2026-12-05.
 - #424 (re-verify prompt misstates unexecuted gap plans; phase completed twice), #339 (gaps_found has no route to
   the --gaps Plan), #378 (no idle timeout for Codex or pi), #278 (mutation audit has no stopping point headless),
   #432 (Code relaunch refused for an answered checkpoint), #315 (launch failure ends the run with no gate or cause),
-  #215 (orphaned execute-phase waves), #306 (GSD 1.21 project loops on state.json), #167 (loop-back prompt wording)
+  #215 (orphaned execute-phase waves), #306 (GSD 1.21 project loops on state.json), #167 (loop-back prompt wording),
+  #460 (Plan relaunch after a rate limit takes a partial plan set as done; added 2026-12-07 from the 54.6 run)
 - Also (operator 2026-12-06, small 54.5 leftovers judged by title; re-check fit at discuss): #442, #443, #444 (flake
   harness), #446 (54.5 code review backlog), #435 (command guard blocks semver-checks under a timeout)
 **Success Criteria** (what must be TRUE):
