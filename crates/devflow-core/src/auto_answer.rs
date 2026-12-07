@@ -628,9 +628,11 @@ pub fn strip_recommended_marker(text: &str) -> (String, bool) {
     (kept.split_whitespace().collect::<Vec<_>>().join(" "), true)
 }
 
-/// Whether the first word of `text` is `recommended`, in any case.
+/// Whether the first word of `text` is `recommended`, in any case, after
+/// optional Markdown emphasis (`*`, `_`).
 fn starts_with_recommended(text: &str) -> bool {
     text.trim_start()
+        .trim_start_matches(['*', '_'])
         .split(|ch: char| !ch.is_alphanumeric())
         .next()
         .is_some_and(|word| word.eq_ignore_ascii_case("recommended"))
@@ -899,7 +901,8 @@ pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
 /// Recommendation inputs and what each keeps once stripped: the input cut at
 /// its marker and right-trimmed. Sources: the issue inputs of #355 and #358,
 /// and the forms D-03 adds (emphasis before the colon, a full stop after the
-/// marker, markup before it), and a marker group that opens the text.
+/// marker, markup before it), a marker group that opens the text, and
+/// emphasis inside a group or after a dash.
 #[cfg(test)]
 pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("Which layout? Recommended: b", "Which layout?"),
@@ -918,6 +921,8 @@ pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("1) recommendation: b", ""),
     ("(Recommended) Use SQLite", ""),
     ("(Recommended: b) Which layout?", ""),
+    ("Use SQLite (**Recommended**)", "Use SQLite"),
+    ("Use SQLite — _Recommended_", "Use SQLite"),
 ];
 
 #[cfg(test)]
@@ -1365,6 +1370,8 @@ mod tests {
             ("Use V (recommended default)", "Use V"),
             ("Use U (Recommended — keeps the old path)", "Use U"),
             ("Use T - recommended", "Use T"),
+            ("Use S (**Recommended**)", "Use S"),
+            ("Use R — _Recommended_", "Use R"),
         ] {
             assert_eq!(
                 strip_recommended_marker(label),
