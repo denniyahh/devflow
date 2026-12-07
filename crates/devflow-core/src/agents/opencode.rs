@@ -764,13 +764,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("create stub dir");
         let stub = dir.path().join("opencode");
         let script = format!(
-            "#!/bin/sh\nsetsid sleep {sleep_secs} &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwait \"$child\"\nprintf '%s\\n' \"$?\" > \"$0.setsid-status\"\nexit 0\n"
+            "#!/bin/sh\nsetsid sleep {sleep_secs} &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwait \"$child\"\nstatus=$?\nprintf '%s\\n' \"$status\" > \"$0.setsid-status.tmp\"\nmv \"$0.setsid-status.tmp\" \"$0.setsid-status\"\nexit 0\n"
         );
         crate::test_support::write_executable(&stub, &script);
         std::os::unix::fs::symlink("/usr/bin/sleep", dir.path().join("sleep"))
             .expect("link the required sleep utility into the isolated PATH");
         std::os::unix::fs::symlink("/usr/bin/setsid", dir.path().join("setsid"))
             .expect("link the required setsid utility into the isolated PATH");
+        std::os::unix::fs::symlink("/usr/bin/mv", dir.path().join("mv"))
+            .expect("link the required mv utility into the isolated PATH");
         dir
     }
 
@@ -1374,11 +1376,11 @@ mod tests {
 
         let status = std::fs::read_to_string(stub_dir.path().join("opencode.setsid-status"))
             .expect("the guarded fixture records the setsid exit status");
-        assert_ne!(
-            status.trim(),
-            "0",
-            "the guarded probe must deny the escape syscall rather than merely timing out after it succeeds"
-        );
+        child_status_checked(&status).unwrap_or_else(|why| {
+            panic!(
+                "the guarded probe must deny the escape syscall rather than merely timing out after it succeeds; opencode.setsid-status: {why}"
+            )
+        });
         let pid = hanging_stub_child_pid(&stub_dir);
         assert!(
             !crate::agent::agent_running(pid),
