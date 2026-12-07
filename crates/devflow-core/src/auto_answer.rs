@@ -826,7 +826,8 @@ pub fn decide(scores: &JevScores, config: &AutoAnswerConfig) -> AutoAnswerOutcom
 }
 
 /// The outcome of a question that is not sent to Jev at all: a
-/// `blocking-human` question (D-08), then any question while a threshold is
+/// `blocking-human` question (D-08), then a question that is not
+/// [`sendable`] (D-02), then any question while a threshold is
 /// unset (D-07) unless shadow scoring keeps it scored, then a question with a single option, which Jev could only
 /// pick. `None` means the question is to be scored.
 pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<AutoAnswerOutcome> {
@@ -838,6 +839,9 @@ pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<Auto
     };
     if spec.kind == QuestionKind::BlockingHuman {
         return skip(EscalateReason::BlockingHuman);
+    }
+    if !sendable(spec) {
+        return skip(EscalateReason::NotSendable);
     }
     let unset = config.threshold.is_none() || config.pre_check_threshold.is_none();
     if unset && config.shadow_scoring.is_none() {
@@ -852,8 +856,29 @@ pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<Auto
 /// Whether `spec` can be sent to Jev (D-02): its question and every option
 /// label keep a letter or digit once the recommendation is removed, and no
 /// option id carries a recommendation (`recommend`, ignoring ASCII case).
-pub fn sendable(_spec: &QuestionSpec) -> bool {
-    true
+pub fn sendable(spec: &QuestionSpec) -> bool {
+    text_sendable(&spec.question) && options_sendable(&spec.options)
+}
+
+/// Whether every option label keeps content once the recommendation is
+/// removed and no option id carries a recommendation (D-02).
+fn options_sendable(options: &[QuestionOption]) -> bool {
+    options
+        .iter()
+        .all(|option| text_sendable(&option.label) && !id_carries_recommendation(&option.id))
+}
+
+/// Whether `text` keeps a letter or digit once a `(Recommended)` marker and
+/// every recommendation line are removed.
+fn text_sendable(text: &str) -> bool {
+    let (unmarked, _) = strip_recommended_marker(text);
+    has_content(&strip_recommendation(&unmarked))
+}
+
+/// Whether an option id names a recommendation: it contains `recommend`,
+/// ignoring ASCII case.
+fn id_carries_recommendation(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("recommend")
 }
 
 /// Whether `score` reaches `threshold` (D-24's `>=`). A NaN never reaches.
