@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-08-PLAN.md
-last_updated: "2026-12-07T15:30:58.326Z"
+stopped_at: Completed 54.6-15-PLAN.md
+last_updated: "2026-12-07T15:42:59.032Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: 163b1a90b5183dfa9b4232b6d4a104705badeac6
+state_head: 33e8943b928ffdb22e1fe490de53cca1c4b9882a
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 195
+  completed_plans: 196
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 14 of 18
+Plan: 15 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1232,6 +1232,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-02: one sendable() rule (strip_recommended_marker then strip_recommendation; ids without recommend) gates pre_decide, precedent selection and the batch scorer; not_sendable runs right after blocking_human
 - [Phase 54.6]: 54.6-08: FIFO fixture counts each reader before closing its write end so a reader at EOF sees its read counted
 - [Phase 54.6]: 54.6-08: calibration e2e controls need a scratch delay longer than gate answer's ~8 s follow window; a 1 s delay is masked
+- [Phase 54.6]: 54.6-15: a logs capture restarts when the open handle's (dev, ino) differs from the cursor's or the file is shorter than the offset; a missing file keeps the cursor
+- [Phase 54.6]: 54.6-15: at a rollover follow_poll calls finish(WaitEnd::CaptureRestarted) before the restart line and the new capture's bytes
 
 ## Roadmap Evolution
 
@@ -1536,11 +1538,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P18 | 6 min | 2 tasks | 1 files |
 | Phase 54.6 P02 | 12min | 3 tasks | 6 files |
 | Phase 54.6 P08 | 5min | 2 tasks | 3 files |
+| Phase 54.6 P15 | 9m | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-07T15:30:53.435Z
-**Stopped at:** Completed 54.6-08-PLAN.md
+**Last session:** 2026-12-07T15:42:54.140Z
+**Stopped at:** Completed 54.6-15-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
