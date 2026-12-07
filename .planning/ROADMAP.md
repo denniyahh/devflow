@@ -805,7 +805,7 @@ Recast by the operator's category review 2026-12-05.
      on the parent commit.
   2. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.5
-**Plans:** 5/18 plans executed
+**Plans:** 6/18 plans executed
 
 Plans:
 **Wave 1**
@@ -814,7 +814,7 @@ Plans:
 - [x] 54.6-04-PLAN.md — #425 #427: busy lock and damaged history become printed errors
 - [x] 54.6-10-PLAN.md — #445: pipe-holder status files published whole
 - [x] 54.6-11-PLAN.md — #452: close-phase.sh stops reading a failed step as success
-- [ ] 54.6-12-PLAN.md — #430 #453 (case 1): no false fidelity stops from base drift
+- [x] 54.6-12-PLAN.md — #430 #453 (case 1): no false fidelity stops from base drift
 - [ ] 54.6-13-PLAN.md — #453 (case 2): untracked files stop marking the binary dirty
 - [ ] 54.6-14-PLAN.md — #350: logs collapse devflow_ask heartbeats
 - [ ] 54.6-16-PLAN.md — #457 #363: commit-msg chains on every path; dispatcher proof
@@ -1108,7 +1108,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
-| 54.6. Auto-answer correctness and close-out tooling | 5/18 | In Progress | - |
+| 54.6. Auto-answer correctness and close-out tooling | 6/18 | In Progress | - |
 | 54.7. Unattended dead ends | 0/0 | Not started | - |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
