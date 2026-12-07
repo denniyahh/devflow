@@ -2227,4 +2227,61 @@ mod tests {
             }
         }
     }
+
+    /// The text of `answered_result` for an answer Jev gave.
+    fn auto_answered_text(answer: QuestionChoice) -> String {
+        let result = answered_result(&AskAnswer {
+            question_id: "q-1".to_string(),
+            answer,
+            answered_by: auto_answer::AUTO_ANSWERER.to_string(),
+            answered_at: unix_now(),
+        });
+        result["content"][0]["text"]
+            .as_str()
+            .expect("the result has a text")
+            .to_string()
+    }
+
+    /// The sentences every auto-answered result carries, and the old wording it must not.
+    fn assert_names_jev_and_not_the_operator(text: &str) {
+        assert!(text.contains("DevFlow auto-answer (Jev)"), "{text}");
+        assert!(
+            text.contains("The operator did not answer this question."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Record it as answered by auto-answer (Jev), not as an operator decision."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("auto-answer policy"), "{text}");
+    }
+
+    #[test]
+    fn an_auto_answered_option_names_jev_and_not_the_operator() {
+        let text = auto_answered_text(QuestionChoice::Option {
+            option_id: "b".to_string(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
+        assert!(text.contains("`b`"), "{text}");
+    }
+
+    #[test]
+    fn an_auto_answered_text_names_jev_and_not_the_operator() {
+        let answer = "Größe\nzwei Zeilen";
+        let text = auto_answered_text(QuestionChoice::Text {
+            text: answer.to_string(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
+        assert!(text.ends_with(answer), "{text}");
+    }
+
+    #[test]
+    fn an_empty_auto_answered_text_still_names_jev() {
+        let text = auto_answered_text(QuestionChoice::Text {
+            text: String::new(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
+    }
 }
