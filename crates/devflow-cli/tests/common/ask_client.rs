@@ -32,6 +32,10 @@ pub const ASK_TIMEOUT_SECS: u64 = 120;
 /// How long a fixture waits for the question's gate file to appear.
 pub const GATE_APPEAR_WAIT: Duration = Duration::from_secs(30);
 
+/// How long [`AskClient::finish`] waits for the server to exit once its
+/// input is closed.
+pub const FINISH_WAIT: Duration = Duration::from_secs(30);
+
 /// A scratch project with a saved run state and its runner lock held.
 pub struct AskFixture {
     home: HermeticHome,
@@ -247,6 +251,20 @@ impl AskClient {
         }
     }
 
+    /// Close the server's input and wait for it to exit, so work it does
+    /// after a reply (calibration) has finished; returns its exit status.
+    /// Kills it and panics if it is still running after [`FINISH_WAIT`].
+    pub fn finish(mut self) -> std::process::ExitStatus {
+        drop(self.stdin.take());
+        match self.wait_exit(FINISH_WAIT) {
+            Some(status) => status,
+            None => {
+                kill_and_reap(&mut self.child);
+                panic!("the server did not exit within {FINISH_WAIT:?} of its input closing");
+            }
+        }
+    }
+
     /// Send `notifications/cancelled` for `request_id`.
     pub fn cancel(&mut self, request_id: Value) {
         self.send(
@@ -328,6 +346,8 @@ impl AskClient {
 impl Drop for AskClient {
     fn drop(&mut self) {
         drop(self.stdin.take());
+        // After `finish` the child is reaped: `try_wait` returns its cached
+        // status, so nothing is killed.
         kill_and_reap(&mut self.child);
     }
 }
