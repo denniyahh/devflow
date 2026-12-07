@@ -70,8 +70,9 @@ pub struct CorpusEntry {
     pub kind: QuestionKind,
     /// The question.
     pub question: String,
-    /// The options it offered, recommendation markers stripped from log
-    /// labels.
+    /// The options it offered, labels and descriptions as the log wrote
+    /// them; the Jev request strips the recommendation
+    /// (`auto_answer::strip_recommendation` through `precedent_state`).
     pub options: Vec<QuestionOption>,
     /// Context given with the question, if any.
     pub context: Option<String>,
@@ -656,8 +657,11 @@ fn classify_block(block: &LogBlock, options: &[QuestionOption]) -> LogOutcome {
     LogOutcome::Label(answer)
 }
 
-/// The options a block's rows offer, ids `a`, `b`, `c`… in order, markers
-/// stripped, and the id of the first option marked recommended (D-10).
+/// The options a block's rows offer, ids `a`, `b`, `c`… in order, labels and
+/// descriptions as the log wrote them, and the id of the first option marked
+/// recommended (D-10). The marker stays so the Jev request's stripper
+/// (`auto_answer::strip_recommendation` through `precedent_state`) cuts the
+/// rest of its line too.
 fn block_options(block: &LogBlock) -> (Vec<QuestionOption>, Option<String>) {
     let mut recommended = None;
     let options = block
@@ -669,8 +673,8 @@ fn block_options(block: &LogBlock) -> (Vec<QuestionOption>, Option<String>) {
                 Ok(offset) if offset < 26 => char::from(b'a' + offset).to_string(),
                 _ => format!("option-{}", index + 1),
             };
-            let (label, label_marked) = strip_recommended_marker(label);
-            let (description, description_marked) = strip_recommended_marker(description);
+            let (_, label_marked) = strip_recommended_marker(label);
+            let (_, description_marked) = strip_recommended_marker(description);
             if (label_marked || description_marked) && recommended.is_none() {
                 recommended = Some(id.clone());
             }
