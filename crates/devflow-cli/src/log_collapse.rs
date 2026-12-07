@@ -31,10 +31,6 @@ pub(crate) enum WaitEnd {
     /// The output ended with the call still open.
     OutputEnded,
     /// The capture restarted with the call still open.
-    #[expect(
-        dead_code,
-        reason = "constructed by the capture-rollover reset, plan 54.6-15"
-    )]
     CaptureRestarted,
 }
 

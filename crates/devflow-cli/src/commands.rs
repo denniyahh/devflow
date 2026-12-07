@@ -6199,9 +6199,10 @@ fn follow_capture(
 }
 
 /// One `logs -f` poll: read the capture from `cursor` and write its bytes through
-/// `collapse` to `out` and `notes`. A restarted capture (14-CR-03: the next stage
-/// started) gets the restart line on `notes` before its bytes, which are read from
-/// its top. Returns whether the capture restarted. A failed write to the terminal is
+/// `collapse` to `out` and `notes`. At a restarted capture (14-CR-03: the next
+/// stage started) the old capture's held fragment is written and its open waits are
+/// closed (D-15: `finish` resets the filter), then the restart line, then the new
+/// capture's bytes from its top. Returns whether the capture restarted. A failed write to the terminal is
 /// ignored.
 ///
 /// # Errors
@@ -6215,6 +6216,7 @@ fn follow_poll(
 ) -> Result<bool, CliError> {
     let read = read_capture_from(path, cursor)?;
     if read.restarted {
+        let _ = collapse.finish(WaitEnd::CaptureRestarted, out, notes);
         let _ = writeln!(
             notes,
             "== capture restarted (next stage) — following from the top =="
