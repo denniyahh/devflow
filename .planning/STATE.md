@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-02-PLAN.md
-last_updated: "2026-12-07T15:22:43.297Z"
+stopped_at: Completed 54.6-08-PLAN.md
+last_updated: "2026-12-07T15:30:58.326Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: d7c8611786ac0be16381ac4eb4bd734696effb9e
+state_head: 163b1a90b5183dfa9b4232b6d4a104705badeac6
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 194
+  completed_plans: 195
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 13 of 18
+Plan: 14 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1230,6 +1230,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: #451: a shell fixture that backgrounds a child must set .process_group(0) on its builder or carry a background_child allowlist entry naming where the child is grouped; every entry must match a live finding
 - [Phase 54.6]: 54.6-18: SigBlk leader sampled up to 100x20ms until TERM/INT clear; inherited mask read once, must be 0; unreadable status is the row's Err (#383)
 - [Phase 54.6]: 54.6-02: one sendable() rule (strip_recommended_marker then strip_recommendation; ids without recommend) gates pre_decide, precedent selection and the batch scorer; not_sendable runs right after blocking_human
+- [Phase 54.6]: 54.6-08: FIFO fixture counts each reader before closing its write end so a reader at EOF sees its read counted
+- [Phase 54.6]: 54.6-08: calibration e2e controls need a scratch delay longer than gate answer's ~8 s follow window; a 1 s delay is masked
 
 ## Roadmap Evolution
 
@@ -1533,11 +1535,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P17 | 10min | 2 tasks | 4 files |
 | Phase 54.6 P18 | 6 min | 2 tasks | 1 files |
 | Phase 54.6 P02 | 12min | 3 tasks | 6 files |
+| Phase 54.6 P08 | 5min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-07T15:22:38.765Z
-**Stopped at:** Completed 54.6-02-PLAN.md
+**Last session:** 2026-12-07T15:30:53.435Z
+**Stopped at:** Completed 54.6-08-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
