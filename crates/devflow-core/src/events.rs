@@ -15,7 +15,10 @@
 //! Emission is **fail-soft**: an unwritable log warns and returns — recording
 //! an event must never abort the workflow it records. Appends are a single
 //! `write_all` of a complete line on an `O_APPEND` handle, so concurrent
-//! phase monitors' lines interleave without tearing.
+//! phase monitors' lines interleave without tearing. When the log ends in a
+//! torn line (a writer killed mid-line), the repair newline goes out in that
+//! same single write; a racing appender can at worst add one blank line,
+//! which readers skip.
 
 use crate::phase_id::PhaseId;
 use std::io::Write;
@@ -146,11 +149,33 @@ fn append_event(
         });
     }
     std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(&path)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+        .and_then(|mut f| {
+            let record = if ends_torn(&f)? {
+                format!("\n{line}\n")
+            } else {
+                format!("{line}\n")
+            };
+            f.write_all(record.as_bytes())
+        })
         .map_err(|source| AppendError::Append { path, source })
+}
+
+/// Whether the log's last byte is not a newline: a writer killed mid-line
+/// left a torn last line that the next event must not be glued onto.
+fn ends_torn(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut last = [0_u8; 1];
+    // A log truncated since the length was read yields 0 bytes: nothing torn.
+    let read = file.read_at(&mut last, len - 1)?;
+    Ok(read == 1 && last[0] != b'\n')
 }
 
 /// A phase's latest event plus its newest matching `stage_launched`
