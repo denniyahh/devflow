@@ -97,10 +97,12 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
 - [ ] **[PROJECT]** Repo-local: `git config core.hooksPath scripts/hooks` (tracked in-repo, so
   every clone gets it after one `git config` line — see CONTRIBUTING.md for the exact install
   step in this repo).
-- [ ] **[PATTERN]** `scripts/hooks/pre-commit` and `post-commit` **chain to whatever hook the
+- [ ] **[PATTERN]** `scripts/hooks/pre-commit`, `commit-msg` and `post-commit` **chain to whatever hook the
   global `core.hooksPath` already pointed at**, rather than silently replacing it — critical
   because setting a repo-local `core.hooksPath` otherwise disables any global hook wholesale
-  (secret scanners, etc.). `pre-commit` additionally **refuses to commit directly on
+  (secret scanners, etc.). `commit-msg` chains on every path it lets through, exempt subjects
+  (merge, `fixup!`/`squash!`/`amend!`) and `DEVFLOW_ALLOW_ANY_COMMIT=1` included, and only after its own
+  format check (#457); tested by `crates/devflow-cli/tests/commit_msg_chain.rs`. `pre-commit` additionally **refuses to commit directly on
   `develop`/`main`** (both PR-protected, so the commit would be rejected at push time), with no
   override — the fix is `git switch -c <branch>` first.
 - [ ] **[PROJECT]** `scripts/hooks/pre-commit` also **refuses a staged `*PLAN.md` whose
