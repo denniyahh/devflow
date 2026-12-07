@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-14-PLAN.md
-last_updated: "2026-12-07T14:47:49.211Z"
+stopped_at: Completed 54.6-16-PLAN.md
+last_updated: "2026-12-07T14:52:51.268Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: a7a26f014da134713bd2f471092b40ba8120dfff
+state_head: 823857c01c467d5cd196ae2d0f0b94c865148258
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 190
+  completed_plans: 191
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 9 of 18
+Plan: 10 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1226,6 +1226,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-13: the build dirty flag reads tracked files only (git status --porcelain --untracked-files=no, D-10), matching staleness.rs porcelain_tracked_path; git failure still yields false
 - [Phase 54.6]: 54.6-14: follow_capture takes the HeartbeatCollapse from logs so the initial print and the polls share one filter
 - [Phase 54.6]: 54.6-14: WaitEnd::CaptureRestarted carries expect(dead_code) until plan 15 constructs it at a rollover
+- [Phase 54.6]: 54.6-16: commit-msg chains to the global guard on every pass-through path; exempt subjects skip only the local format check (#457)
 
 ## Roadmap Evolution
 
@@ -1525,11 +1526,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P12 | 4min | 2 tasks | 2 files |
 | Phase 54.6 P13 | 2min | 2 tasks | 3 files |
 | Phase 54.6 P14 | 9m | 3 tasks | 5 files |
+| Phase 54.6 P16 | 5 min | 3 tasks | 5 files |
 
 ## Session
 
-**Last session:** 2026-12-07T14:47:44.808Z
-**Stopped at:** Completed 54.6-14-PLAN.md
+**Last session:** 2026-12-07T14:52:46.084Z
+**Stopped at:** Completed 54.6-16-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
