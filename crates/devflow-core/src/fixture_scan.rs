@@ -331,6 +331,39 @@ fn comment_lines_do_not_use_up_the_chain_window() {
     );
 }
 
+/// A `sh` builder head on line 1 followed by `script_line`.
+fn planted_sh_builder_with(script_line: &str) -> String {
+    [
+        concat!("    let mut command = ", "Command::", "new(\"sh\");"),
+        script_line,
+    ]
+    .join("\n")
+}
+
+#[test]
+fn a_process_group_call_in_a_trailing_comment_does_not_silence_the_scan() {
+    let findings = background_child_findings(&planted_sh_builder_with(
+        r#"    command.arg("-c").arg("sleep 30 &"); // .process_group(0) is set by the caller"#,
+    ));
+    assert_eq!(
+        findings,
+        vec![(1, "sleep 30 &".to_owned())],
+        "a .process_group(0) inside a comment must not count as the builder's own"
+    );
+}
+
+#[test]
+fn a_quote_char_literal_does_not_hide_the_script_literal() {
+    let findings = background_child_findings(&planted_sh_builder_with(
+        r#"    command.arg(['\'','"'].len().to_string()).arg("sleep 30 &");"#,
+    ));
+    assert_eq!(
+        findings,
+        vec![(1, "sleep 30 &".to_owned())],
+        "a '\\'' char literal must end at its own closing quote"
+    );
+}
+
 #[test]
 fn every_background_child_allowlist_entry_matches_a_finding() {
     let found: Vec<String> = workspace_findings()
