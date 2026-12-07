@@ -456,6 +456,32 @@ fn a_skipped_planning_only_commit_is_not_listed() {
 }
 
 #[test]
+fn a_skipped_non_ascii_planning_only_commit_is_not_listed() {
+    let fixture = Fixture::new();
+    fixture.commit(SENTINEL, &["src/sentinel.txt"]);
+    fixture.commit("chore(notes): größe", &[".planning/größe.md"]);
+
+    let out = fixture.cut(&[]);
+
+    assert!(
+        out.status.success(),
+        "the cut must pass: {}",
+        describe(&out)
+    );
+    assert_eq!(
+        fixture.pr_subjects(),
+        [SENTINEL],
+        "the planning-only commit must not be replayed: {}",
+        describe(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("chore(notes): größe"),
+        "a commit that touches only forbidden paths must not be listed: {}",
+        describe(&out)
+    );
+}
+
+#[test]
 fn the_skipped_listing_and_the_replay_agree() {
     let fixture = Fixture::new();
     let range: [(&str, &[&str]); 6] = [
