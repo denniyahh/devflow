@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use devflow_core::test_support::{
     ALSO_REDIRECTING_GIT_VARS, REPO_LOCAL_GIT_VARS, write_executable,
@@ -88,10 +89,19 @@ const FAKE_CUTTER: &str = r#"#!/usr/bin/env bash
 printf '%s|%s\n' "$PWD" "$*" >> "$FAKE_DIR/cutter.log"
 git branch -f feature/phase-7.1-pr feature/phase-7.1
 if [ -f "$FAKE_DIR/cutter-out" ]; then cat "$FAKE_DIR/cutter-out"; fi
+if [ -f "$FAKE_DIR/cutter-exit" ]; then exit "$(cat "$FAKE_DIR/cutter-exit")"; fi
 "#;
 
-const PRE_PUSH_COUNTER: &str =
-    "#!/bin/sh\ncat > /dev/null\necho pushed >> \"$FAKE_DIR/push-count\"\n";
+const PRE_PUSH_COUNTER: &str = r#"#!/bin/sh
+cat > /dev/null
+if [ -f "$FAKE_DIR/pre-push-exit" ]; then exit "$(cat "$FAKE_DIR/pre-push-exit")"; fi
+echo pushed >> "$FAKE_DIR/push-count"
+"#;
+
+/// How long a `pr` run whose cut log is lost may take before the test calls it hung.
+const LOST_LOG_RUN_LIMIT: Duration = Duration::from_secs(60);
+/// `timeout` exits 124 when the limit expires and 137 when it has to SIGKILL.
+const TIMEOUT_EXPIRED_CODES: [i32; 2] = [124, 137];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -323,6 +333,31 @@ impl Fixture {
             .args([SCRIPT, mode, PHASE])
             .output()
             .expect("run close-phase.sh")
+    }
+
+    /// `run` bounded by `limit`: `timeout` signals the script's whole process group, so a
+    /// `grep` it started dies with it. Panics when the bound expired.
+    fn run_within(&self, mode: &str, limit: Duration) -> Output {
+        let out = self
+            .hermetic("timeout", &self.repo())
+            .args(["--kill-after=5", &limit.as_secs().to_string(), "bash"])
+            .args([SCRIPT, mode, PHASE])
+            .output()
+            .expect("run close-phase.sh under timeout");
+        let code = out.status.code();
+        assert!(
+            !code.is_some_and(|c| TIMEOUT_EXPIRED_CODES.contains(&c)),
+            "close-phase.sh {mode} did not finish within {limit:?}: cut_step read a lost cut.log back without end; {}",
+            describe(&out)
+        );
+        out
+    }
+
+    /// The state dir's `cut.log`, created before the run so the script finds it in place.
+    fn cut_log_path(&self) -> PathBuf {
+        let state = self.state_dir();
+        std::fs::create_dir_all(&state).expect("create state dir");
+        state.join("cut.log")
     }
 
     /// Where the script keeps this phase's state, outside the repository.
@@ -600,4 +635,62 @@ fn finish_twice_merges_pushes_and_installs_only_once() {
     );
     assert_eq!(fixture.log_lines("push-count"), 1, "no second push");
     assert_eq!(fixture.log_lines("cargo.log"), 1, "no second install");
+}
+
+#[test]
+fn finish_dies_naming_a_failed_push_before_install() {
+    let fixture = Fixture::new("passed");
+    fixture.record_merged_pr(PRIOR_HEAD, PRIOR_HEAD);
+    fixture.cargo_updates_version();
+    fixture.ctl("pre-push-exit", "1");
+    let out = fixture.run("finish");
+    assert_refused(&out, "pushing workspace/x exited 1");
+    assert_eq!(
+        fixture.log_lines("cargo.log"),
+        0,
+        "no install after a failed push: {}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn pr_stops_before_push_when_the_cut_log_cannot_be_written() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: done\n");
+    let cut_log = fixture.cut_log_path();
+    std::os::unix::fs::symlink("/dev/full", &cut_log).expect("link cut.log to /dev/full");
+    let out = fixture.run_within("pr", LOST_LOG_RUN_LIMIT);
+    assert_refused(&out, "could not write");
+    assert!(
+        combined(&out).contains(&cut_log.display().to_string()),
+        "the error names the cut log: {}",
+        describe(&out)
+    );
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+}
+
+#[test]
+fn pr_stops_before_push_when_the_cut_log_cannot_be_created() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: done\n");
+    let cut_log = fixture.cut_log_path();
+    std::fs::create_dir(&cut_log).expect("make cut.log a directory");
+    let out = fixture.run_within("pr", LOST_LOG_RUN_LIMIT);
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+    assert_refused(&out, "could not write");
+    assert!(
+        combined(&out).contains(&cut_log.display().to_string()),
+        "the error names the cut log: {}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn pr_stops_when_the_cutter_exits_non_zero() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-out", "Cut: failed\n");
+    fixture.ctl("cutter-exit", "3");
+    let out = fixture.run("pr");
+    assert_eq!(fixture.log_lines("push-count"), 0, "{}", describe(&out));
+    assert_refused(&out, "the cut exited 3");
 }
