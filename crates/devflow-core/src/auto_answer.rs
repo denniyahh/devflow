@@ -1370,8 +1370,6 @@ mod tests {
             ("Use V (recommended default)", "Use V"),
             ("Use U (Recommended — keeps the old path)", "Use U"),
             ("Use T - recommended", "Use T"),
-            ("Use S (**Recommended**)", "Use S"),
-            ("Use R — _Recommended_", "Use R"),
         ] {
             assert_eq!(
                 strip_recommended_marker(label),
@@ -1387,6 +1385,31 @@ mod tests {
             "Keep it (not recommended for CI)",
         ] {
             assert_eq!(strip_recommended_marker(kept), (kept.to_string(), false));
+        }
+    }
+
+    #[test]
+    fn the_public_marker_stripper_leaves_an_emphasised_marker_unchanged() {
+        for input in ["Use SQLite (**Recommended**)", "Use SQLite — _Recommended_"] {
+            assert_eq!(
+                strip_recommended_marker(input),
+                (input.to_string(), false),
+                "{input}"
+            );
+            let spec = spec(vec![option("a", input, None)], None);
+            let request = jev_request(&spec, &[], MODEL);
+            assert_eq!(
+                request["questions"]["pick"]["criteria"]["a"], "Use SQLite",
+                "{input}"
+            );
+            assert_eq!(
+                request["state"]["options"][0]["label"], "Use SQLite",
+                "{input}"
+            );
+            assert!(
+                !request.to_string().to_lowercase().contains("recommend"),
+                "{input}: {request}"
+            );
         }
     }
 
