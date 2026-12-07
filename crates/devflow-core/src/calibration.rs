@@ -1140,9 +1140,12 @@ fn refuse_damage(history: &CalibrationHistory) -> std::io::Result<()> {
 
 /// Append `proposal` with `append` unless, under the calibration lock, the
 /// re-read history shows it is no longer [`due`] or already holds a
-/// proposal for its model with the same `last_label` (R1-C5), or it now
-/// sits past the move cap of the thresholds in force (R3-C2). `Ok(true)`
-/// when it was appended. A lock still busy after [`CALIBRATION_LOCK_WAIT`]
+/// proposal for its model with the same `last_label` (R1-C5): those return
+/// `Ok(false)`. A due proposal measured with other `devflow.toml` pins than
+/// those read under the lock, one that now sits past the move cap of the
+/// thresholds in force (R3-C2), or thresholds that cannot be resolved again
+/// append nothing and return an error naming the reason for the caller to
+/// print (D-05, #428). `Ok(true)` when it was appended. A lock still busy after [`CALIBRATION_LOCK_WAIT`]
 /// appends nothing and returns an error of kind `WouldBlock` for the caller
 /// to print; the next label retries it (WR-02, #425).
 /// A re-read history with an unreadable line appends nothing and returns an
@@ -1162,20 +1165,33 @@ pub(crate) fn commit_proposal_with(
         if repeated || !due_for(&proposal.model, epoch, proposal.labels_total, &history) {
             return Ok(false);
         }
-        // A proposal is prepared before this lock, and an approval that lands
-        // in between moves the reference its cap counted from. Resolve the
-        // thresholds in force again here (the caller already printed the
-        // warnings) and refuse one that now loosens past the cap; the next
-        // label prepares a proposal against the new values (R3-C2). A config
-        // that cannot be resolved again writes nothing (DR-3).
-        let now = in_force_now(project_root, &proposal.model).map_err(|reason| {
+        // A proposal is prepared before this lock: a devflow.toml pin can
+        // change, or an approval can move the reference its cap counted
+        // from, in between. Resolve the thresholds in force again here and
+        // refuse, with an error the caller prints, a proposal measured with
+        // other pins or that now loosens past the cap; the next label
+        // prepares one against the current values (R3-C2, D-05). A config
+        // that cannot be resolved again writes nothing and names the read's
+        // own warning (DR-3, #428).
+        let (_, now) = in_force_now_explained(project_root, &proposal.model).map_err(|reason| {
             std::io::Error::other(format!(
                 "the thresholds in force could not be resolved again under the calibration \
-                 lock ({reason})"
+                 lock ({reason}); nothing was written"
             ))
         })?;
-        if exceeds_cap(proposal, &now).is_some() {
-            return Ok(false);
+        if proposal.explicit_threshold != now.explicit_threshold
+            || proposal.explicit_pre_check_threshold != now.explicit_pre_check_threshold
+        {
+            return Err(std::io::Error::other(
+                "the devflow.toml thresholds changed after this proposal was measured; nothing \
+                 was written. The next label measures a proposal with the current ones",
+            ));
+        }
+        if let Some(key) = exceeds_cap(proposal, &now) {
+            return Err(std::io::Error::other(format!(
+                "the proposal would loosen the {key} threshold by more than 0.05 from the value \
+                 in force now; nothing was written. The next label measures from it"
+            )));
         }
         append(project_root, proposal)?;
         Ok(true)
@@ -1268,6 +1284,51 @@ pub fn in_force_now(project_root: &Path, model: &str) -> Result<InForce, &'stati
         }
     }
     Ok(InForce::of(&now))
+}
+
+/// [`in_force_now`] with the configuration it read, for the checks under the
+/// calibration lock that print their refusal. The read's warnings are
+/// captured instead of sent to a sink, so a refusal names that read's own
+/// diagnostic (D-05, #428): a [`skip_reason`] refusal with warnings is
+/// explained by those warnings (a `devflow.toml` that does not parse, rather
+/// than `auto-answer is off`); any other refusal is its reason followed by
+/// the warnings.
+pub fn in_force_now_explained(
+    project_root: &Path,
+    model: &str,
+) -> Result<(AutoAnswerConfig, InForce), String> {
+    let mut captured = Vec::new();
+    let now = crate::config::auto_answer_config_to(project_root, &mut captured);
+    let warnings = String::from_utf8_lossy(&captured)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Some(reason) = skip_reason(&now) {
+        return Err(if warnings.is_empty() {
+            reason.to_string()
+        } else {
+            warnings
+        });
+    }
+    let followed = |reason: &str| {
+        if warnings.is_empty() {
+            reason.to_string()
+        } else {
+            format!("{reason}; {warnings}")
+        }
+    };
+    if now.model != model {
+        return Err(followed("devflow.toml now configures another model"));
+    }
+    for source in [&now.threshold_source, &now.pre_check_source] {
+        if let ThresholdSource::Unavailable { reason } = source {
+            return Err(followed(reason));
+        }
+    }
+    let in_force = InForce::of(&now);
+    Ok((now, in_force))
 }
 
 /// Why calibration does not run under `config`, or `None` when it runs:
@@ -2599,10 +2660,9 @@ mod tests {
         assert!(refusal.contains("by more than 0.05"), "{refusal}");
         assert!(refusal.contains("nothing was written"), "{refusal}");
         assert!(!holds_proposal(&root, &p2.proposal_id));
-        let refusal = record_if_due(&root, &resolve(&root))
-            .expect_err("record_if_due wrote a proposal past the cap")
-            .to_string();
-        assert!(refusal.contains("by more than 0.05"), "{refusal}");
+        // record_if_due measures from the configuration resolved after the
+        // approval, so it never prepares the stale P2 and writes nothing.
+        assert_eq!(record_if_due(&root, &resolve(&root)).unwrap(), None);
         assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
 
         let (_control_dir, control) = a_project_with_pending_p1();
