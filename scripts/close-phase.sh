@@ -176,7 +176,7 @@ phase_problems() {
 }
 
 cut_step() {
-    local source worktree rc=0 problems
+    local source worktree rc=0 problems="" lines grc=0
     source="$(git rev-parse "$PHASE_BRANCH")"
     if cut_approved "$source"; then
         say "Cut: skipped, $PR_BRANCH already cut from $source"
@@ -187,7 +187,10 @@ cut_step() {
     say "Cut: running $CUTTER --phase $PHASE in $worktree"
     run_logged cut.log in_dir "$worktree" "$CUTTER" --phase "$PHASE" || rc=$?
     [ "$rc" -eq 0 ] || die "the cut exited $rc; log: $STATE_DIR/cut.log"
-    problems="$(grep -E '^ *skipped [0-9a-f]+ |warning: these paths do not match' "$STATE_DIR/cut.log" | phase_problems || true)"
+    lines="$(grep -E '^ *skipped [0-9a-f]+ |warning: these paths do not match' "$STATE_DIR/cut.log")" || grc=$?
+    # grep exits 1 on no match (a clean cut); anything above 1 means the log was not read.
+    [ "$grc" -le 1 ] || die "could not read the cut log $STATE_DIR/cut.log (grep exited $grc); the cut is unchecked, re-run close-phase.sh pr"
+    [ -z "$lines" ] || problems="$(phase_problems <<<"$lines" || true)"
     if [ -n "$problems" ]; then
         printf '%s\n' "$problems" >&2
         die "the cut left out commits or reported paths that differ; resolve them (cut --include) and re-run. Log: $STATE_DIR/cut.log"
