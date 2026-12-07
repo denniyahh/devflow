@@ -14394,6 +14394,29 @@ mod tests {
         assert_eq!(cursor.offset, 3);
     }
 
+    /// #458: the next stage's capture can already be longer than the old offset by
+    /// the time a poll sees it; it is a different file, read from its top.
+    #[test]
+    fn a_replaced_capture_longer_than_the_offset_restarts_from_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, "abc").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+        // Archived by rename, as `archive_phase_files` does, so the old inode stays
+        // linked and the new capture cannot reuse it.
+        std::fs::rename(&path, dir.path().join("capture.archived")).unwrap();
+        std::fs::write(&path, "NEXT STAGE\n").unwrap();
+
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(
+            read.restarted,
+            "a replaced capture was not seen as restarted; read {:?}",
+            String::from_utf8_lossy(&read.bytes)
+        );
+        assert_eq!(read.bytes, b"NEXT STAGE\n");
+    }
+
     #[test]
     fn the_same_capture_grown_keeps_its_offset() {
         let dir = tempfile::tempdir().unwrap();
