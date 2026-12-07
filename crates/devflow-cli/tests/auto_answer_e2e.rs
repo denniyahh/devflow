@@ -178,6 +178,12 @@ fn an_above_threshold_question_is_answered_without_a_gate() {
     assert_eq!(fake.request_count(), 1, "one Jev request");
 }
 
+/// The server's only proxy variable is `HTTP_PROXY`: the fixture's hermetic
+/// command removes every proxy variable ureq reads, `NO_PROXY` and `no_proxy`
+/// included, before this test sets it, so the zero below means the client
+/// turned the proxy off. In that
+/// same environment a client without `.proxy(None)` does use the proxy
+/// (`a_client_without_the_proxy_off_setting_uses_an_environment_proxy`).
 #[test]
 fn an_environment_proxy_never_carries_the_jev_call() {
     let fixture = auto_answer_fixture(&AutoAnswerToml::at(0.5));
