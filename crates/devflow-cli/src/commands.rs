@@ -6786,9 +6786,12 @@ struct CaptureRead {
 }
 
 /// Read the capture from `cursor` to its end and advance `cursor`. A stage
-/// transition archives and recreates the capture file (14-CR-03: `launch_stage` →
-/// `archive_phase_files`), so a file shorter than the offset is a new capture,
-/// read from its top. A missing file (it may not exist yet, or the mid-rollover
+/// transition archives the capture by rename and recreates it (14-CR-03:
+/// `launch_stage` → `archive_phase_files`), so a file that is not the one `cursor`
+/// read (another device and inode, #458), or is shorter than the offset, is a new
+/// capture, read from its top. The identity comes from the open handle the bytes
+/// are read from, so a capture replaced between the two cannot be read from the old
+/// offset. A missing file (it may not exist yet, or the mid-rollover
 /// gap) reads as no bytes and leaves `cursor` as it was.
 ///
 /// # Errors
@@ -6805,7 +6808,8 @@ fn read_capture_from(path: &Path, cursor: &mut CaptureCursor) -> Result<CaptureR
     let meta = file
         .metadata()
         .map_err(|err| CliError::Message(format!("could not inspect capture file: {err}")))?;
-    let restarted = meta.len() < cursor.offset;
+    let id = (meta.dev(), meta.ino());
+    let restarted = meta.len() < cursor.offset || cursor.id.is_some_and(|seen| seen != id);
     if restarted {
         cursor.offset = 0;
     }
@@ -6815,7 +6819,7 @@ fn read_capture_from(path: &Path, cursor: &mut CaptureCursor) -> Result<CaptureR
     file.read_to_end(&mut bytes)
         .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
     cursor.offset += bytes.len() as u64;
-    cursor.id = Some((meta.dev(), meta.ino()));
+    cursor.id = Some(id);
     Ok(CaptureRead { restarted, bytes })
 }
 
