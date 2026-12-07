@@ -5185,6 +5185,7 @@ exit 0
     #[cfg(target_os = "linux")]
     mod responsibilities {
         use std::path::Path;
+        use std::time::Duration;
 
         /// R-A: the agent's cwd is the worktree, not the project root.
         pub(super) fn r_a_cwd(agent_pid: u32, workdir: &Path) -> Result<(), String> {
@@ -5275,9 +5276,25 @@ exit 0
         /// `SigBlk`, and a child the shell runs, which inherits the mask the
         /// agent was handed, has an empty `SigBlk`.
         pub(super) fn sigblk_clear(agent_pid: u32, grandchild_pid: u32) -> Result<(), String> {
+            sigblk_clear_by(
+                || Ok(super::signal_mask(agent_pid, "SigBlk")),
+                || Ok(super::signal_mask(grandchild_pid, "SigBlk")),
+                1,
+                Duration::ZERO,
+            )
+        }
+
+        /// [`sigblk_clear`] over mask samplers, so a sequence of leader masks
+        /// can be fed to the rule.
+        pub(super) fn sigblk_clear_by(
+            mut leader: impl FnMut() -> Result<u64, String>,
+            inherited: impl FnOnce() -> Result<u64, String>,
+            _samples: usize,
+            _gap: Duration,
+        ) -> Result<(), String> {
             let stop_bits = (1_u64 << (libc::SIGTERM - 1)) | (1_u64 << (libc::SIGINT - 1));
-            let leader = super::signal_mask(agent_pid, "SigBlk");
-            let inherited = super::signal_mask(grandchild_pid, "SigBlk");
+            let leader = leader()?;
+            let inherited = inherited()?;
             (leader & stop_bits == 0 && inherited == 0)
                 .then_some(())
                 .ok_or_else(|| format!("SigBlk leader {leader:016x}, inherited {inherited:016x}"))
@@ -5302,6 +5319,32 @@ exit 0
     #[cfg(target_os = "linux")]
     fn published_by(value_cmd: &str, target: &str) -> String {
         format!("{value_cmd} > {target}.tmp && mv {target}.tmp {target}")
+    }
+
+    /// A mask sampler that yields `masks` in order, then repeats the last.
+    #[cfg(target_os = "linux")]
+    fn mask_sequence(masks: &[u64]) -> impl FnMut() -> Result<u64, String> + '_ {
+        let mut next = 0;
+        move || {
+            let mask = masks[next.min(masks.len() - 1)];
+            next += 1;
+            Ok(mask)
+        }
+    }
+
+    /// #383: a leader shell blocks nearly every signal for an instant around
+    /// a fork; a leader caught there once, then settled, meets the row.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sigblk_leader_blocked_once_then_clear_passes() {
+        use responsibilities as r;
+        let verdict = r::sigblk_clear_by(
+            mask_sequence(&[0xffff_fffe_7ffb_feff, 0x1_0000]),
+            || Ok(0),
+            5,
+            Duration::ZERO,
+        );
+        assert_eq!(verdict, Ok(()));
     }
 
     /// #383: a reader that sees a file [`published_by`] wrote sees all of
