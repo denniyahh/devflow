@@ -501,28 +501,64 @@ fn has_content(text: &str) -> bool {
 
 /// The byte index where the earliest recommendation marker on `line` begins,
 /// including the markup and spaces directly before it (D-01). Markers,
-/// matched ignoring ASCII case: the whole word `recommended` or
-/// `recommendation` followed, after optional emphasis and spaces, by `:`; a
-/// `(` or `[` group whose first word, after optional spaces and emphasis
-/// (`*`, `_`), is `recommended` or `recommendation`
-/// ([`group_opens_with_marker`]); a dash run introducing either word
-/// ([`marker_dash`]); and the whole word `recommend` after `I` or `We`,
-/// emphasis allowed around either word ([`pronoun_marker`]).
+/// matched ignoring ASCII case: the whole word `recommend`, `recommended` or
+/// `recommendation` followed, after optional emphasis and spaces and at most
+/// one noun word, by `:` ([`labelled_marker`]); a `(` or `[` group whose
+/// first word, after optional spaces and emphasis (`*`, `_`), is
+/// `recommended` or `recommendation` ([`group_opens_with_marker`]); a dash
+/// run introducing either word ([`marker_dash`]); the whole word `recommend`
+/// after `I` or `We`, with a contraction and up to three modal or adverb
+/// modifiers allowed between them ([`pronoun_marker`]); `recommendation`
+/// after `My` or `Our` ([`possessive_marker`]); and a heading that is only
+/// `recommended` or `recommendation` ([`heading_marker`]). The last three
+/// forms are D-01 rule 1 as the operator decided it on 2026-12-07.
 fn recommendation_start(line: &str) -> Option<usize> {
     let lower = line.to_ascii_lowercase();
     let words = lower
         .match_indices("recommend")
         .map(|(index, _)| index)
         .filter(|&index| word_starts_at(&lower, index))
-        .filter_map(|index| labelled_marker(&lower, index).or(pronoun_marker(&lower, index)));
+        .filter_map(|index| {
+            pronoun_marker(&lower, index)
+                .or(possessive_marker(&lower, index))
+                .or(labelled_marker(&lower, index))
+        });
     let groups = lower
         .char_indices()
         .filter(|&(index, ch)| {
             matches!(ch, '(' | '[') && group_opens_with_marker(&lower[index + 1..])
         })
         .map(|(index, _)| index);
-    let earliest = words.chain(groups).chain(marker_dash(&lower)).min()?;
+    let earliest = words
+        .chain(groups)
+        .chain(marker_dash(&lower))
+        .chain(heading_marker(&lower))
+        .min()?;
     Some(markup_start(line, earliest))
+}
+
+/// Where a heading that is only a marker word starts in `text`: a run of `#`
+/// that opens the text or follows whitespace, then, after optional spaces and
+/// emphasis, `recommended` or `recommendation`, and nothing else to the end
+/// but emphasis, `:` and whitespace (D-01 rule 1, operator decision
+/// 2026-12-07). A heading with more words (`## Recommended approach`) and a
+/// `#` attached to a word (`C#`) are not this marker.
+fn heading_marker(text: &str) -> Option<usize> {
+    text.char_indices().find_map(|(index, ch)| {
+        let previous = text[..index].chars().next_back();
+        if ch != '#' || !previous.is_none_or(char::is_whitespace) {
+            return None;
+        }
+        let after = text[index..].trim_start_matches('#');
+        if !group_opens_with_marker(after) {
+            return None;
+        }
+        let word = after.trim_start().trim_start_matches(['*', '_']);
+        let rest = word.trim_start_matches(char::is_alphanumeric);
+        rest.chars()
+            .all(|next| matches!(next, '*' | '_' | ':') || next.is_whitespace())
+            .then_some(index)
+    })
 }
 
 /// Whether the first word of `text`, after optional spaces and Markdown
@@ -572,36 +608,123 @@ fn word_starts_at(text: &str, index: usize) -> bool {
         .is_some_and(char::is_alphanumeric)
 }
 
-/// `index` when the word there is `recommended` or `recommendation` and a
-/// colon follows it, after optional emphasis and spaces.
+/// `index` when the word there is `recommend`, `recommended` or
+/// `recommendation` and a colon follows it, after optional emphasis and
+/// spaces, either directly or after exactly one word of letters or digits
+/// (`Recommended approach:`, D-01 rule 1, operator decision 2026-12-07). One
+/// word only, so prose such as `not recommended for CI: ...` keeps its text.
 fn labelled_marker(lower: &str, index: usize) -> Option<usize> {
     let rest = &lower[index..];
     let word_end = rest
         .find(|ch: char| !ch.is_alphanumeric())
         .unwrap_or(rest.len());
-    let is_marker_word = matches!(&rest[..word_end], "recommended" | "recommendation");
-    let after = rest[word_end..]
-        .trim_start_matches(|ch: char| ch == '*' || ch == '_' || ch.is_whitespace());
-    (is_marker_word && after.starts_with(':')).then_some(index)
+    let is_marker_word = matches!(
+        &rest[..word_end],
+        "recommend" | "recommended" | "recommendation"
+    );
+    let after = skip_emphasis_and_spaces(&rest[word_end..]);
+    let after_noun = skip_emphasis_and_spaces(after.trim_start_matches(char::is_alphanumeric));
+    let labelled = after.starts_with(':') || after_noun.starts_with(':');
+    (is_marker_word && labelled).then_some(index)
 }
 
+/// `text` without the emphasis (`*`, `_`) and whitespace that open it.
+fn skip_emphasis_and_spaces(text: &str) -> &str {
+    text.trim_start_matches(|ch: char| ch == '*' || ch == '_' || ch.is_whitespace())
+}
+
+/// Modal verbs that may sit between the pronoun and `recommend` (`We would
+/// recommend`). Modals are a closed class, so the list is complete.
+const MODALS: [&str; 9] = [
+    "can", "could", "may", "might", "must", "shall", "should", "will", "would",
+];
+
+/// Adverbs other than `-ly` words that may sit between the pronoun and
+/// `recommend` (`I also recommend`).
+const PLAIN_ADVERBS: [&str; 3] = ["also", "still", "not"];
+
+/// Contraction suffixes a pronoun may carry (`I'd`, `we'll`), with an ASCII
+/// or typographic (U+2019) apostrophe.
+const PRONOUN_SUFFIXES: [&str; 5] = ["", "'d", "'ll", "\u{2019}d", "\u{2019}ll"];
+
+/// Most modifier words allowed between the pronoun and `recommend`.
+const MAX_MODIFIERS: usize = 3;
+
 /// Where `I recommend` or `We recommend` starts, when the whole word
-/// `recommend` at `index` follows the pronoun and at least one whitespace
-/// character. Emphasis (`*`, `_`) may wrap either word (`I **recommend**`,
-/// `**I** recommend`).
+/// `recommend` at `index` follows the pronoun (D-01 rule 1, operator decision
+/// 2026-12-07). The pronoun may carry a contraction ([`PRONOUN_SUFFIXES`]),
+/// and up to [`MAX_MODIFIERS`] modifier words may stand between it and
+/// `recommend`: a modal ([`MODALS`]) or an adverb, meaning an all-letter word
+/// ending in `ly` or one of [`PLAIN_ADVERBS`] ([`is_modifier`]). Each word is
+/// separated from the next by at least one whitespace character, and emphasis
+/// (`*`, `_`) may wrap any of them (`I **recommend**`, `**I** recommend`).
 fn pronoun_marker(lower: &str, index: usize) -> Option<usize> {
     let word_end = index + "recommend".len();
-    let whole_word = !lower[word_end..].starts_with(char::is_alphanumeric);
-    let before = lower[..index].trim_end_matches(['*', '_']);
-    let spaced = before.trim_end();
-    if !whole_word || spaced.len() == before.len() {
+    if lower[word_end..].starts_with(char::is_alphanumeric) {
         return None;
     }
-    let pronoun_end = spaced.trim_end_matches(['*', '_']).len();
-    ["i", "we"].iter().find_map(|pronoun| {
-        let start = pronoun_end.checked_sub(pronoun.len())?;
-        (lower[..pronoun_end].ends_with(pronoun) && word_starts_at(lower, start)).then_some(start)
-    })
+    let mut boundary = index;
+    for _ in 0..=MAX_MODIFIERS {
+        let end = previous_word_end(lower, boundary)?;
+        let pronoun = ["i", "we"].iter().find_map(|pronoun| {
+            PRONOUN_SUFFIXES
+                .iter()
+                .find_map(|suffix| word_ending(lower, end, &format!("{pronoun}{suffix}")))
+        });
+        if pronoun.is_some() {
+            return pronoun;
+        }
+        let token = lower[..end].rsplit(char::is_whitespace).next()?;
+        if !is_modifier(token.trim_start_matches(['*', '_'])) {
+            return None;
+        }
+        boundary = end - token.len();
+    }
+    None
+}
+
+/// Where `My recommendation` or `Our recommendation` starts, when the whole
+/// word at `index` is `recommendation` and the possessive is the word before
+/// it, emphasis allowed around either word. The possessive is the marker
+/// whatever verb follows (`My recommendation is`, `My recommendation would
+/// be`): the verb adds nothing to the bias (D-01 rule 1, operator decision
+/// 2026-12-07).
+fn possessive_marker(lower: &str, index: usize) -> Option<usize> {
+    let rest = &lower[index..];
+    let word_end = rest
+        .find(|ch: char| !ch.is_alphanumeric())
+        .unwrap_or(rest.len());
+    if &rest[..word_end] != "recommendation" {
+        return None;
+    }
+    let end = previous_word_end(lower, index)?;
+    ["my", "our"]
+        .iter()
+        .find_map(|possessive| word_ending(lower, end, possessive))
+}
+
+/// The end of the word before byte `boundary` of `lower`, with the emphasis
+/// around it trimmed, when at least one whitespace character separates the
+/// two; `None` when nothing does.
+fn previous_word_end(lower: &str, boundary: usize) -> Option<usize> {
+    let before = lower[..boundary].trim_end_matches(['*', '_']);
+    let spaced = before.trim_end();
+    (spaced.len() < before.len()).then(|| spaced.trim_end_matches(['*', '_']).len())
+}
+
+/// Where `word` starts, when `lower[..end]` ends with it and a word starts
+/// there ([`word_starts_at`]).
+fn word_ending(lower: &str, end: usize, word: &str) -> Option<usize> {
+    let start = end.checked_sub(word.len())?;
+    (lower[..end].ends_with(word) && word_starts_at(lower, start)).then_some(start)
+}
+
+/// Whether `word` is a modal ([`MODALS`]) or an adverb: an all-letter word
+/// ending in `ly`, or one of [`PLAIN_ADVERBS`].
+fn is_modifier(word: &str) -> bool {
+    let ly_adverb =
+        word.len() > "ly".len() && word.ends_with("ly") && word.chars().all(char::is_alphabetic);
+    ly_adverb || MODALS.contains(&word) || PLAIN_ADVERBS.contains(&word)
 }
 
 /// `marker` moved back over the markup and spaces directly before it: list,
