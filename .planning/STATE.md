@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-03-PLAN.md
-last_updated: "2026-12-07T14:15:06.213Z"
+stopped_at: Completed 54.6-04-PLAN.md
+last_updated: "2026-12-07T14:20:22.920Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: f0f33d3a58083b2633020f015b1446306a0d54ca
+state_head: 3cc4bce5f13190c8e707d0357a77d8ed16d903f9
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 184
+  completed_plans: 185
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 3 of 18
+Plan: 4 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1219,6 +1219,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: 54.5-14: every fix held its after-fix loop at 0 named failures (9 of 9 entries); closing comments for 12 issues prepared, none posted
 - [Phase 54.6]: 54.6-01: a recommendation marker cuts the rest of its line; only cut lines left empty are dropped, unmarked lines reach Jev byte-for-byte
 - [Phase 54.6]: 54.6-03: both auto-answer arms share one AUTO_ANSWER_PROVENANCE const so the pinned sentences cannot drift apart
+- [Phase 54.6]: 54.6-04: a busy calibration lock is a WouldBlock error the callers print; a damaged history refuses proposals on both writer paths (InvalidData)
 
 ## Roadmap Evolution
 
@@ -1512,11 +1513,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P14 | 30 min | 3 tasks | 3 files |
 | Phase 54.6 P01 | 15min | 2 tasks | 1 files |
 | Phase 54.6 P03 | 12min | 1 tasks | 9 files |
+| Phase 54.6 P04 | 5min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-07T14:15:01.826Z
-**Stopped at:** Completed 54.6-03-PLAN.md
+**Last session:** 2026-12-07T14:20:18.780Z
+**Stopped at:** Completed 54.6-04-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
