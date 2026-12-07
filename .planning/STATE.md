@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-21-PLAN.md
-last_updated: "2026-12-07T20:58:57.709Z"
+stopped_at: Completed 54.6-22-PLAN.md
+last_updated: "2026-12-07T21:06:16.932Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: 2816e1cae04073dd6d8fd82124f5b8e40328ed33
+state_head: 49b9590586b5b98386a3e8212f6f0692e3d366cb
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 208
-  completed_plans: 203
+  completed_plans: 204
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 22 of 26
+Plan: 23 of 26
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1242,6 +1242,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-19: marker widening goes into Jev-only helpers; strip_recommended_marker stays at develop behaviour (D-01a)
 - [Phase 54.6]: 54.6-20: a fidelity path with no replayed parent, or one git still C-quotes, warns before any comparison
 - [Phase 54.6]: 54.6-21: cut_step keeps grep's status; exit above 1 dies naming the cut log (G-54.6-10)
+- [Phase 54.6]: 54.6-22: D-05 lock tests use a #[cfg(test)] waiter record keyed by lock path so a test changes the pin or approves while the writer is known to wait on the lock
 
 ## Roadmap Evolution
 
@@ -1554,11 +1555,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P19 | 15min | 3 tasks | 2 files |
 | Phase 54.6 P20 | 5 min | 3 tasks | 2 files |
 | Phase 54.6 P21 | 2min | 2 tasks | 2 files |
+| Phase 54.6 P22 | 12min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-07T20:58:51.022Z
-**Stopped at:** Completed 54.6-21-PLAN.md
+**Last session:** 2026-12-07T21:06:10.518Z
+**Stopped at:** Completed 54.6-22-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
