@@ -3110,6 +3110,38 @@ mod tests {
         assert!(window(&intact, &config()).is_ok());
     }
 
+    #[test]
+    fn an_unreadable_event_line_is_named_by_its_line_number() {
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        // Ten questions are twenty event lines: a scored ask and its answer.
+        let events = agreeing_labels(0, 10);
+        let lines = |events: &[Value]| -> String {
+            events.iter().map(|event| format!("{event}\n")).collect()
+        };
+
+        let (_dir, root) = project();
+        write_events(&root, &events);
+        let after = agreeing_labels(10, 1)[0].to_string();
+        append_raw(&root, &format!("{torn}\n{after}\n"));
+        let one = current_epoch(&root, MODEL);
+        assert_eq!(
+            one.as_ref().map_err(ToString::to_string).err().as_deref(),
+            Some("1 unreadable line(s) in .devflow/events.jsonl (line 21)"),
+            "{one:?}"
+        );
+
+        let (_two_dir, two) = project();
+        write_events(&two, &events[..2]);
+        append_raw(&two, &format!("{torn}\n{}", lines(&events[2..19])));
+        append_raw(&two, &format!("{torn}\n{}", lines(&events[19..])));
+        let both = current_epoch(&two, MODEL);
+        assert_eq!(
+            both.as_ref().map_err(ToString::to_string).err().as_deref(),
+            Some("2 unreadable line(s) in .devflow/events.jsonl (lines 3, 21)"),
+            "{both:?}"
+        );
+    }
+
     /// A project whose approved proposal P (no epoch) sets pre-check 0.40
     /// and option 0.95 for [`MODEL`], with 20 labels by [`MODEL`], one
     /// question scored by `jev-1.15.0`, then 20 more labels by [`MODEL`].
