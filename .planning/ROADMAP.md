@@ -793,7 +793,7 @@ off or skips a proposal silently; and the phase close-out tools stop dropping fi
 Highest-priority defects: they give silently wrong answers in live runs and no workaround exists for most.
 Recast by the operator's category review 2026-12-05.
 **Requirements**: GitHub issues, in priority order —
-- Auto-answer and triage text: #355, #356, #382, #358, #426, #357, #425, #428 (with #427, same root); test gaps #429, #359
+- Auto-answer and triage text: #355, #356, #382, #358, #426, #357, #425, #428 (with #427, same root); test gaps #429, #359, #445
 - Close-out tooling: #452 (`close-phase.sh` reads a failed step as success), #360, #430, #363, #294, #453
 - Also: #350 (`devflow logs` flooded by heartbeat lines); #451 (test fixtures that start a background child without
   its own process group, retro 54.5); #457 (`scripts/hooks/commit-msg` does not chain to the global agent guard); #383 (supervisor
@@ -821,6 +821,8 @@ no by-hand exception). Recast 2026-12-05.
   the --gaps Plan), #378 (no idle timeout for Codex or pi), #278 (mutation audit has no stopping point headless),
   #432 (Code relaunch refused for an answered checkpoint), #315 (launch failure ends the run with no gate or cause),
   #215 (orphaned execute-phase waves), #306 (GSD 1.21 project loops on state.json), #167 (loop-back prompt wording)
+- Also (operator 2026-12-06, small 54.5 leftovers judged by title; re-check fit at discuss): #442, #443, #444 (flake
+  harness), #446 (54.5 code review backlog), #435 (command guard blocks semver-checks under a timeout)
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
