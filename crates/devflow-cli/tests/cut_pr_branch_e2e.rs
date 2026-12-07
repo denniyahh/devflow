@@ -171,6 +171,96 @@ impl Fixture {
     fn short(&self, sha: &str) -> String {
         self.git(&["rev-parse", "--short", sha])
     }
+
+    /// Writes `content` to `path`, commits it as `subject` and returns the
+    /// commit's full SHA.
+    fn write_commit(&self, subject: &str, path: &str, content: &str) -> String {
+        let file = self.work().join(path);
+        std::fs::create_dir_all(file.parent().expect("a file has a parent"))
+            .expect("create the file's directory");
+        std::fs::write(&file, content).expect("write file");
+        self.git(&["add", "--", path]);
+        self.git(&["commit", "-q", "-m", subject]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// Points branch `name` at `start` and checks it out.
+    fn branch_from(&self, name: &str, start: &str) {
+        self.git(&["checkout", "-q", "-B", name, start]);
+    }
+
+    /// Commits `content` to `path` on `develop`, pushes it to `origin` and
+    /// returns to the branch that was checked out.
+    fn advance_develop(&self, subject: &str, path: &str, content: &str) {
+        let current = self.git(&["symbolic-ref", "--short", "HEAD"]);
+        self.git(&["checkout", "-q", "develop"]);
+        self.write_commit(subject, path, content);
+        self.git(&["push", "-q", "origin", "develop"]);
+        self.git(&["checkout", "-q", &current]);
+    }
+}
+
+/// The header the cutter prints above paths it cannot explain; close-phase.sh
+/// stops on it.
+const FIDELITY_WARNING: &str = "warning: these paths do not match";
+/// The header the cutter prints above paths whose difference from the phase
+/// branch comes only from the base.
+const FIDELITY_BENIGN: &str = "==> Fidelity: these paths differ from";
+
+/// The indented paths listed under the first stdout line starting with
+/// `header`, or nothing when no such line is printed.
+fn listed_under(out: &Output, header: &str) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip_while(|line| !line.starts_with(header))
+        .skip(1)
+        .map_while(|line| line.strip_prefix("  "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `count` lines `line N`, with the given 1-based lines replaced.
+fn numbered(count: usize, edits: &[(usize, &str)]) -> String {
+    (1..=count)
+        .map(|number| {
+            edits.iter().find(|(line, _)| *line == number).map_or_else(
+                || format!("line {number}\n"),
+                |(_, text)| format!("{text}\n"),
+            )
+        })
+        .collect()
+}
+
+/// Asserts the cut passed, printed no fidelity warning, and reported `path`
+/// as differing only by the base.
+fn assert_benign(out: &Output, path: &str) {
+    assert!(out.status.success(), "the cut must pass: {}", describe(out));
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(FIDELITY_WARNING),
+        "a difference that comes only from the base must not be reported as a mismatch: {}",
+        describe(out)
+    );
+    assert!(
+        listed_under(out, FIDELITY_BENIGN).iter().any(|p| p == path),
+        "{path} must be listed as differing only by the base: {}",
+        describe(out)
+    );
+}
+
+/// Asserts the cut passed and printed the fidelity warning naming `path`.
+fn assert_mismatch(out: &Output, path: &str) {
+    assert!(
+        out.status.success(),
+        "the cut reports a mismatch and still exits 0: {}",
+        describe(out)
+    );
+    assert!(
+        listed_under(out, FIDELITY_WARNING)
+            .iter()
+            .any(|p| p == path),
+        "{path} must be listed under the fidelity warning: {}",
+        describe(out)
+    );
 }
 
 /// The script's `  skipped <short-sha> <subject>` stderr lines, as
@@ -867,4 +957,74 @@ fn an_inferred_pr_branch_strips_the_resolved_workspace_handle() {
         "the inferred branch must strip the full handle: {}",
         describe(&out)
     );
+}
+
+#[test]
+fn a_declared_workspace_divergence_is_not_reported_as_a_mismatch() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: ignore", ".gitignore", "target/\n*.log\n");
+    fixture.branch_from("workspace/fixture", "develop");
+    fixture.write_commit(
+        "chore: workspace-only ignore",
+        ".gitignore",
+        ".workspace-only\ntarget/\n*.log\n",
+    );
+    fixture.branch_from(PHASE_BRANCH, "workspace/fixture");
+    fixture.write_commit(
+        "feat(52.1): ignore calibration",
+        ".gitignore",
+        ".workspace-only\ntarget/\n*.log\n.devflow/calibration\n.devflow/calibration.lock\n",
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_benign(&out, ".gitignore");
+}
+
+#[test]
+fn a_path_that_differs_only_by_develop_moving_is_not_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: f", "f.rs", &numbered(10, &[]));
+    fixture.branch_from(PHASE_BRANCH, "develop");
+    fixture.write_commit(
+        "feat(52.1): head of f",
+        "f.rs",
+        &numbered(10, &[(1, "phase 1"), (2, "phase 2")]),
+    );
+    fixture.advance_develop(
+        "fix: tail of f",
+        "f.rs",
+        &numbered(10, &[(8, "develop 8"), (9, "develop 9")]),
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_benign(&out, "f.rs");
+}
+
+#[test]
+fn phase_work_from_before_the_fork_is_not_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: g", "g.rs", &numbered(10, &[]));
+    fixture.branch_from("workspace/fixture", "develop");
+    fixture.write_commit(
+        "chore: workspace g",
+        "g.rs",
+        &numbered(10, &[(10, "workspace 10")]),
+    );
+    fixture.write_commit(
+        "feat(52.1): head of g",
+        "g.rs",
+        &numbered(10, &[(1, "phase 1"), (10, "workspace 10")]),
+    );
+    fixture.branch_from(PHASE_BRANCH, "workspace/fixture");
+    fixture.write_commit(
+        "fix(52.1): middle of g",
+        "g.rs",
+        &numbered(10, &[(1, "phase 1"), (5, "phase 5"), (10, "workspace 10")]),
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_benign(&out, "g.rs");
 }
