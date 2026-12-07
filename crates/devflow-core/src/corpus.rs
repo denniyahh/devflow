@@ -2421,7 +2421,7 @@ mod tests {
     }
 
     #[test]
-    fn a_log_recommended_marker_is_stripped_and_kept_for_the_baseline() {
+    fn a_log_recommended_marker_is_kept_for_the_jev_stripper_and_the_baseline() {
         let (_dir, root) = project();
         let text = log_file(&[area(
             "Keep",
@@ -2433,9 +2433,41 @@ mod tests {
         let report = mine_project(&root, "p", &[]);
         let entries = log_entries(&report);
         assert_eq!(entries.len(), 1, "{:?}", report.excluded);
-        assert_eq!(entries[0].options[1].label, "Keep it");
+        assert_eq!(entries[0].options[1].label, "Keep it (Recommended)");
+        let body = precedent_state(&entries[0].precedent());
+        assert_eq!(body["options"][1]["label"], "Keep it", "{body}");
         assert_eq!(entries[0].recommended.as_deref(), Some("b"));
         assert_eq!(entries[0].answer, option("b"));
+    }
+
+    #[test]
+    fn a_mined_label_reaches_jev_without_the_text_after_its_marker() {
+        let (_dir, root) = project();
+        let text = log_file(&[area(
+            "Store",
+            &[
+                (
+                    "Use SQLite (Recommended) because PostgreSQL is overkill",
+                    "✓",
+                ),
+                ("Use PostgreSQL", ""),
+            ],
+            "",
+        )]);
+        write_log(&root, ".planning/phases/60-x/60-DISCUSSION-LOG.md", &text);
+
+        let report = mine_project(&root, "p", &[]);
+        let entries = log_entries(&report);
+        assert_eq!(entries.len(), 1, "{:?}", report.excluded);
+        let body = precedent_state(&entries[0].precedent());
+        let serialised = body.to_string().to_lowercase();
+        assert!(!serialised.contains("recommend"), "{serialised}");
+        assert!(
+            !serialised.contains("because postgresql is overkill"),
+            "{serialised}"
+        );
+        assert_eq!(body["options"][0]["label"], "Use SQLite", "{body}");
+        assert_eq!(entries[0].recommended.as_deref(), Some("a"));
     }
 
     #[test]
