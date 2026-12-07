@@ -3787,12 +3787,14 @@ fn status_auto_answer_config_to(
 /// The devflow.toml reads `status` makes, writing their warning lines to `err`:
 /// the standing answers, read only so an invalid or duplicated rule's warning
 /// reaches the operator's terminal with or without a run (D-10; the ask server
-/// is the only reader that applies them), then the auto-answer config.
+/// is the only reader that applies them), then the auto-answer config. Only
+/// the auto-answer read warns about a file that cannot be read or does not
+/// parse, so status says it once.
 fn status_project_config_to(
     project_root: &Path,
     err: &mut dyn std::io::Write,
 ) -> Option<StatusAutoAnswer> {
-    let _ = config::standing_answers_to(project_root, err);
+    let _ = config::standing_answer_rules_to(project_root, err);
     status_auto_answer_config_to(project_root, err)
 }
 

@@ -622,8 +622,10 @@ pub fn question_config(project_root: &Path) -> QuestionConfig {
 /// from the same parse, so they always describe the same file (DR-2).
 pub fn question_config_to(project_root: &Path, err: &mut dyn std::io::Write) -> QuestionConfig {
     let file = read_devflow_toml(project_root);
+    // The auto-answer half names an unusable file; the rules half stays quiet
+    // about it so one read warns once.
     QuestionConfig {
-        standing_answers: standing_answers_in(&file, err),
+        standing_answers: standing_answer_rules_in(&file, err),
         auto_answer: auto_answer_config_in(project_root, &file, err),
     }
 }
@@ -1037,10 +1039,9 @@ pub fn standing_answers(project_root: &Path) -> Vec<StandingAnswer> {
     standing_answers_to(project_root, &mut std::io::stderr())
 }
 
-/// [`standing_answers`], writing its warning lines to `err`. A missing or
-/// unparsable devflow.toml gives no rules silently (the auto-answer reader
-/// names a parse error); one that exists but cannot be read gives no rules
-/// and a warning. Each entry is checked on its own, so one bad entry cannot hide
+/// [`standing_answers`], writing its warning lines to `err`. A missing
+/// devflow.toml gives no rules silently; one that cannot be read or does not
+/// parse gives no rules and a warning. Each entry is checked on its own, so one bad entry cannot hide
 /// another; an invalid entry, and every entry sharing a duplicated name, is
 /// skipped with a warning and never answers (D-10).
 pub fn standing_answers_to(
@@ -1050,18 +1051,36 @@ pub fn standing_answers_to(
     standing_answers_in(&read_devflow_toml(project_root), err)
 }
 
+/// [`standing_answers_to`] without its warning about a devflow.toml that
+/// cannot be read or does not parse, for a caller that already warns about the
+/// file (`status`). Every rule-level warning still reaches `err`.
+pub fn standing_answer_rules_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Vec<StandingAnswer> {
+    standing_answer_rules_in(&read_devflow_toml(project_root), err)
+}
+
 /// [`standing_answers_to`] over an already read `devflow.toml`.
 fn standing_answers_in(file: &DevflowToml, err: &mut dyn std::io::Write) -> Vec<StandingAnswer> {
-    let table = match file {
-        DevflowToml::Parsed(table) => table,
-        DevflowToml::Unreadable(error) => {
-            config_warning(
-                err,
-                &format!("could not be read ({error}); no standing answers apply"),
-            );
-            return Vec::new();
-        }
-        DevflowToml::Missing | DevflowToml::Unparsable(_) => return Vec::new(),
+    let problem = match file {
+        DevflowToml::Unreadable(error) => Some(format!("could not be read ({error})")),
+        DevflowToml::Unparsable(error) => Some(format!("does not parse ({error})")),
+        DevflowToml::Missing | DevflowToml::Parsed(_) => None,
+    };
+    if let Some(problem) = problem {
+        config_warning(err, &format!("{problem}; no standing answers apply"));
+    }
+    standing_answer_rules_in(file, err)
+}
+
+/// [`standing_answer_rules_to`] over an already read `devflow.toml`.
+fn standing_answer_rules_in(
+    file: &DevflowToml,
+    err: &mut dyn std::io::Write,
+) -> Vec<StandingAnswer> {
+    let DevflowToml::Parsed(table) = file else {
+        return Vec::new();
     };
     let entries = match table.get("standing_answer") {
         None => return Vec::new(),
