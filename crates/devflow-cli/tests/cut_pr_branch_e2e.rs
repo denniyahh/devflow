@@ -1121,3 +1121,30 @@ fn a_textconv_driver_cannot_hide_a_whitespace_difference() {
 
     assert_mismatch(&out, "k.rs");
 }
+
+#[test]
+fn a_dropped_hunk_in_a_non_ascii_path_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add größe", "größe.txt", "line 1\n");
+    fixture.write_commit("chore: more größe", "größe.txt", "line 1\nline 2\n");
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "größe.txt");
+}
+
+#[test]
+fn a_path_git_still_quotes_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add back\\slash", "back\\slash.txt", "line 1\n");
+    fixture.write_commit(
+        "chore: more back\\slash",
+        "back\\slash.txt",
+        "line 1\nline 2\n",
+    );
+
+    let out = fixture.cut(&[]);
+
+    // Git C-quotes a name holding a backslash even under core.quotePath=false.
+    assert_mismatch(&out, r#""back\\slash.txt""#);
+}
