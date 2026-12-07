@@ -60,3 +60,26 @@ fn an_untracked_file_does_not_mark_the_build_dirty() {
         "an untracked file marked the build dirty"
     );
 }
+
+#[test]
+fn an_edited_tracked_file_marks_the_build_dirty() {
+    let repo = committed_repo();
+    std::fs::write(repo.path().join("a.txt"), "edited\n").expect("edit a.txt");
+
+    assert!(
+        build_is_dirty(repo.path()),
+        "an edited tracked file left the build clean"
+    );
+}
+
+#[test]
+fn a_staged_new_file_marks_the_build_dirty() {
+    let repo = committed_repo();
+    std::fs::write(repo.path().join("b.txt"), "staged\n").expect("write b.txt");
+    git(repo.path(), &["add", "b.txt"]);
+
+    assert!(
+        build_is_dirty(repo.path()),
+        "a staged new file left the build clean"
+    );
+}
