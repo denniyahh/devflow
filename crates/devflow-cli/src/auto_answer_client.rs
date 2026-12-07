@@ -157,11 +157,8 @@ pub(crate) fn post_systemone(
     endpoint: &JevEndpoint,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, TransportFailure> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(endpoint.timeout))
-        .http_status_as_error(false)
+    let agent: ureq::Agent = jev_agent_builder(endpoint.timeout)
         .proxy(None)
-        .max_redirects(0)
         .build()
         .into();
     let mut response = agent
@@ -181,6 +178,19 @@ pub(crate) fn post_systemone(
         });
     }
     serde_json::from_slice(&bytes).map_err(|_| TransportFailure::NotJson)
+}
+
+/// The Jev agent's settings other than its proxy: `timeout` budgets the whole
+/// call, a non-2xx status is returned rather than raised, and no redirect is
+/// followed. Left as is, ureq reads its proxy from the environment, which
+/// [`post_systemone`] turns off.
+fn jev_agent_builder(
+    timeout: Duration,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
 }
 
 /// A ureq error as a failure kind, its text dropped (it can name the URL).
@@ -286,6 +296,62 @@ mod tests {
             .post(format!("{}{SYSTEMONE_PATH}", target.url()))
             .send(any_body().to_string().into_bytes());
 
+        let requests = proxy.requests();
+        assert_eq!(requests.len(), 1, "one request at the proxy: {requests:#?}");
+        assert_eq!(requests[0].method, "CONNECT", "{requests:#?}");
+        let target_authority = target.url().trim_start_matches("http://").to_owned();
+        assert_eq!(requests[0].path, target_authority, "{requests:#?}");
+        assert_eq!(target.request_count(), 0, "the target was reached directly");
+    }
+
+    /// The target URL a [`a_client_without_the_proxy_off_setting_uses_an_environment_proxy`]
+    /// child posts to; set on that child only.
+    const PROXY_CONTROL_TARGET_ENV: &str = "DEVFLOW_TEST_PROXY_CONTROL_TARGET";
+
+    /// The proxy variables ureq reads besides `HTTP_PROXY`, removed from the
+    /// control's child so `HTTP_PROXY` alone decides where its call goes.
+    const OTHER_PROXY_VARS: &[&str] = &[
+        "NO_PROXY",
+        "no_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "http_proxy",
+    ];
+
+    /// Control for the e2e environment-proxy test: in a child whose only proxy
+    /// variable is `HTTP_PROXY`, an agent with the production settings but
+    /// without `.proxy(None)` sends its call to the proxy, so that test's zero
+    /// means the proxy is off, not that it was never reachable. The child
+    /// holds the environment; the test process's own is never changed.
+    #[test]
+    fn a_client_without_the_proxy_off_setting_uses_an_environment_proxy() {
+        if let Some(target_url) = std::env::var_os(PROXY_CONTROL_TARGET_ENV) {
+            let target_url = target_url.into_string().expect("the target URL is UTF-8");
+            let agent: ureq::Agent = jev_agent_builder(Duration::from_secs(5)).build().into();
+            let _ = agent
+                .post(format!("{target_url}{SYSTEMONE_PATH}"))
+                .send(any_body().to_string().into_bytes());
+            return;
+        }
+        let target = FakeJev::serve(vec![FakeReply::json("{}")]);
+        let proxy = FakeJev::serve(vec![FakeReply::json("{}")]);
+        let test_name = "auto_answer_client::tests::\
+                         a_client_without_the_proxy_off_setting_uses_an_environment_proxy";
+        let exe = std::env::current_exe().expect("current_exe for the child test");
+        let mut child = std::process::Command::new(&exe);
+        child.arg(test_name).arg("--exact").arg("--test-threads=1");
+        for name in OTHER_PROXY_VARS {
+            child.env_remove(name);
+        }
+        let output = child
+            .env("HTTP_PROXY", proxy.url())
+            .env(PROXY_CONTROL_TARGET_ENV, target.url())
+            .output()
+            .expect("spawn the control's child test");
+
+        crate::test_support::assert_child_ran_exactly_one_passing_test(&output, test_name);
         let requests = proxy.requests();
         assert_eq!(requests.len(), 1, "one request at the proxy: {requests:#?}");
         assert_eq!(requests[0].method, "CONNECT", "{requests:#?}");
