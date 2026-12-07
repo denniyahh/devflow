@@ -479,6 +479,84 @@ mod tests {
     }
 
     #[test]
+    fn an_event_after_a_torn_last_line_starts_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let complete = r#"{"v":1,"ts":4,"phase":54,"event":"question_asked"}"#;
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        std::fs::write(&path, format!("{complete}\n{torn}")).unwrap();
+
+        emit(
+            dir.path(),
+            PhaseId::new(54),
+            "after_torn",
+            serde_json::json!({}),
+        );
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "the torn fragment and the event must be separate lines: {text:?}"
+        );
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "question_asked");
+        assert_eq!(lines[1], torn, "the torn fragment must stand alone");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["event"], "after_torn");
+    }
+
+    #[test]
+    fn an_intact_log_gains_no_blank_line() {
+        let dir = tempfile::tempdir().unwrap();
+        emit(dir.path(), PhaseId::new(7), "first", serde_json::json!({}));
+        emit(dir.path(), PhaseId::new(7), "second", serde_json::json!({}));
+
+        let text = std::fs::read_to_string(events_path(dir.path())).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "two events must be exactly two lines: {text:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.is_empty()),
+            "no blank line: {text:?}"
+        );
+        let events: Vec<serde_json::Value> = read_lines(dir.path());
+        assert_eq!(events[0]["event"], "first");
+        assert_eq!(events[1]["event"], "second");
+    }
+
+    #[test]
+    fn an_empty_log_gets_no_leading_newline() {
+        let missing = tempfile::tempdir().unwrap();
+        emit(
+            missing.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({}),
+        );
+        let bytes = std::fs::read(events_path(missing.path())).unwrap();
+        assert_eq!(bytes.first(), Some(&b'{'), "missing log: {bytes:?}");
+
+        let empty = tempfile::tempdir().unwrap();
+        let path = events_path(empty.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        emit(
+            empty.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({}),
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.first(), Some(&b'{'), "zero-byte log: {bytes:?}");
+    }
+
+    #[test]
     fn emit_never_lets_payload_forge_envelope_keys() {
         let dir = tempfile::tempdir().unwrap();
         emit(
