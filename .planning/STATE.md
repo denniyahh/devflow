@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
-status: executing
-stopped_at: Completed 54.6-25-PLAN.md
-last_updated: "2026-12-07T21:40:52.422Z"
+status: verifying
+stopped_at: Completed 54.6-26-PLAN.md
+last_updated: "2026-12-07T21:50:19.348Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: b9d8105190c213f7cca333f4c7b5faee07ea4a84
+state_head: 4b52421a891e960b592a883fc823ebbb72fa0c21
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 208
-  completed_plans: 207
+  completed_plans: 208
   percent: 6
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
 Plan: 26 of 26
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
 
@@ -1247,6 +1247,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-24: fixture_scan's process-group check reads code only (code_text); string_literals unchanged, so literals in a trailing comment are still read as scripts
 - [Phase 54.6]: 54.6-25: ends_torn opens its own read handle; an unreadable log is not torn, so a write-only log takes its event without a prefix (prefix and line stay one write_all)
 - [Phase 54.6]: 54.6-25: follow_poll keeps dropping finish's error; finish now resets before writing, which makes that harmless
+- [Phase 54.6]: 54.6-26: cut-pr-branch removal and leak audit read names NUL-delimited; classifier and unmerged lists use core.quotePath=false (a name still quoted there fails safe)
 
 ## Roadmap Evolution
 
@@ -1563,11 +1564,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P23 | 15min | 2 tasks | 1 files |
 | Phase 54.6 P24 | 7min | 2 tasks | 1 files |
 | Phase 54.6 P25 | 15min | 3 tasks | 4 files |
+| Phase 54.6 P26 | 12min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-07T21:40:34.629Z
-**Stopped at:** Completed 54.6-25-PLAN.md
+**Last session:** 2026-12-07T21:50:13.944Z
+**Stopped at:** Completed 54.6-26-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
