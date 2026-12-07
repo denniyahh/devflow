@@ -5271,16 +5271,24 @@ exit 0
                 .ok_or_else(|| format!("a stopped run reported {outcome:?}"))
         }
 
-        /// The agent was handed no blocked signal: its leader (a shell, which
-        /// blocks SIGCHLD itself while it waits) has no TERM or INT bit in
-        /// `SigBlk`, and a child the shell runs, which inherits the mask the
-        /// agent was handed, has an empty `SigBlk`.
+        /// The leader shell blocks nearly every signal for an instant around
+        /// each fork (`fffffffe7ffbfeff`, #383), so it is sampled until TERM
+        /// and INT are clear, 2 s at most.
+        const SIGBLK_SAMPLES: usize = 100;
+        const SIGBLK_SAMPLE_GAP: Duration = Duration::from_millis(20);
+
+        /// The agent was handed no blocked signal. Its leader (a shell, which
+        /// blocks SIGCHLD itself while it waits, and nearly everything for an
+        /// instant while it forks) is sampled within a bound until `SigBlk`
+        /// has no TERM or INT bit. A child the shell runs inherits the mask
+        /// the agent was handed: that is the property, and its `SigBlk` is
+        /// read once and must be empty.
         pub(super) fn sigblk_clear(agent_pid: u32, grandchild_pid: u32) -> Result<(), String> {
             sigblk_clear_by(
                 || Ok(super::signal_mask(agent_pid, "SigBlk")),
                 || Ok(super::signal_mask(grandchild_pid, "SigBlk")),
-                1,
-                Duration::ZERO,
+                SIGBLK_SAMPLES,
+                SIGBLK_SAMPLE_GAP,
             )
         }
 
@@ -5289,11 +5297,19 @@ exit 0
         pub(super) fn sigblk_clear_by(
             mut leader: impl FnMut() -> Result<u64, String>,
             inherited: impl FnOnce() -> Result<u64, String>,
-            _samples: usize,
-            _gap: Duration,
+            samples: usize,
+            gap: Duration,
         ) -> Result<(), String> {
             let stop_bits = (1_u64 << (libc::SIGTERM - 1)) | (1_u64 << (libc::SIGINT - 1));
-            let leader = leader()?;
+            let mut last = leader()?;
+            for _ in 1..samples {
+                if last & stop_bits == 0 {
+                    break;
+                }
+                std::thread::sleep(gap);
+                last = leader()?;
+            }
+            let leader = last;
             let inherited = inherited()?;
             (leader & stop_bits == 0 && inherited == 0)
                 .then_some(())
