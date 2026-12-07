@@ -22106,6 +22106,46 @@ mod tests {
         assert_eq!(appends, 1);
     }
 
+    /// devflow.toml gains a pin while approve waits on the lock: the proposal
+    /// was measured without it, so the read under the lock refuses it (#428).
+    #[test]
+    fn a_pin_added_while_approve_waits_is_refused() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nthreshold = 0.95\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("measured with other devflow.toml thresholds than those set now"),
+            "{error}"
+        );
+        assert_eq!(appends, 0);
+        assert!(approval_lines(dir.path()).is_empty());
+    }
+
+    /// devflow.toml stops parsing while approve waits on the lock: the
+    /// refusal names the parse warning of the read under the lock (#428).
+    #[test]
+    fn a_locked_read_that_cannot_be_parsed_is_named_in_the_approve_refusal() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(root.join("devflow.toml"), "[auto_answer\n").unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("could not be resolved again under the calibration lock"),
+            "{error}"
+        );
+        assert!(error.contains("devflow.toml does not parse"), "{error}");
+        assert_eq!(appends, 0);
+    }
+
     /// devflow.toml switches to another model while approve waits on the
     /// lock: the approval is refused (DR-3).
     #[test]
