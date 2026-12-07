@@ -427,4 +427,32 @@ mod tests {
         assert_eq!(notes, WAITING_A);
         assert_eq!(out, b"before the question\n");
     }
+
+    #[test]
+    fn finish_writes_a_held_fragment_and_closes_open_waits() {
+        let beat = heartbeat("toolu_A", 1, Some(30));
+        let mut collapse = HeartbeatCollapse::default();
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        collapse
+            .feed(format!("{beat}partial").as_bytes(), &mut out, &mut notes)
+            .unwrap();
+        collapse
+            .finish(WaitEnd::OutputEnded, &mut out, &mut notes)
+            .unwrap();
+        assert_eq!(out, b"partial");
+        assert_eq!(
+            String::from_utf8(notes).unwrap(),
+            format!(
+                "{WAITING_A}== devflow_ask toolu_A: no answer in the capture after 30 s (1 heartbeat) ==\n"
+            )
+        );
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        collapse
+            .finish(WaitEnd::OutputEnded, &mut out, &mut notes)
+            .unwrap();
+        assert!(
+            out.is_empty() && notes.is_empty(),
+            "a second finish wrote output"
+        );
+    }
 }
