@@ -76,13 +76,19 @@ state_get() {
 }
 
 # Runs a command with output shown and appended to the step log; returns its exit code.
+# PIPESTATUS is read in the `||` branch, the first command after the pipeline: anything
+# later (even `true`) replaces it, and the step would read as success. The log must be
+# writable: cut_step reads the cutter's warnings back from it, so a lost log fails the step.
 run_logged() {
-    local log="$1" rc=0
+    local log="$1" st=(0 0)
     shift
-    : >"$STATE_DIR/$log"
-    "$@" 2>&1 | tee -a "$STATE_DIR/$log" || true
-    rc="${PIPESTATUS[0]}"
-    return "$rc"
+    : >"$STATE_DIR/$log" || { echo "close-phase: error: could not write $STATE_DIR/$log" >&2; return 1; }
+    "$@" 2>&1 | tee -a "$STATE_DIR/$log" || st=("${PIPESTATUS[@]}")
+    [ "${st[0]}" -eq 0 ] || return "${st[0]}"
+    if [ "${st[1]}" -ne 0 ]; then
+        echo "close-phase: error: could not write $STATE_DIR/$log" >&2
+        return 1
+    fi
 }
 
 # in_dir <dir> <command...>: runs the command with <dir> as its working directory.
