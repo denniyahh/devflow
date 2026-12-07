@@ -858,6 +858,93 @@ mod tests {
         );
     }
 
+    /// Bound on a fixture writer publishing its status over a FIFO.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const STATUS_PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Runs a fixture writer with a FIFO pre-created at its status path and
+    /// returns the published status. A rename replaces the FIFO with the
+    /// finished file, while an in-place `open` of the status path blocks on a
+    /// FIFO no one reads, so this separates the two without timing. On the
+    /// bound the writer is killed and reaped before the test fails.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn status_published_over_a_fifo(
+        mut writer: std::process::Command,
+        status_path: &std::path::Path,
+        label: &str,
+    ) -> String {
+        use std::os::unix::fs::FileTypeExt;
+        let made = std::process::Command::new("mkfifo")
+            .arg(status_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo exits 0: {made:?}");
+        assert!(
+            std::fs::symlink_metadata(status_path)
+                .expect("stat the FIFO")
+                .file_type()
+                .is_fifo(),
+            "the status path starts as a FIFO"
+        );
+        let mut child = writer
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the status writer");
+        let started = std::time::Instant::now();
+        let exit = loop {
+            if let Some(exit) = child.try_wait().expect("poll the status writer") {
+                break exit;
+            }
+            if started.elapsed() >= STATUS_PUBLISH_WAIT {
+                child.kill().expect("kill the blocked status writer");
+                child.wait().expect("reap the blocked status writer");
+                panic!(
+                    "the {label} status was written in place: the writer blocked opening the FIFO at the status path"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(exit.success(), "the {label} writer exits 0: {exit:?}");
+        let kind = std::fs::symlink_metadata(status_path)
+            .expect("stat the published status")
+            .file_type();
+        assert!(
+            kind.is_file(),
+            "the {label} status is a regular file: {kind:?}"
+        );
+        std::fs::read_to_string(status_path).expect("read the published status")
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_setsid_fixture_publishes_its_status_by_rename() {
+        let stub_dir = stub_parent_exits_after_attempting_setsid(0);
+        let mut writer = std::process::Command::new(stub_dir.path().join("opencode"));
+        writer.env("PATH", stub_dir.path());
+        let status = status_published_over_a_fifo(
+            writer,
+            &stub_dir.path().join("opencode.setsid-status"),
+            "setsid",
+        );
+        assert_eq!(status.trim(), "0", "the setsid status: {status:?}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_setpgid_fixture_publishes_its_status_by_rename() {
+        let stub_dir = stub_parent_exits_after_attempting_setpgid(0);
+        let status_path = stub_dir.path().join("opencode.setpgid-status");
+        let mut writer = std::process::Command::new(stub_dir.path().join("python3"));
+        writer
+            .arg(stub_dir.path().join("opencode.setpgid.py"))
+            .arg(&status_path)
+            .env("PATH", stub_dir.path());
+        let status = status_published_over_a_fifo(writer, &status_path, "setpgid");
+        assert_eq!(status.trim(), "0", "the setpgid status: {status:?}");
+    }
+
     #[test]
     fn the_status_check_refuses_zero_and_accepts_a_signal_status() {
         assert!(child_status_checked("0\n").is_err());
