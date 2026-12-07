@@ -354,8 +354,12 @@ echo "==> Audit passed: '$PR_BRANCH' carries ZERO personal/agent artifacts."
 # keeps the warning. The phase side starts at the first replayed commit's
 # parent, not the fork point: from the fork point, pre-fork phase work (3)
 # would read as missing. A mode or binary difference is invisible to the line
-# comparison and always warns. A file changed only by an unreplayed commit or
-# a merge resolution (5) is left to wsx.
+# comparison and always warns: a mode that differs between the PR and the
+# source branch, or a path that shows as binary on the base-to-PR, PR-to-source
+# or phase-side range. Two empty line comparisons are benign only when neither
+# side changed content (the blobs at the base and the PR match, and so do the
+# blobs at the phase side's start and the source branch). A file changed only
+# by an unreplayed commit or a merge resolution (5) is left to wsx.
 
 # Prints the changed lines of path $3 between $1 and $2, hunk headers dropped,
 # so two diffs of the same change on different bases print the same lines.
@@ -376,14 +380,35 @@ first_replayed_parent() {
     done
 }
 
+# Succeeds when path $3 shows as binary between $1 and $2.
+binary_between() {
+    grep -q $'^-\t-\t' <<< "$(git diff --numstat --no-renames "$1" "$2" -- "$3")"
+}
+
+# Prints the blob id of path $2 at revision $1, or nothing when it is absent.
+blob_at() {
+    git rev-parse -q --verify "$1:$2" || true
+}
+
 # Succeeds when path $1 has a different mode on the PR and source branches, or
-# is binary in the PR's change.
+# shows as binary on the base-to-PR, PR-to-source or, when the phase side's
+# start $2 is set, phase-side range.
 mode_or_binary_differs() {
     if git diff --raw --no-renames "$PR_BRANCH" "$ORIG_BRANCH" -- "$1" \
         | awk '{ if (substr($1, 2) != $2) found = 1 } END { exit !found }'; then
         return 0
     fi
-    grep -q $'^-\t-\t' <<< "$(git diff --numstat --no-renames "$BASE_REF" "$PR_BRANCH" -- "$1")"
+    binary_between "$BASE_REF" "$PR_BRANCH" "$1" && return 0
+    binary_between "$PR_BRANCH" "$ORIG_BRANCH" "$1" && return 0
+    [ -n "$2" ] && binary_between "$2" "$ORIG_BRANCH" "$1"
+}
+
+# Succeeds when neither side of the line comparison for path $1 changed its
+# content: the blobs at the base and the PR match, and so do the blobs at the
+# phase side's start $2 and the source branch.
+no_content_change() {
+    [ "$(blob_at "$BASE_REF" "$1")" = "$(blob_at "$PR_BRANCH" "$1")" ] \
+        && [ "$(blob_at "$2" "$1")" = "$(blob_at "$ORIG_BRANCH" "$1")" ]
 }
 
 TOUCHED_SET="$(for HASH in "${INCLUDED_HASHES[@]}"; do git diff-tree --no-commit-id --name-only -r "$HASH"; done | grep -v -E "$FORBIDDEN_REGEX" | sort -u || true)"
@@ -403,12 +428,14 @@ while IFS= read -r f; do
     if git diff --quiet "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
         continue
     fi
-    if mode_or_binary_differs "$f"; then
+    PARENT="$(first_replayed_parent "$f")"
+    if [ -z "$PARENT" ] || mode_or_binary_differs "$f" "$PARENT"; then
         DIFFERING+="  $f"$'\n'
         continue
     fi
-    PARENT="$(first_replayed_parent "$f")"
-    if [ -n "$PARENT" ] && [ "$(hunk_lines "$BASE_REF" "$PR_BRANCH" "$f")" = "$(hunk_lines "$PARENT" "$ORIG_BRANCH" "$f")" ]; then
+    PR_HUNKS="$(hunk_lines "$BASE_REF" "$PR_BRANCH" "$f")"
+    if [ "$PR_HUNKS" = "$(hunk_lines "$PARENT" "$ORIG_BRANCH" "$f")" ] \
+        && { [ -n "$PR_HUNKS" ] || no_content_change "$f" "$PARENT"; }; then
         BENIGN+="  $f"$'\n'
     else
         DIFFERING+="  $f"$'\n'
