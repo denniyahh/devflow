@@ -985,13 +985,19 @@ impl ScoredEntry {
 
     /// A `blocking-human` `entry`, never sent to Jev (D-08).
     pub fn skipped(entry: &CorpusEntry) -> Self {
-        Self::unscored(entry, Vec::new(), None)
+        Self {
+            sent: false,
+            ..Self::unscored(entry, Vec::new(), None)
+        }
     }
 
     /// An `entry` that is not [`crate::auto_answer::sendable`], never sent to
     /// Jev (D-02).
     pub fn not_sendable(entry: &CorpusEntry) -> Self {
-        Self::unscored(entry, Vec::new(), None)
+        Self {
+            sent: false,
+            ..Self::unscored(entry, Vec::new(), None)
+        }
     }
 
     fn unscored(entry: &CorpusEntry, precedent_ids: Vec<String>, error: Option<String>) -> Self {
@@ -1317,7 +1323,7 @@ pub struct MeasurementReport {
     pub projects: Vec<ProjectCounts>,
     /// Entries answered in the operator's own words (D-11).
     pub free_text: usize,
-    /// Requests sent: every entry but `blocking-human` ones.
+    /// Requests sent: every entry but `blocking-human` and not-sendable ones.
     pub requests: usize,
     /// Failed requests by reason.
     pub errors: BTreeMap<String, usize>,
@@ -1341,7 +1347,7 @@ impl MeasurementReport {
     pub fn new(model: &str, projects: Vec<ProjectCounts>, scores: &[ScoredEntry]) -> Self {
         let sent: Vec<&ScoredEntry> = scores
             .iter()
-            .filter(|entry| entry.kind != QuestionKind::BlockingHuman)
+            .filter(|entry| entry.kind != QuestionKind::BlockingHuman && entry.sent)
             .collect();
         let mut errors = BTreeMap::new();
         for reason in sent.iter().filter_map(|entry| entry.error.as_deref()) {
