@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-12-PLAN.md
-last_updated: "2026-12-07T14:33:23.789Z"
+stopped_at: Completed 54.6-13-PLAN.md
+last_updated: "2026-12-07T14:37:31.425Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: eaae26e565f0977543f3d2e29878e6d580e641ff
+state_head: d0d58640db7e484d76060da55326904a2dc42f3e
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 188
+  completed_plans: 189
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 7 of 18
+Plan: 8 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1223,6 +1223,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-10: pipe-holder fixtures publish their status by write-then-rename and the probe tests refuse an empty status as well as 0 (#445, D-05a)
 - [Phase 54.6]: 54.6-11: run_logged reads PIPESTATUS in the || branch and fails a step whose log cannot be written; fix be58997 is cherry-pickable alone (D-19)
 - [Phase 54.6]: 54.6-12: cut fidelity judges a differing path benign when the PR's changed lines equal the phase's, counted from the first replayed commit's parent; mode/binary differences always warn
+- [Phase 54.6]: 54.6-13: the build dirty flag reads tracked files only (git status --porcelain --untracked-files=no, D-10), matching staleness.rs porcelain_tracked_path; git failure still yields false
 
 ## Roadmap Evolution
 
@@ -1520,11 +1521,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P10 | 3min | 2 tasks | 1 files |
 | Phase 54.6 P11 | 12 min | 2 tasks | 2 files |
 | Phase 54.6 P12 | 4min | 2 tasks | 2 files |
+| Phase 54.6 P13 | 2min | 2 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-07T14:33:19.476Z
-**Stopped at:** Completed 54.6-12-PLAN.md
+**Last session:** 2026-12-07T14:37:27.322Z
+**Stopped at:** Completed 54.6-13-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
