@@ -381,6 +381,11 @@ treated the same way, since it may be the approval in force: no approved
 calibration is applied, the keys `devflow.toml` does not set send every
 question to you, and `status` shows `history unreadable (<n> unreadable
 line(s) in .devflow/calibration.jsonl)` until the line is repaired or removed.
+It stops proposals as well as approvals: no proposal is written over it, and
+the ask server prints `could not record a calibration proposal (the
+calibration history is damaged (<n> unreadable line(s) in
+.devflow/calibration.jsonl); nothing was written. ...)`; fix or remove the
+named line and the next label writes the proposal.
 
 **In `status`.** With auto-answer on, `status` prints `auto-answer
 thresholds: option from <source>, pre-check from <source>`, where the source is
