@@ -531,9 +531,10 @@ fn negotiate(requested: &str) -> &'static str {
 fn ask_tool_definition() -> Value {
     json!({
         "name": ASK_TOOL,
-        "description": "Ask the operator a question and wait for their answer. The call \
-            returns the option the operator chose, or a `pending` result naming a question_id \
-            to call again with while the question stays open.",
+        "description": "Ask the operator a question and wait for the answer. The call \
+            returns the chosen option and says who chose it (the operator, a standing answer, \
+            or Jev's auto-answer), or a `pending` result naming a question_id to call again \
+            with while the question stays open.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1812,6 +1813,16 @@ fn unix_now() -> String {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn the_tool_description_never_calls_every_answer_the_operators() {
+        let description = ask_tool_definition()["description"]
+            .as_str()
+            .expect("a string description")
+            .to_string();
+        assert!(!description.contains("the operator chose"), "{description}");
+        assert!(description.contains("Jev's auto-answer"), "{description}");
+    }
 
     #[test]
     fn about_a_tenth_of_draws_fall_below_the_default_rate() {
