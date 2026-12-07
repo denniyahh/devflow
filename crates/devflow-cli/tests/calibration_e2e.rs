@@ -217,7 +217,15 @@ fn answer_a_gated_question_after(seeded: usize) -> AskFixture {
     let reply = answered(&client, CALL_ID);
     assert_eq!(reply["answer"]["option_id"], "a", "{reply}");
     assert_eq!(fake.request_count(), 1, "one Jev request");
+    assert_after_reply_work_done(client);
     fixture
+}
+
+/// Close `client`'s server and wait for it to exit cleanly, so its
+/// after-reply calibration has run before the caller reads its output.
+fn assert_after_reply_work_done(client: AskClient) {
+    let status = client.finish();
+    assert!(status.success(), "the ask server exited {status}");
 }
 
 #[test]
@@ -668,6 +676,7 @@ fn answer_a_blocking_human_question_with(keys: &str) -> AskFixture {
         0,
         "a blocking-human question was scored"
     );
+    assert_after_reply_work_done(client);
     fixture
 }
 
