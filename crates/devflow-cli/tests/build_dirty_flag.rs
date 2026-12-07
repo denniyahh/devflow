@@ -83,3 +83,33 @@ fn a_staged_new_file_marks_the_build_dirty() {
         "a staged new file left the build clean"
     );
 }
+
+#[test]
+fn a_directory_outside_any_git_repository_leaves_the_build_clean() {
+    let outside = TempDir::new().expect("create temp dir");
+    let dir = outside.path();
+    let ceiling = dir.parent().expect("a temp dir has a parent");
+    // `git_stdout`, with git barred from searching above the temp dir, so no
+    // enclosing repository is found wherever TMPDIR is.
+    let run = |args: &[&str]| {
+        let output = devflow_core::test_support::hermetic_command("git", dir)
+            .env("GIT_CEILING_DIRECTORIES", ceiling)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run git {args:?}: {e}"));
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+
+    assert_eq!(
+        run(build_dirty::DIRTY_STATUS_ARGS),
+        None,
+        "precondition: git must not find a repository"
+    );
+    assert!(
+        !build_dirty::dirty_from(run),
+        "a directory outside any git repository marked the build dirty"
+    );
+}
