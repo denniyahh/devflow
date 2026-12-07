@@ -805,10 +805,36 @@ Recast by the operator's category review 2026-12-05.
      on the parent commit.
   2. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.5
-**Plans:** 0 plans
+**Plans:** 18 plans
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.6 to break down)
+**Wave 1**
+- [ ] 54.6-01-PLAN.md — #355 #356: strip a recommendation anywhere on a line, precedents included
+- [ ] 54.6-03-PLAN.md — #382: auto-answer text names Jev, not the operator
+- [ ] 54.6-04-PLAN.md — #425 #427: busy lock and damaged history become printed errors
+- [ ] 54.6-10-PLAN.md — #445: pipe-holder status files published whole
+- [ ] 54.6-11-PLAN.md — #452: close-phase.sh stops reading a failed step as success
+- [ ] 54.6-12-PLAN.md — #430 #453 (case 1): no false fidelity stops from base drift
+- [ ] 54.6-13-PLAN.md — #453 (case 2): untracked files stop marking the binary dirty
+- [ ] 54.6-14-PLAN.md — #350: logs collapse devflow_ask heartbeats
+- [ ] 54.6-16-PLAN.md — #457 #363: commit-msg chains on every path; dispatcher proof
+- [ ] 54.6-17-PLAN.md — #451: source scan refuses fixtures that background a child outside their group
+- [ ] 54.6-18-PLAN.md — #383: SigBlk row samples the leader within a bound
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 54.6-02-PLAN.md — #358: not-sendable questions escalate or are skipped
+- [ ] 54.6-08-PLAN.md — #429 (c, d): two e2e fixtures stop relying on timing
+- [ ] 54.6-15-PLAN.md — #458 #350: logs -f detects a replaced capture
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 54.6-05-PLAN.md — #428 #429 (a): writers judge under the lock; approve overlap synchronised
+- [ ] 54.6-09-PLAN.md — #359: environment-proxy control
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 54.6-06-PLAN.md — #426: torn last line repaired; unreadable lines named
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 54.6-07-PLAN.md — #429 (b, e), #357: re-ask order pinned; broken devflow.toml warns once
 
 ### Phase 54.7: Unattended dead ends (INSERTED)
 
