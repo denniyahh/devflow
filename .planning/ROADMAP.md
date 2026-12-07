@@ -805,7 +805,7 @@ Recast by the operator's category review 2026-12-05.
      on the parent commit.
   2. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.5
-**Plans:** 11/18 plans executed
+**Plans:** 12/18 plans executed
 
 Plans:
 **Wave 1**
@@ -822,7 +822,7 @@ Plans:
 - [x] 54.6-18-PLAN.md — #383: SigBlk row samples the leader within a bound
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 54.6-02-PLAN.md — #358: not-sendable questions escalate or are skipped
+- [x] 54.6-02-PLAN.md — #358: not-sendable questions escalate or are skipped
 - [ ] 54.6-08-PLAN.md — #429 (c, d): two e2e fixtures stop relying on timing
 - [ ] 54.6-15-PLAN.md — #458 #350: logs -f detects a replaced capture
 
@@ -1108,7 +1108,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
-| 54.6. Auto-answer correctness and close-out tooling | 11/18 | In Progress | - |
+| 54.6. Auto-answer correctness and close-out tooling | 12/18 | In Progress | - |
 | 54.7. Unattended dead ends | 0/0 | Not started | - |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
