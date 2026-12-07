@@ -30,6 +30,8 @@
 //! changes when the commit or the dirty flag actually changes, so
 //! always-rerunning this script (a few cheap git calls) does not cause
 //! spurious recompiles of the crate it builds for.
+mod build_dirty;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,9 +51,7 @@ fn main() {
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
 
     let commit = run_git(&manifest_dir, &["rev-parse", "HEAD"]);
-    let dirty = run_git(&manifest_dir, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let dirty = build_dirty::dirty_from(|args| run_git(&manifest_dir, args));
 
     // D-20: MUST degrade gracefully when git metadata is unavailable —
     // emit an empty string rather than failing the build. Absence of
