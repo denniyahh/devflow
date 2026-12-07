@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-17-PLAN.md
-last_updated: "2026-12-07T15:01:07.217Z"
+stopped_at: Completed 54.6-18-PLAN.md
+last_updated: "2026-12-07T15:07:21.215Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: 08bd405867f99935e91e6e06057519bbcd34e839
+state_head: e7cd44381073c97af0104d093a6300bbd174872a
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 192
+  completed_plans: 193
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 11 of 18
+Plan: 12 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1228,6 +1228,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-14: WaitEnd::CaptureRestarted carries expect(dead_code) until plan 15 constructs it at a rollover
 - [Phase 54.6]: 54.6-16: commit-msg chains to the global guard on every pass-through path; exempt subjects skip only the local format check (#457)
 - [Phase 54.6]: #451: a shell fixture that backgrounds a child must set .process_group(0) on its builder or carry a background_child allowlist entry naming where the child is grouped; every entry must match a live finding
+- [Phase 54.6]: 54.6-18: SigBlk leader sampled up to 100x20ms until TERM/INT clear; inherited mask read once, must be 0; unreadable status is the row's Err (#383)
 
 ## Roadmap Evolution
 
@@ -1529,11 +1530,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P14 | 9m | 3 tasks | 5 files |
 | Phase 54.6 P16 | 5 min | 3 tasks | 5 files |
 | Phase 54.6 P17 | 10min | 2 tasks | 4 files |
+| Phase 54.6 P18 | 6 min | 2 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-07T15:01:02.107Z
-**Stopped at:** Completed 54.6-17-PLAN.md
+**Last session:** 2026-12-07T15:07:16.669Z
+**Stopped at:** Completed 54.6-18-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
