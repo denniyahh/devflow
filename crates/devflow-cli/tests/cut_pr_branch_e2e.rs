@@ -1096,3 +1096,28 @@ fn a_mode_change_with_an_unreplayed_binary_rewrite_is_reported() {
 
     assert_mismatch(&out, "m.sh");
 }
+
+#[test]
+fn a_textconv_driver_cannot_hide_a_whitespace_difference() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add k", "k.rs", "let x = 1;\n");
+    fixture.write_commit("chore: trailing space in k", "k.rs", "let x = 1; \n");
+    fixture.git(&["config", "diff.trim.textconv", "sed 's/[[:space:]]*$//'"]);
+    // Repository-local attributes, so no committed path joins the cut.
+    std::fs::write(
+        fixture.work().join(".git/info/attributes"),
+        "k.rs diff=trim\n",
+    )
+    .expect("write the attributes");
+    let driven = fixture.git(&["diff", "HEAD~1", "HEAD", "--", "k.rs"]);
+    assert!(
+        !driven
+            .lines()
+            .any(|line| line.starts_with('+') && line.contains("let x = 1;")),
+        "the textconv driver must hide the trailing space: {driven:?}"
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "k.rs");
+}
