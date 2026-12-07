@@ -943,7 +943,10 @@ pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
 /// marker, markup before it), a marker group that opens the text,
 /// emphasis inside a group or after a dash, and the forms of #472 item 12
 /// (emphasis around `I recommend`, a line-start dash, an attached dash, a
-/// dash run, and a `recommendation` group).
+/// dash run, and a `recommendation` group), and the forms of D-01 rule 1 as
+/// the operator decided them on 2026-12-07 (a pronoun verb phrase with a
+/// contraction, modal or adverb, a labelled noun, a possessive
+/// recommendation, and a heading that is only the marker word).
 #[cfg(test)]
 pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("Which layout? Recommended: b", "Which layout?"),
@@ -972,6 +975,20 @@ pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
     ("Use SQLite -- recommended", "Use SQLite"),
     ("[Recommendation] Use SQLite", ""),
     ("(Recommendation) Use SQLite", ""),
+    ("I strongly recommend b", ""),
+    ("I'd recommend b", ""),
+    ("We'll recommend b", ""),
+    ("We would recommend option b", ""),
+    ("I’d recommend b", ""),
+    ("We would strongly recommend b", ""),
+    ("Which layout? I'd recommend b", "Which layout?"),
+    ("Recommended approach: b", ""),
+    ("Which layout? **Recommended option:** b", "Which layout?"),
+    ("My recommendation is b", ""),
+    ("Our recommendation is b", ""),
+    ("Recommend: b", ""),
+    ("## Recommended", ""),
+    ("### **Recommendation**", ""),
 ];
 
 #[cfg(test)]
