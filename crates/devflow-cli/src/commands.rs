@@ -3784,6 +3784,18 @@ fn status_auto_answer_config_to(
     }
 }
 
+/// The devflow.toml reads `status` makes, writing their warning lines to `err`:
+/// the standing answers, read only so an invalid or duplicated rule's warning
+/// reaches the operator's terminal with or without a run (D-10; the ask server
+/// is the only reader that applies them), then the auto-answer config.
+fn status_project_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Option<StatusAutoAnswer> {
+    let _ = config::standing_answers_to(project_root, err);
+    status_auto_answer_config_to(project_root, err)
+}
+
 /// The host `base_url` names; `None` when it does not parse as a URL.
 fn url_host(base_url: &str) -> Option<String> {
     let uri = base_url.parse::<ureq::http::Uri>().ok()?;
@@ -4113,10 +4125,8 @@ fn file_names(dir: &Path) -> Result<Vec<String>, CliError> {
 }
 
 pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
-    // Read the standing answers once, before any phase row, only so an invalid
-    // or duplicated rule's warning reaches the operator's terminal with or
-    // without a run (D-10); the ask server is the only reader that applies them.
-    let _ = config::standing_answers(project_root);
+    // devflow.toml is read for its warnings before any phase row (D-10).
+    let auto_answer = status_project_config_to(project_root, &mut std::io::stderr());
     // D-09: every phase found from its files, each with its liveness row. A phase found
     // only through a free runner lock is history and has no row.
     let rows: Vec<(PhaseId, workflow::Existing, RunStatus)> = status_phases(project_root)?
@@ -4129,7 +4139,6 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
     let mut current_worktree: Option<PathBuf> = None;
     // devflow.toml is read once per call, not per phase; the project-level
     // auto-answer line is printed once, right after `project_root:`.
-    let auto_answer = status_auto_answer_config_to(project_root, &mut std::io::stderr());
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
     let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
     // The calibration lines belong to the project: computed and printed once
@@ -20769,6 +20778,24 @@ mod tests {
         let (line, warnings) = status_line_and_warnings(None);
         assert_eq!(line, None);
         assert_eq!(warnings, "");
+    }
+
+    #[test]
+    fn status_warns_once_for_an_unreadable_devflow_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("devflow.toml")).unwrap();
+        let mut sink = Vec::new();
+        let status = status_project_config_to(dir.path(), &mut sink);
+        let warnings = String::from_utf8(sink).expect("warnings are UTF-8");
+        assert!(
+            matches!(status, Some(StatusAutoAnswer::Unreadable)),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            warnings.matches("devflow.toml could not be read (").count(),
+            1,
+            "status warns once that devflow.toml cannot be read: {warnings:?}"
+        );
     }
 
     #[test]

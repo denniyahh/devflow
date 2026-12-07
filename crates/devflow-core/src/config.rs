@@ -2207,6 +2207,54 @@ recommended = "research"
     }
 
     #[test]
+    fn an_unparsable_devflow_toml_warns_on_the_standing_answers_path() {
+        let (rules, warnings) = rules_for(Some("[auto_answer\nenabled = true\n"));
+        assert!(rules.is_empty(), "{rules:?}");
+        let lines: Vec<&str> = warnings.lines().collect();
+        assert_eq!(lines.len(), 1, "one warning, not silence: {warnings:?}");
+        assert!(
+            lines[0].starts_with("warning: devflow.toml does not parse ("),
+            "{warnings:?}"
+        );
+        assert!(
+            lines[0].ends_with("); no standing answers apply"),
+            "{warnings:?}"
+        );
+    }
+
+    /// The `warning:` lines one [`question_config_to`] read of `dir` writes.
+    fn question_config_warnings(dir: &Path) -> Vec<String> {
+        let mut sink = Vec::new();
+        let config = question_config_to(dir, &mut sink);
+        assert!(config.standing_answers.is_empty(), "{config:?}");
+        written(sink).lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn one_config_read_warns_once_for_an_unreadable_devflow_toml() {
+        let lines = question_config_warnings(project_with_unreadable_config().path());
+        assert_eq!(
+            lines.len(),
+            1,
+            "one read of an unreadable devflow.toml warns once: {lines:?}"
+        );
+        assert!(lines[0].contains("could not be read ("), "{lines:?}");
+    }
+
+    #[test]
+    fn one_config_read_warns_once_for_an_unparsable_devflow_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devflow.toml"), "[auto_answer\n").unwrap();
+        let lines = question_config_warnings(dir.path());
+        assert_eq!(
+            lines.len(),
+            1,
+            "one read of an unparsable devflow.toml warns once: {lines:?}"
+        );
+        assert!(lines[0].contains("does not parse ("), "{lines:?}");
+    }
+
+    #[test]
     fn a_standing_answer_value_that_is_not_an_array_of_tables_warns() {
         let (rules, warnings) = rules_for(Some("standing_answer = \"x\"\n"));
         assert!(rules.is_empty(), "{rules:?}");
