@@ -309,4 +309,122 @@ mod tests {
             )
         );
     }
+
+    /// The waiting line for call `id`.
+    fn waiting(id: &str) -> String {
+        format!("== devflow_ask {id}: waiting for an answer (its heartbeats are not printed) ==\n")
+    }
+
+    #[test]
+    fn heartbeats_of_two_interleaved_calls_are_matched_by_call_id() {
+        let capture = [
+            heartbeat("toolu_A", 1, Some(30)),
+            heartbeat("toolu_B", 1, Some(30)),
+            heartbeat("toolu_A", 2, Some(60)),
+            heartbeat("toolu_B", 2, Some(60)),
+            heartbeat("toolu_A", 3, Some(90)),
+            result("toolu_B"),
+            result("toolu_A"),
+        ]
+        .concat();
+        let (out, notes) = feed_all(&[capture.as_bytes()]);
+        assert_eq!(
+            notes,
+            format!(
+                "{}{}{}{}",
+                waiting("toolu_A"),
+                waiting("toolu_B"),
+                "== devflow_ask toolu_B: answered after 60 s (2 heartbeats) ==\n",
+                "== devflow_ask toolu_A: answered after 90 s (3 heartbeats) ==\n",
+            )
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            [result("toolu_B"), result("toolu_A")].concat()
+        );
+    }
+
+    #[test]
+    fn another_tools_progress_line_passes_through_unchanged() {
+        let agent = concat!(
+            r#"{"type":"tool_progress","tool_use_id":"toolu_014DRccQM2fLvWpyVSHze9Ah-heartbeat-0","#,
+            r#""tool_name":"Agent","parent_tool_use_id":"toolu_014DRccQM2fLvWpyVSHze9Ah","#,
+            r#""elapsed_time_seconds":30,"heartbeat":true,"session_id":"uuid-10","uuid":"uuid-1155"}"#,
+            "\n"
+        );
+        let (out, notes) = feed_all(&[agent.as_bytes()]);
+        assert_eq!(out, agent.as_bytes());
+        assert_eq!(notes, "");
+    }
+
+    #[test]
+    fn a_line_that_is_not_json_passes_through_unchanged() {
+        let plain: &[u8] = b"plain text {not json\n";
+        let not_utf8: &[u8] = b"{\"type\":\"tool_progress\",\xff\xfe}\n";
+        let (out, notes) = feed_all(&[plain, not_utf8]);
+        assert_eq!(out, [plain, not_utf8].concat());
+        assert_eq!(notes, "");
+    }
+
+    #[test]
+    fn a_line_split_across_chunks_is_held_until_complete() {
+        let beat = heartbeat("toolu_A", 1, Some(30));
+        let (first, rest) = beat.as_bytes().split_at(20);
+        let (second, third) = rest.split_at(40);
+        let mut collapse = HeartbeatCollapse::default();
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        collapse.feed(first, &mut out, &mut notes).unwrap();
+        collapse.feed(second, &mut out, &mut notes).unwrap();
+        assert!(
+            notes.is_empty(),
+            "waiting line before the heartbeat completed"
+        );
+        collapse.feed(third, &mut out, &mut notes).unwrap();
+        assert_eq!(String::from_utf8(notes).unwrap(), WAITING_A);
+        assert!(out.is_empty(), "heartbeat reached stdout: {out:?}");
+
+        let plain: &[u8] = b"a plain line split in three\n";
+        let mut out = Vec::new();
+        collapse
+            .feed(&plain[..5], &mut out, &mut Vec::new())
+            .unwrap();
+        collapse
+            .feed(&plain[5..12], &mut out, &mut Vec::new())
+            .unwrap();
+        assert!(out.is_empty(), "partial line written: {out:?}");
+        collapse
+            .feed(&plain[12..], &mut out, &mut Vec::new())
+            .unwrap();
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn a_closing_line_without_elapsed_time_gives_the_count_and_the_30_s_interval() {
+        let capture = [
+            heartbeat("toolu_A", 1, None),
+            heartbeat("toolu_A", 2, None),
+            result("toolu_A"),
+        ]
+        .concat();
+        let (_, notes) = feed_all(&[capture.as_bytes()]);
+        assert_eq!(
+            notes,
+            format!(
+                "{WAITING_A}== devflow_ask toolu_A: answered after 2 heartbeats, one every 30 s ==\n"
+            )
+        );
+    }
+
+    #[test]
+    fn feeding_never_closes_an_open_wait() {
+        let capture = [
+            "before the question\n".to_string(),
+            heartbeat("toolu_A", 1, Some(30)),
+            heartbeat("toolu_A", 2, Some(60)),
+        ]
+        .concat();
+        let (out, notes) = feed_all(&[capture.as_bytes()]);
+        assert_eq!(notes, WAITING_A);
+        assert_eq!(out, b"before the question\n");
+    }
 }
