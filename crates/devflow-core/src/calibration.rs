@@ -1500,7 +1500,11 @@ mod tests {
             )
         });
         writer.join().unwrap();
-        assert_eq!(result.unwrap(), None);
+        let error = result.expect_err("a busy calibration lock must be an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let text = error.to_string();
+        assert!(text.contains(".devflow/.calibration.lock"), "{text}");
+        assert!(text.contains("was not written"), "{text}");
         assert!(!calibration_path(&root).exists());
 
         drop(lock);
