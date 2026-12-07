@@ -794,8 +794,10 @@ Highest-priority defects: they give silently wrong answers in live runs and no w
 Recast by the operator's category review 2026-12-05.
 **Requirements**: GitHub issues, in priority order —
 - Auto-answer and triage text: #355, #356, #382, #358, #426, #357, #425, #428 (with #427, same root); test gaps #429, #359
-- Close-out tooling: #360, #430, #363, #294
-- Also: #350 (`devflow logs` flooded by heartbeat lines)
+- Close-out tooling: #452 (`close-phase.sh` reads a failed step as success), #360, #430, #363, #294, #453
+- Also: #350 (`devflow logs` flooded by heartbeat lines); #451 (test fixtures that start a background child without
+  its own process group, retro 54.5); #457 (`scripts/hooks/commit-msg` does not chain to the global agent guard); #383 (supervisor
+  SigBlk race, recurred on the 54.5 workspace push)
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
