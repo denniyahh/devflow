@@ -1028,3 +1028,56 @@ fn phase_work_from_before_the_fork_is_not_reported() {
 
     assert_benign(&out, "g.rs");
 }
+
+#[test]
+fn a_dropped_phase_hunk_on_a_drifted_path_is_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: h", "h.rs", &numbered(15, &[]));
+    fixture.branch_from(PHASE_BRANCH, "develop");
+    fixture.write_commit(
+        "feat(52.1): head of h",
+        "h.rs",
+        &numbered(15, &[(1, "phase 1")]),
+    );
+    fixture.write_commit(
+        "chore: middle of h",
+        "h.rs",
+        &numbered(15, &[(1, "phase 1"), (7, "unscoped 7")]),
+    );
+    fixture.advance_develop(
+        "fix: tail of h",
+        "h.rs",
+        &numbered(15, &[(13, "develop 13")]),
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "h.rs");
+}
+
+#[test]
+fn a_whitespace_only_difference_in_a_replayed_hunk_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add k", "k.rs", "let x = 1;\n");
+    fixture.write_commit("chore: trailing space in k", "k.rs", "let x = 1; \n");
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "k.rs");
+}
+
+#[test]
+fn a_mode_only_difference_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add m", "m.sh", "echo m\n");
+    // The bit is set on disk too, so the working tree stays clean for the cut.
+    let script = fixture.work().join("m.sh");
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make m.sh executable");
+    fixture.git(&["update-index", "--chmod=+x", "m.sh"]);
+    fixture.git(&["commit", "-q", "-m", "chore: make m executable"]);
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "m.sh");
+}
