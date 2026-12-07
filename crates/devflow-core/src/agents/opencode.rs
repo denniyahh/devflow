@@ -831,6 +831,28 @@ mod tests {
         );
     }
 
+    /// health() and capabilities() each run the stub, so the second call
+    /// starts with the first call's status file already in place. The stub
+    /// must still wait for its own child's status, not exit on the old one.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_setpgid_fixture_waits_for_its_own_status_on_a_second_call() {
+        let stub_dir = stub_parent_exits_after_attempting_setpgid(0);
+        let status_path = stub_dir.path().join("opencode.setpgid-status");
+        std::fs::write(&status_path, "stale\n").expect("write the first call's status");
+        let exit = std::process::Command::new(stub_dir.path().join("opencode"))
+            .env("PATH", stub_dir.path())
+            .status()
+            .expect("run the setpgid stub");
+        assert!(exit.success(), "the stub exits 0: {exit:?}");
+        let status = std::fs::read_to_string(&status_path).expect("read status file");
+        assert_eq!(
+            status.trim(),
+            "0",
+            "the stub exited before its own child published: read {status:?}"
+        );
+    }
+
     #[test]
     fn the_status_check_refuses_zero_and_accepts_a_signal_status() {
         assert!(child_status_checked("0\n").is_err());
