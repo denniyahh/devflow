@@ -12,7 +12,11 @@ use common::ask_client::{AskClient, AskFixture, AskOverrides};
 use devflow_core::stage::Stage;
 use devflow_core::test_support::{FakeJev, FakeReply, jev_answer};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// The id of the `devflow_ask` call in these tests.
 const CALL_ID: u64 = 3;
@@ -292,7 +296,7 @@ const NO_REPLY_WATCH: Duration = Duration::from_secs(2);
 
 /// The `standing_answer_skipped` events, waiting until `count` are logged.
 fn wait_for_skips(fixture: &AskFixture, count: usize) -> Vec<Value> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     loop {
         let skips = fixture.events_named("standing_answer_skipped");
         if skips.len() >= count || started.elapsed() >= REPLY_WAIT {
@@ -658,21 +662,61 @@ fn the_operator_overrides_a_rule_answer_from_the_ledger() {
 const FIFO_READER_DRAIN: Duration = Duration::from_millis(250);
 
 /// The writer serving a FIFO made by [`serve_two_files`].
-struct FifoServer;
+/// Dropping it stops and joins the writer, so no thread outlives the test.
+struct FifoServer {
+    served: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    path: PathBuf,
+    writer: Option<JoinHandle<()>>,
+}
 
 impl FifoServer {
     /// How many readers the writer has served.
     fn served(&self) -> usize {
-        0
+        self.served.load(Ordering::SeqCst)
     }
 }
 
+/// How long dropping a [`FifoServer`] may take to stop its writer.
+const FIFO_WRITER_STOP_BOUND: Duration = Duration::from_secs(2);
+
+/// How often a dropping [`FifoServer`] opens the FIFO's read end to wake a
+/// writer blocked in `open`.
+const FIFO_WAKE_INTERVAL: Duration = Duration::from_millis(10);
+
 impl Drop for FifoServer {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        // A writer in its drain sleep blocks in `open` only afterwards, so
+        // keep waking it until it has returned.
+        while !writer.is_finished() {
+            assert!(
+                started.elapsed() < FIFO_WRITER_STOP_BOUND,
+                "the FIFO writer for {} did not stop within {FIFO_WRITER_STOP_BOUND:?}",
+                self.path.display()
+            );
+            // Opening the read end without blocking releases a writer blocked
+            // in `open`; it then sees `stop` and returns without writing.
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.path),
+            );
+            std::thread::sleep(FIFO_WAKE_INTERVAL);
+        }
+        writer.join().expect("the FIFO writer did not panic");
+    }
 }
 
 /// Make `path` a FIFO whose first opener reads `first` and every later
-/// opener reads `later`, served by a detached writer thread.
+/// opener reads `later`, served by a writer thread the returned guard counts
+/// and stops.
 fn serve_two_files(path: &std::path::Path, first: String, later: String) -> FifoServer {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -681,25 +725,34 @@ fn serve_two_files(path: &std::path::Path, first: String, later: String) -> Fifo
     // call, and mkfifo reads nothing else.
     let status = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
     assert_eq!(status, 0, "mkfifo {}", path.display());
-    let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        let mut text = first;
-        // Opening for writing blocks until a reader opens the FIFO; an open
-        // that fails means the fixture is gone.
-        while let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&path) {
-            if writer.write_all(text.as_bytes()).is_err() {
-                return;
+    let served = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (path, served, stop) = (path.to_path_buf(), Arc::clone(&served), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut text = first;
+            // Opening for writing blocks until a reader opens the FIFO; an
+            // open that fails means the fixture is gone.
+            while let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&path) {
+                if stop.load(Ordering::SeqCst) || writer.write_all(text.as_bytes()).is_err() {
+                    return;
+                }
+                // Counted before the close, so a reader that has reached end
+                // of file always sees its own read counted.
+                served.fetch_add(1, Ordering::SeqCst);
+                drop(writer);
+                text.clone_from(&later);
+                std::thread::sleep(FIFO_READER_DRAIN);
             }
-            drop(writer);
-            text.clone_from(&later);
-            std::thread::sleep(FIFO_READER_DRAIN);
-        }
-    });
-    FifoServer
+        })
+    };
+    FifoServer {
+        served,
+        stop,
+        path: path.to_path_buf(),
+        writer: Some(writer),
+    }
 }
-
-/// How long dropping a [`FifoServer`] may take to stop its writer.
-const FIFO_WRITER_STOP_BOUND: Duration = Duration::from_secs(2);
 
 #[test]
 fn a_fifo_served_twice_counts_two_readers() {
@@ -714,7 +767,7 @@ fn a_fifo_served_twice_counts_two_readers() {
     );
     assert_eq!(fifo.served(), 2);
 
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     drop(fifo);
     assert!(
         started.elapsed() < FIFO_WRITER_STOP_BOUND,
@@ -733,7 +786,7 @@ fn a_fifo_read_once_counts_one_reader() {
     assert_eq!(fifo.served(), 1);
 
     // The writer is now waiting for a second reader that never comes.
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     drop(fifo);
     assert!(
         started.elapsed() < FIFO_WRITER_STOP_BOUND,
