@@ -1127,7 +1127,8 @@ pub fn prepare_proposal(
 /// proposal for its model with the same `last_label` (R1-C5), or it now
 /// sits past the move cap of the thresholds in force (R3-C2). `Ok(true)`
 /// when it was appended. A lock still busy after [`CALIBRATION_LOCK_WAIT`]
-/// appends nothing and returns `Ok(false)`; the next label retries it (WR-02).
+/// appends nothing and returns an error of kind `WouldBlock` for the caller
+/// to print; the next label retries it (WR-02, #425).
 pub(crate) fn commit_proposal_with(
     project_root: &Path,
     proposal: &Proposal,
@@ -1161,8 +1162,14 @@ pub(crate) fn commit_proposal_with(
         Ok(true)
     })?;
     committed.unwrap_or_else(|| {
-        tracing::warn!("calibration lock busy; the next label retries it");
-        Ok(false)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!(
+                "the calibration lock .devflow/.calibration.lock stayed busy for {} s; the \
+                 proposal was not written",
+                CALIBRATION_LOCK_WAIT.as_secs()
+            ),
+        ))
     })
 }
 
