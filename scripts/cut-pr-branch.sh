@@ -155,13 +155,18 @@ FORBIDDEN_REGEX="^($(printf '%s\n' "${FORBIDDEN_PATHS[@]%/}" | sed 's/[][\.*^$()
 # line: every path outside FORBIDDEN_REGEX. A commit that touches only
 # forbidden paths prints nothing. When git cannot list the commit's files it
 # fails and names the commit, so the commit is never read as forbidden-only.
+# The list is read with core.quotePath=false so a non-ASCII name is judged as
+# it is (#473). A name git still quotes there (a backslash, a double quote, a
+# control character) fails safe: it reads as a code path, so the commit is
+# listed as skipped or replayed, and the replay's NUL-delimited removal judges
+# the real name.
 # Call it only as a standalone assignment, X="$(non_forbidden_paths "$sha")":
 # `if`, `[ ... ]` and `local X="$(...)"` each discard its status.
 non_forbidden_paths() {
     local touched
     local status=0
     local path
-    touched="$(git diff-tree --no-commit-id --name-only -r "$1")" || status=$?
+    touched="$(git -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$1")" || status=$?
     if [ "$status" -ne 0 ]; then
         echo "error: cannot list the files commit $1 touches (git diff-tree exited $status)" >&2
         return 1
@@ -295,7 +300,9 @@ for HASH in "${COMMIT_LIST[@]}"; do
     fi
 
     # Check for unmerged files left behind
-    UNMERGED=$(git diff --name-only --diff-filter=U || true)
+    # Read with core.quotePath=false (#473); a name still quoted there stays
+    # in REMAINING_UNMERGED and stops the cut as an unresolved conflict.
+    UNMERGED=$(git -c core.quotePath=false diff --name-only --diff-filter=U || true)
     if [ -n "$UNMERGED" ]; then
         # Check if unmerged files are only forbidden paths
         FORBIDDEN_UNMERGED=$(echo "$UNMERGED" | grep -E "$FORBIDDEN_REGEX" || true)
@@ -304,7 +311,7 @@ for HASH in "${COMMIT_LIST[@]}"; do
                 git rm -f "$f" >/dev/null 2>&1 || true
             done
         fi
-        REMAINING_UNMERGED=$(git diff --name-only --diff-filter=U || true)
+        REMAINING_UNMERGED=$(git -c core.quotePath=false diff --name-only --diff-filter=U || true)
         if [ -n "$REMAINING_UNMERGED" ]; then
             echo "error: unresolved code conflict in commit $HASH on:" >&2
             # shellcheck disable=SC2001 # sed indents every line of the list.
