@@ -314,10 +314,17 @@ allowed pair. The cap is checked again under the calibration lock when a
 proposal is written and when one is approved, against the thresholds in force
 at that moment, so a proposal measured before another approval is not
 written, or not approved, when it would loosen more than 0.05 from the new
-values. When the thresholds in force cannot be resolved again under the lock
-(`devflow.toml` unreadable or with an `[auto_answer]` error, another model,
-or an unreadable calibration source), no proposal is written and no approval
-is recorded; the next label retries a proposal. A proposal that cannot take
+values. The `devflow.toml` pins are checked again there too: a proposal
+measured with other `threshold` or `pre_check_threshold` keys than those read
+under the lock is not written. When the thresholds in force cannot be
+resolved again under the lock (`devflow.toml` unreadable or with an
+`[auto_answer]` error, another model, or an unreadable calibration source),
+no proposal is written and no approval is recorded, and the refusal names
+the warning of that read (for example `devflow.toml does not parse (...)`).
+A proposal refused under the lock (changed pins, the cap after an approval,
+thresholds that cannot be resolved) prints its reason as `could not record a
+calibration proposal (...)` and writes nothing; the next label tries again.
+A proposal that cannot take
 the calibration lock (`.devflow/.calibration.lock`) within 5 s is not
 written either: the ask server prints `could not record a calibration
 proposal (...)` naming the busy lock, and the next label retries it.
