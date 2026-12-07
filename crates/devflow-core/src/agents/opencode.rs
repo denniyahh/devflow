@@ -780,12 +780,15 @@ mod tests {
     /// The Python child records whether `setpgid(0, 0)` succeeded, then would
     /// retain the inherited pipes after the shell parent exits. Unlike
     /// `setsid`, this proves the second syscall denied by the guard.
+    /// health() and capabilities() each run the stub, so each call removes
+    /// the previous call's status first and its wait loop waits for its own
+    /// child.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn stub_parent_exits_after_attempting_setpgid(sleep_secs: u64) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("create stub dir");
         let stub = dir.path().join("opencode");
         let escape = dir.path().join("opencode.setpgid.py");
-        let script = "#!/bin/sh\npython3 \"$0.setpgid.py\" \"$0.setpgid-status\" &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwhile [ ! -e \"$0.setpgid-status\" ]; do :; done\nexit 0\n";
+        let script = "#!/bin/sh\nrm -f \"$0.setpgid-status\"\npython3 \"$0.setpgid.py\" \"$0.setpgid-status\" &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwhile [ ! -e \"$0.setpgid-status\" ]; do :; done\nexit 0\n";
         let python = format!(
             "import os, sys, time\nstatus = sys.argv[1]\ndef publish(value):\n    with open(status + '.tmp', 'w', encoding='utf-8') as staged:\n        staged.write(value)\n    os.replace(status + '.tmp', status)\ntry:\n    os.setpgid(0, 0)\nexcept OSError as error:\n    publish(str(error.errno))\n    raise\npublish('0')\ntime.sleep({sleep_secs})\n"
         );
@@ -793,6 +796,8 @@ mod tests {
         std::fs::write(&escape, python).expect("write setpgid escape helper");
         std::os::unix::fs::symlink("/usr/bin/python3", dir.path().join("python3"))
             .expect("link the required Python utility into the isolated PATH");
+        std::os::unix::fs::symlink("/usr/bin/rm", dir.path().join("rm"))
+            .expect("link the required rm utility into the isolated PATH");
         dir
     }
 
