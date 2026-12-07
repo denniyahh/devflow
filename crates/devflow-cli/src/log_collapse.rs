@@ -57,7 +57,8 @@ impl HeartbeatCollapse {
     }
 
     /// Write the held partial line as it is, close every open wait in first-seen
-    /// order with `end`, and reset.
+    /// order with `end`, and reset. The filter is reset before anything is
+    /// written, so it is reset even when a write fails.
     ///
     /// # Errors
     /// A write to `out` or `notes` failed.
@@ -67,8 +68,10 @@ impl HeartbeatCollapse {
         out: &mut impl Write,
         notes: &mut impl Write,
     ) -> std::io::Result<()> {
-        out.write_all(&std::mem::take(&mut self.fragment))?;
-        for wait in std::mem::take(&mut self.waits) {
+        let fragment = std::mem::take(&mut self.fragment);
+        let waits = std::mem::take(&mut self.waits);
+        out.write_all(&fragment)?;
+        for wait in waits {
             close(&wait, &end, notes)?;
         }
         Ok(())
