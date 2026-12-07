@@ -2593,9 +2593,16 @@ mod tests {
         assert_eq!(p2.proposed(), thresholds(0.40, 0.99), "{p2:?}");
 
         approve(&root, FIRST_ID);
-        assert!(!commit_proposal(&root, &p2).unwrap(), "P2 was written");
+        let refusal = commit_proposal(&root, &p2)
+            .expect_err("P2 was written past the cap")
+            .to_string();
+        assert!(refusal.contains("by more than 0.05"), "{refusal}");
+        assert!(refusal.contains("nothing was written"), "{refusal}");
         assert!(!holds_proposal(&root, &p2.proposal_id));
-        assert_eq!(record_if_due(&root, &resolve(&root)).unwrap(), None);
+        let refusal = record_if_due(&root, &resolve(&root))
+            .expect_err("record_if_due wrote a proposal past the cap")
+            .to_string();
+        assert!(refusal.contains("by more than 0.05"), "{refusal}");
         assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
 
         let (_control_dir, control) = a_project_with_pending_p1();
@@ -2604,6 +2611,49 @@ mod tests {
             .unwrap();
         assert!(commit_proposal(&control, &p2).unwrap(), "P2 was refused");
         assert!(holds_proposal(&control, &p2.proposal_id));
+    }
+
+    /// A `devflow.toml` pin added after a proposal was measured refuses the
+    /// write under the lock, and the refusal says so (#428).
+    #[test]
+    fn a_pin_added_before_the_writer_takes_the_lock_refuses_the_proposal() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        write_toml(&root, "[auto_answer]\nenabled = true\nthreshold = 0.95\n");
+        let refusal = commit_proposal(&root, &proposal)
+            .expect_err("a proposal measured without the pin was written")
+            .to_string();
+        assert!(
+            refusal.contains("the devflow.toml thresholds changed"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("nothing was written"), "{refusal}");
+        assert!(!calibration_path(&root).exists(), "a history was written");
+    }
+
+    /// With the pins as they were when the proposal was measured, the write
+    /// goes ahead.
+    #[test]
+    fn a_proposal_whose_pins_are_unchanged_is_appended() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        assert!(commit_proposal(&root, &proposal).unwrap(), "refused");
+        let lines = history_lines(&root);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["proposal_id"], proposal.proposal_id.as_str());
+    }
+
+    /// A refusal caused by the read under the lock names that read's own
+    /// warning, not the bare skip reason of the default config it fell back
+    /// to (#428).
+    #[test]
+    fn a_refusal_names_the_locked_reads_parse_error() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        write_toml(&root, "[auto_answer\n");
+        let refusal = commit_proposal(&root, &proposal)
+            .expect_err("a proposal was written over an unparsable devflow.toml")
+            .to_string();
+        assert!(refusal.contains("devflow.toml does not parse"), "{refusal}");
+        assert!(!refusal.contains("lock (auto-answer is off"), "{refusal}");
+        assert!(!calibration_path(&root).exists(), "a history was written");
     }
 
     /// A project with 20 agreeing labels under an enabled `[auto_answer]`
