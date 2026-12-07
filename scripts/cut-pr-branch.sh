@@ -280,8 +280,16 @@ for HASH in "${COMMIT_LIST[@]}"; do
     # Remove forbidden paths from the index by the same prefix rule the audit
     # below uses. (A pathspec list is not a prefix match, and one pathspec that
     # matched nothing once made git rm remove none of them, leaking
-    # mixed-commit .planning files.)
-    mapfile -t STAGED_FORBIDDEN < <(git diff --cached --name-only | grep -E "$FORBIDDEN_REGEX" || true)
+    # mixed-commit .planning files.) Names are read NUL-delimited: a plain list
+    # quotes non-ASCII and special names, and a quoted name never matches the
+    # prefix rule (#473).
+    STAGED_FORBIDDEN=()
+    mapfile -d '' -t STAGED_NAMES < <(git diff --cached --name-only -z)
+    for path in ${STAGED_NAMES[@]+"${STAGED_NAMES[@]}"}; do
+        if [[ $path =~ $FORBIDDEN_REGEX ]]; then
+            STAGED_FORBIDDEN+=("$path")
+        fi
+    done
     if [ "${#STAGED_FORBIDDEN[@]}" -gt 0 ]; then
         git rm -rf --ignore-unmatch -- "${STAGED_FORBIDDEN[@]}" >/dev/null 2>&1 || true
     fi
@@ -330,10 +338,19 @@ if [ "$INCLUDED_COUNT" -eq 0 ]; then
 fi
 
 echo "==> Verifying zero forbidden files on $PR_BRANCH (pre-push policy audit)..."
-LEAKED="$(git log --name-only --format='' "$BASE_REF..$PR_BRANCH" | grep -E "$FORBIDDEN_REGEX" || true)"
-if [ -n "$LEAKED" ]; then
+# Names are read NUL-delimited and matched raw, like the removal above (#473).
+LEAKED=()
+while IFS= read -r LEAK_COMMIT; do
+    mapfile -d '' -t LEAK_NAMES < <(git diff-tree -z -r --no-commit-id --name-only "$LEAK_COMMIT")
+    for path in ${LEAK_NAMES[@]+"${LEAK_NAMES[@]}"}; do
+        if [[ $path =~ $FORBIDDEN_REGEX ]]; then
+            LEAKED+=("$path")
+        fi
+    done
+done < <(git rev-list "$BASE_REF..$PR_BRANCH")
+if [ "${#LEAKED[@]}" -gt 0 ]; then
     echo "error: forbidden files detected on clean PR branch '$PR_BRANCH':" >&2
-    echo "$LEAKED" | head -10 | sed 's/^/  /' >&2
+    printf '%s\n' "${LEAKED[@]}" | head -10 | sed 's/^/  /' >&2
     git checkout "$ORIG_BRANCH" --quiet
     exit 1
 fi
