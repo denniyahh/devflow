@@ -241,8 +241,17 @@ fn planted_999_47_fixture(grouped: bool) -> String {
 
 /// A `sh -c <script>` builder with no `.process_group(0)`.
 fn planted_shell_script(script: &str) -> String {
+    planted_builder_of("sh", script)
+}
+
+/// A `<shell> -c <script>` builder with no `.process_group(0)`, its head on
+/// line 1.
+fn planted_builder_of(shell: &str, script: &str) -> String {
     [
-        concat!("    let mut command = ", "Command::", "new(\"sh\");").to_owned(),
+        format!(
+            concat!("    let mut command = ", "Command::", "new(\"{}\");"),
+            shell
+        ),
         format!("    command.arg(\"-c\").arg(\"{script}\");"),
     ]
     .join("\n")
@@ -275,6 +284,41 @@ fn a_redirect_ampersand_is_not_a_background() {
     let script = "echo x >/dev/null 2>&1; cat <&0 &>/dev/null";
     let findings = background_child_findings(&planted_shell_script(script));
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_builder_of_an_absolute_shell_path_is_reported() {
+    for shell in ["/bin/bash", "/usr/bin/sh", "/usr/bin/bash"] {
+        let findings = background_child_findings(&planted_builder_of(shell, "sleep 30 &"));
+        assert_eq!(
+            findings,
+            vec![(1, "sleep 30 &".to_owned())],
+            "a builder of {shell} that backgrounds a child must be reported"
+        );
+    }
+}
+
+#[test]
+fn comment_lines_do_not_use_up_the_chain_window() {
+    let mut lines = vec![
+        concat!(
+            "    let mut command = std::process::",
+            "Command::",
+            "new(\"sh\")"
+        )
+        .to_owned(),
+    ];
+    lines.extend((0..CHAIN_WINDOW_LINES).map(|_| "        // comment".to_owned()));
+    lines.extend([
+        "        .arg(\"-c\")".to_owned(),
+        "        .arg(\"sleep 30 &\");".to_owned(),
+    ]);
+    let findings = background_child_findings(&lines.join("\n"));
+    assert_eq!(
+        findings,
+        vec![(1, "sleep 30 &".to_owned())],
+        "comment lines must not push the script out of the builder's window"
+    );
 }
 
 #[test]
