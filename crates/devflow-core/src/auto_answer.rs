@@ -504,9 +504,10 @@ fn has_content(text: &str) -> bool {
 /// matched ignoring ASCII case: the whole word `recommended` or
 /// `recommendation` followed, after optional emphasis and spaces, by `:`; a
 /// `(` or `[` group whose first word, after optional spaces and emphasis
-/// (`*`, `_`), is `recommended` ([`group_opens_with_marker`]); a
-/// whitespace-dash `recommended` tail, emphasis allowed before the word
-/// ([`marker_dash`]); and the whole words `I recommend` / `We recommend`.
+/// (`*`, `_`), is `recommended` or `recommendation`
+/// ([`group_opens_with_marker`]); a dash run introducing either word
+/// ([`marker_dash`]); and the whole word `recommend` after `I` or `We`,
+/// emphasis allowed around either word ([`pronoun_marker`]).
 fn recommendation_start(line: &str) -> Option<usize> {
     let lower = line.to_ascii_lowercase();
     let words = lower
@@ -525,25 +526,40 @@ fn recommendation_start(line: &str) -> Option<usize> {
 }
 
 /// Whether the first word of `text`, after optional spaces and Markdown
-/// emphasis (`*`, `_`), is `recommended`, in any case. Jev-only: the public
-/// [`strip_recommended_marker`] keeps [`starts_with_recommended`] (D-01a).
+/// emphasis (`*`, `_`), is `recommended` or `recommendation`, in any case.
+/// Jev-only: the public [`strip_recommended_marker`] keeps
+/// [`starts_with_recommended`] (D-01a).
 fn group_opens_with_marker(text: &str) -> bool {
     text.trim_start()
         .trim_start_matches(['*', '_'])
         .split(|ch: char| !ch.is_alphanumeric())
         .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("recommended"))
+        .is_some_and(|word| {
+            word.eq_ignore_ascii_case("recommended") || word.eq_ignore_ascii_case("recommendation")
+        })
 }
 
-/// Where a `— recommended…` tail (em dash, en dash or hyphen, after
-/// whitespace) starts in `text`, emphasis allowed before the word. Jev-only:
-/// the public path keeps [`trailing_recommended_dash`] (D-01a).
+/// Whether `ch` is a hyphen, an em dash or an en dash.
+fn is_dash(ch: char) -> bool {
+    matches!(ch, '—' | '–' | '-')
+}
+
+/// Where a dash run introducing `recommended` or `recommendation` starts in
+/// `text`, after optional spaces and emphasis. The run introduces when it
+/// opens the text or follows whitespace; an em or en dash also when it
+/// follows another character directly. A hyphen attached to a word
+/// (`well-recommended`) does not. Jev-only: the public path keeps
+/// [`trailing_recommended_dash`] (D-01a).
 fn marker_dash(text: &str) -> Option<usize> {
     text.char_indices().find_map(|(index, ch)| {
-        let dash = matches!(ch, '—' | '–' | '-');
-        let after_space = text[..index].ends_with(char::is_whitespace);
-        (dash && after_space && group_opens_with_marker(&text[index + ch.len_utf8()..]))
-            .then_some(index)
+        let previous = text[..index].chars().next_back();
+        if !is_dash(ch) || previous.is_some_and(is_dash) {
+            return None;
+        }
+        let introduces = previous.is_none_or(|prev| prev.is_whitespace() || ch != '-');
+        let run = &text[index..];
+        let run_end = run.find(|next: char| !is_dash(next)).unwrap_or(run.len());
+        (introduces && group_opens_with_marker(&run[run_end..])).then_some(index)
     })
 }
 
@@ -570,15 +586,18 @@ fn labelled_marker(lower: &str, index: usize) -> Option<usize> {
 }
 
 /// Where `I recommend` or `We recommend` starts, when the whole word
-/// `recommend` at `index` follows the pronoun.
+/// `recommend` at `index` follows the pronoun and at least one whitespace
+/// character. Emphasis (`*`, `_`) may wrap either word (`I **recommend**`,
+/// `**I** recommend`).
 fn pronoun_marker(lower: &str, index: usize) -> Option<usize> {
     let word_end = index + "recommend".len();
     let whole_word = !lower[word_end..].starts_with(char::is_alphanumeric);
-    let before = &lower[..index];
-    let pronoun_end = before.trim_end().len();
-    if !whole_word || pronoun_end == before.len() {
+    let before = lower[..index].trim_end_matches(['*', '_']);
+    let spaced = before.trim_end();
+    if !whole_word || spaced.len() == before.len() {
         return None;
     }
+    let pronoun_end = spaced.trim_end_matches(['*', '_']).len();
     ["i", "we"].iter().find_map(|pronoun| {
         let start = pronoun_end.checked_sub(pronoun.len())?;
         (lower[..pronoun_end].ends_with(pronoun) && word_starts_at(lower, start)).then_some(start)
