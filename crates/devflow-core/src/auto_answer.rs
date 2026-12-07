@@ -503,8 +503,10 @@ fn has_content(text: &str) -> bool {
 /// including the markup and spaces directly before it (D-01). Markers,
 /// matched ignoring ASCII case: the whole word `recommended` or
 /// `recommendation` followed, after optional emphasis and spaces, by `:`; a
-/// `(` or `[` group whose first word is `recommended`; a whitespace-dash
-/// `recommended` tail; and the whole words `I recommend` / `We recommend`.
+/// `(` or `[` group whose first word, after optional spaces and emphasis
+/// (`*`, `_`), is `recommended` ([`group_opens_with_marker`]); a
+/// whitespace-dash `recommended` tail, emphasis allowed before the word
+/// ([`marker_dash`]); and the whole words `I recommend` / `We recommend`.
 fn recommendation_start(line: &str) -> Option<usize> {
     let lower = line.to_ascii_lowercase();
     let words = lower
@@ -515,14 +517,34 @@ fn recommendation_start(line: &str) -> Option<usize> {
     let groups = lower
         .char_indices()
         .filter(|&(index, ch)| {
-            matches!(ch, '(' | '[') && starts_with_recommended(&lower[index + 1..])
+            matches!(ch, '(' | '[') && group_opens_with_marker(&lower[index + 1..])
         })
         .map(|(index, _)| index);
-    let earliest = words
-        .chain(groups)
-        .chain(trailing_recommended_dash(&lower))
-        .min()?;
+    let earliest = words.chain(groups).chain(marker_dash(&lower)).min()?;
     Some(markup_start(line, earliest))
+}
+
+/// Whether the first word of `text`, after optional spaces and Markdown
+/// emphasis (`*`, `_`), is `recommended`, in any case. Jev-only: the public
+/// [`strip_recommended_marker`] keeps [`starts_with_recommended`] (D-01a).
+fn group_opens_with_marker(text: &str) -> bool {
+    text.trim_start()
+        .trim_start_matches(['*', '_'])
+        .split(|ch: char| !ch.is_alphanumeric())
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("recommended"))
+}
+
+/// Where a `— recommended…` tail (em dash, en dash or hyphen, after
+/// whitespace) starts in `text`, emphasis allowed before the word. Jev-only:
+/// the public path keeps [`trailing_recommended_dash`] (D-01a).
+fn marker_dash(text: &str) -> Option<usize> {
+    text.char_indices().find_map(|(index, ch)| {
+        let dash = matches!(ch, '—' | '–' | '-');
+        let after_space = text[..index].ends_with(char::is_whitespace);
+        (dash && after_space && group_opens_with_marker(&text[index + ch.len_utf8()..]))
+            .then_some(index)
+    })
 }
 
 /// Whether a word starts at byte `index` of `text`: the character before it,
@@ -628,11 +650,9 @@ pub fn strip_recommended_marker(text: &str) -> (String, bool) {
     (kept.split_whitespace().collect::<Vec<_>>().join(" "), true)
 }
 
-/// Whether the first word of `text` is `recommended`, in any case, after
-/// optional Markdown emphasis (`*`, `_`).
+/// Whether the first word of `text` is `recommended`, in any case.
 fn starts_with_recommended(text: &str) -> bool {
     text.trim_start()
-        .trim_start_matches(['*', '_'])
         .split(|ch: char| !ch.is_alphanumeric())
         .next()
         .is_some_and(|word| word.eq_ignore_ascii_case("recommended"))
