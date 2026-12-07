@@ -1079,3 +1079,20 @@ fn a_mode_only_difference_is_reported() {
 
     assert_mismatch(&out, "m.sh");
 }
+
+#[test]
+fn a_mode_change_with_an_unreplayed_binary_rewrite_is_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: m", "m.sh", "echo m\n");
+    fixture.branch_from(PHASE_BRANCH, "develop");
+    // The bit is set on disk too, so the working tree stays clean for the cut.
+    devflow_core::test_support::write_executable(&fixture.work().join("m.sh"), "echo m\n");
+    fixture.git(&["update-index", "--chmod=+x", "m.sh"]);
+    fixture.git(&["commit", "-q", "-m", "feat(52.1): make m executable"]);
+    // Overwriting the file keeps its executable bit.
+    fixture.write_commit("chore: rewrite m as binary", "m.sh", "m\0binary\n");
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "m.sh");
+}
