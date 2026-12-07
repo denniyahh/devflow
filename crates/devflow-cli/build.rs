@@ -10,8 +10,14 @@
 //! unavailable (e.g. a `cargo install` from crates.io with no `.git`
 //! present) — absence of provenance is not staleness.
 //!
-//! **Always re-runs (CR-02).** `git status --porcelain` (the whole working
-//! tree) and `SystemTime::now()` are inputs cargo cannot fingerprint by
+//! **Dirty means tracked changes only (D-10, #453).** The flag reads
+//! `git status --porcelain --untracked-files=no` (`build_dirty.rs`): an
+//! edited or staged tracked file marks the build dirty, an untracked one (a
+//! scratch log, an editor file) does not, since no build can contain it. This
+//! matches `staleness.rs`'s `porcelain_tracked_path`, which skips `??` lines.
+//!
+//! **Always re-runs (CR-02).** `git status` (the tracked working tree)
+//! and `SystemTime::now()` are inputs cargo cannot fingerprint by
 //! path — no `rerun-if-changed` path expresses "the working tree changed"
 //! or "time passed". The previous version watched only `HEAD`/`refs`/
 //! `packed-refs`, so editing a tracked source file without moving a ref

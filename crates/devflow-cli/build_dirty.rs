@@ -3,8 +3,9 @@
 //! this file through a `#[path]` module to test the flag in a temp repository
 //! without rebuilding the crate.
 
-/// The `git` arguments whose output decides the dirty flag.
-pub const DIRTY_STATUS_ARGS: &[&str] = &["status", "--porcelain"];
+/// The `git` arguments whose output decides the dirty flag: tracked files
+/// only, since no build can contain an untracked file (D-10, #453).
+pub const DIRTY_STATUS_ARGS: &[&str] = &["status", "--porcelain", "--untracked-files=no"];
 
 /// Whether the working tree is dirty: `run` executes `git` with
 /// [`DIRTY_STATUS_ARGS`] and returns its stdout, or `None` when git could not
