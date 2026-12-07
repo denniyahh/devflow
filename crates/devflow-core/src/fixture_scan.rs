@@ -1,0 +1,214 @@
+//! #451 (D-13): a test fixture whose shell script backgrounds a child
+//! (`sleep 30 &`) must put that shell in its own process group, so the
+//! test's teardown reaches the child. A lost child holds the test's stdio and
+//! nextest's leak check fails the run (#449; f5f5460 grouped the 999.47
+//! fixture in `agent.rs`). A builder whose child is grouped elsewhere is
+//! allowlisted in `doc-check-allowlist.toml` under kind `background_child`
+//! with the reason it is grouped there.
+//!
+//! Only one-line string literals inside the builder's window are read. A
+//! script built by a function or a literal split across lines is out of
+//! reach; nextest's leak check stays the backstop for those.
+
+use crate::doc_check::{
+    allowlisted_tokens, load_allowlist, rust_file_paths, uncommented_lines, workspace_root,
+};
+
+/// Shell names whose `Command` builders are scanned.
+const SHELLS: [&str; 3] = ["sh", "bash", "/bin/sh"];
+/// Source lines after a builder's head that belong to its chain.
+const CHAIN_WINDOW_LINES: usize = 10;
+/// The allowlist kind of a builder whose child is grouped elsewhere.
+const ALLOWLIST_KIND: &str = "background_child";
+/// Built with `concat!` so this file never reads as a builder head itself.
+const BUILDER: &str = concat!("Command::", "new(");
+const OWN_PROCESS_GROUP: &str = ".process_group(0)";
+
+/// `(head line, first backgrounding literal)` for every shell builder whose
+/// window holds a literal with a lone `&` and no `.process_group(0)`.
+fn background_child_findings(source: &str) -> Vec<(usize, String)> {
+    let lines: Vec<(usize, &str)> = uncommented_lines(source).collect();
+    let mut findings = Vec::new();
+    for (position, &(head, head_line)) in lines.iter().enumerate() {
+        if !is_shell_head(head_line) {
+            continue;
+        }
+        let window = chain_window(&lines[position..], head);
+        if window.iter().any(|line| line.contains(OWN_PROCESS_GROUP)) {
+            continue;
+        }
+        let backgrounding = window
+            .iter()
+            .flat_map(|line| string_literals(line))
+            .find(|literal| backgrounds(literal));
+        if let Some(literal) = backgrounding {
+            findings.push((head, literal));
+        }
+    }
+    findings
+}
+
+fn is_shell_head(line: &str) -> bool {
+    line.match_indices(BUILDER).any(|(index, _)| {
+        let rest = &line[index + BUILDER.len()..];
+        SHELLS
+            .iter()
+            .any(|shell| rest.starts_with(&format!("\"{shell}\")")))
+    })
+}
+
+/// The head line plus the uncommented lines up to `CHAIN_WINDOW_LINES` after
+/// it, stopping before the next builder.
+fn chain_window<'a>(lines: &[(usize, &'a str)], head: usize) -> Vec<&'a str> {
+    let mut window = vec![lines[0].1];
+    for &(number, line) in &lines[1..] {
+        if number > head + CHAIN_WINDOW_LINES || line.contains(BUILDER) {
+            break;
+        }
+        window.push(line);
+    }
+    window
+}
+
+/// The one-line string literals of `line`, as written in the source: plain
+/// `"…"` with its escapes kept, raw `r"…"` and `r#"…"#`. Char literals are
+/// skipped so `'"'` opens no string; an unterminated literal ends the line.
+fn string_literals(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut literals = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let next = match chars[index] {
+            '"' => plain_literal(&chars, index),
+            'r' if raw_hashes(&chars, index).is_some() => raw_literal(&chars, index),
+            '\'' => Some((None, char_literal_end(&chars, index))),
+            _ => Some((None, index + 1)),
+        };
+        let Some((literal, end)) = next else {
+            break;
+        };
+        literals.extend(literal);
+        index = end;
+    }
+    literals
+}
+
+type Scanned = Option<(Option<String>, usize)>;
+
+fn plain_literal(chars: &[char], open: usize) -> Scanned {
+    let mut index = open + 1;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 2,
+            '"' => return Some((Some(chars[open + 1..index].iter().collect()), index + 1)),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// The `#` count of a raw literal opening at `index`, when one does.
+fn raw_hashes(chars: &[char], index: usize) -> Option<usize> {
+    let preceded_by_identifier = index
+        .checked_sub(1)
+        .is_some_and(|before| chars[before].is_alphanumeric() || chars[before] == '_');
+    if preceded_by_identifier {
+        return None;
+    }
+    let hashes = chars[index + 1..].iter().take_while(|&&c| c == '#').count();
+    (chars.get(index + 1 + hashes) == Some(&'"')).then_some(hashes)
+}
+
+fn raw_literal(chars: &[char], open: usize) -> Scanned {
+    let hashes = raw_hashes(chars, open)?;
+    let start = open + hashes + 2;
+    let closes = |at: usize| {
+        chars[at] == '"' && (1..=hashes).all(|offset| chars.get(at + offset) == Some(&'#'))
+    };
+    let close = (start..chars.len()).find(|&at| closes(at))?;
+    Some((
+        Some(chars[start..close].iter().collect()),
+        close + hashes + 1,
+    ))
+}
+
+/// The index after a char literal opening at `open`, or after the quote of a
+/// lifetime.
+fn char_literal_end(chars: &[char], open: usize) -> usize {
+    if chars.get(open + 1) == Some(&'\\') {
+        return (open + 2..chars.len())
+            .find(|&at| chars[at] == '\'')
+            .map_or(open + 1, |close| close + 1);
+    }
+    if chars.get(open + 2) == Some(&'\'') {
+        return open + 3;
+    }
+    open + 1
+}
+
+/// A lone `&`: not beside another `&`, not after `>` or `<` (`2>&1`, `<&0`)
+/// and not before `>` (`&>/dev/null`).
+fn backgrounds(literal: &str) -> bool {
+    let chars: Vec<char> = literal.chars().collect();
+    chars.iter().enumerate().any(|(index, &c)| {
+        let before = index.checked_sub(1).map(|at| chars[at]);
+        c == '&'
+            && !matches!(before, Some('&' | '>' | '<'))
+            && !matches!(chars.get(index + 1), Some('&' | '>'))
+    })
+}
+
+fn finding_message(relative: &str, line: usize, literal: &str) -> String {
+    format!(
+        "{relative}:{line}: a shell fixture backgrounds a child with no .process_group(0) on its builder: {literal}"
+    )
+}
+
+fn allowlist_token(relative: &str, literal: &str) -> String {
+    format!("{relative}: {literal}")
+}
+
+/// `(path relative to the workspace, head line, literal)` for every Rust file
+/// under `crates/`.
+fn workspace_findings() -> Vec<(String, usize, String)> {
+    let root = workspace_root();
+    let paths = rust_file_paths();
+    assert!(!paths.is_empty(), "the walker must find Rust sources");
+    paths
+        .into_iter()
+        .flat_map(|path| {
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            let relative = path
+                .strip_prefix(&root)
+                .expect("a Rust source must live under the workspace")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            background_child_findings(&source)
+                .into_iter()
+                .map(move |(line, literal)| (relative.clone(), line, literal))
+        })
+        .collect()
+}
+
+#[test]
+fn no_shell_fixture_backgrounds_a_child_outside_its_own_process_group() {
+    let allowlist = load_allowlist();
+    let allowed = allowlisted_tokens(&allowlist, ALLOWLIST_KIND);
+    let unexplained: Vec<String> = workspace_findings()
+        .into_iter()
+        .filter(|(relative, _, literal)| {
+            !allowed.contains(&allowlist_token(relative, literal).as_str())
+        })
+        .map(|(relative, line, literal)| finding_message(&relative, line, &literal))
+        .collect();
+    assert!(
+        unexplained.is_empty(),
+        "{}\nAdd .process_group(0) to each builder, or allowlist the token \
+         `<relative path>: <literal>` in doc-check-allowlist.toml under kind \
+         `{ALLOWLIST_KIND}` with the reason its child is grouped elsewhere.",
+        unexplained.join("\n")
+    );
+}
