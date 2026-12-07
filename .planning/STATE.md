@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: executing
-stopped_at: Completed 54.6-05-PLAN.md
-last_updated: "2026-12-07T15:54:19.953Z"
+stopped_at: Completed 54.6-09-PLAN.md
+last_updated: "2026-12-07T16:02:55.393Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: b7f3121c779caf84a58c11a9755731b631012802
+state_head: 079c72de83338fb00bad0e891f839573b5c66280
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 200
-  completed_plans: 197
+  completed_plans: 198
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
-Plan: 16 of 18
+Plan: 17 of 18
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 54.6 execution started
 ## Recently Shipped
@@ -1236,6 +1236,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-15: at a rollover follow_poll calls finish(WaitEnd::CaptureRestarted) before the restart line and the new capture's bytes
 - [Phase 54.6]: 54.6-05: in_force_now_explained explains a skip_reason refusal by the locked read's warnings when it wrote any; other refusals are the reason followed by the warnings
 - [Phase 54.6]: 54.6-05: record_if_due after an intervening approval stays Ok(None) (it measures from the post-approval config); the cap Err is asserted on commit_proposal only
+- [Phase 54.6]: 54.6-09: the proxy e2e fixture already strips all eight proxy variables; the env-proxy control runs in a re-invoked child test with HTTP_PROXY as its only proxy variable
 
 ## Roadmap Evolution
 
@@ -1542,11 +1543,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P08 | 5min | 2 tasks | 3 files |
 | Phase 54.6 P15 | 9m | 2 tasks | 2 files |
 | Phase 54.6 P05 | 12m | 3 tasks | 3 files |
+| Phase 54.6 P09 | 15min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-07T15:54:14.475Z
-**Stopped at:** Completed 54.6-05-PLAN.md
+**Last session:** 2026-12-07T16:02:48.054Z
+**Stopped at:** Completed 54.6-09-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
