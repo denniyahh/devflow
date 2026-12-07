@@ -910,6 +910,52 @@ fn without_a_phase_every_commit_is_replayed_minus_its_forbidden_paths() {
     );
 }
 
+/// The PR branch's paths, read NUL-delimited so git's quoting of non-ASCII
+/// and special names cannot hide one from the check.
+fn pr_tree_paths(fixture: &Fixture) -> Vec<String> {
+    let out = fixture.try_git(&["ls-tree", "-r", "-z", "--name-only", PR_BRANCH]);
+    assert!(out.status.success(), "ls-tree: {}", describe(&out));
+    out.stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
+}
+
+/// Replays a phase commit touching `src/c.txt` and `forbidden`, and checks
+/// the PR branch holds the code file and nothing under `.planning/`.
+fn assert_forbidden_path_removed(forbidden: &str) {
+    let fixture = Fixture::new();
+    fixture.commit("fix(52.1-review): mixed", &["src/c.txt", forbidden]);
+
+    let out = fixture.cut(&[]);
+
+    assert!(
+        out.status.success(),
+        "the cut must pass: {}",
+        describe(&out)
+    );
+    let paths = pr_tree_paths(&fixture);
+    assert!(
+        paths.iter().any(|path| path == "src/c.txt"),
+        "the code file must be replayed: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.starts_with(".planning/")),
+        "no forbidden path may reach the PR branch: {paths:?}"
+    );
+}
+
+#[test]
+fn a_non_ascii_forbidden_path_in_a_replayed_commit_is_removed() {
+    assert_forbidden_path_removed(".planning/größe.md");
+}
+
+#[test]
+fn a_forbidden_path_git_still_quotes_is_removed() {
+    assert_forbidden_path_removed(".planning/back\\slash.md");
+}
+
 #[test]
 fn an_inferred_pr_branch_preserves_a_hyphenated_slug() {
     let fixture = Fixture::new();
