@@ -6113,12 +6113,13 @@ pub(crate) fn logs(
     }
     eprintln!("== phase {phase}: {} ==", path.display());
     let mut collapse = HeartbeatCollapse::default();
-    let offset = print_capture_from(&path, 0, &mut collapse)?;
+    let mut cursor = CaptureCursor::default();
+    print_capture_from(&path, &mut cursor, &mut collapse)?;
     if !follow {
         finish_capture(&mut collapse, WaitEnd::OutputEnded);
         return Ok(());
     }
-    follow_capture(project_root, phase, &path, offset, &mut collapse)
+    follow_capture(project_root, phase, &path, cursor, &mut collapse)
 }
 
 /// The stage the phase's state names, `None` when it does not load.
@@ -6139,7 +6140,7 @@ fn follow_capture(
     project_root: &Path,
     phase: PhaseId,
     path: &Path,
-    mut offset: u64,
+    mut cursor: CaptureCursor,
     collapse: &mut HeartbeatCollapse,
 ) -> Result<(), CliError> {
     let exit_path = agent_result::exit_code_path(project_root, phase);
@@ -6148,18 +6149,25 @@ fn follow_capture(
     loop {
         std::thread::sleep(FOLLOW_POLL);
         let state_exists = state_path.exists();
-        // 14-CR-03: a stage transition archives and recreates the capture
-        // file (launch_stage → archive_phase_files), so a shrunken file
-        // means the next stage started — reset to the top instead of
-        // seeking past EOF forever and silently skipping its output.
-        let base = rollover_offset(path, offset);
-        if base != offset {
+        // 14-CR-03: a restarted capture means the next stage started; it is read
+        // from its top (`read_capture_from`).
+        let read = read_capture_from(path, &mut cursor)?;
+        if read.restarted {
             eprintln!("== capture restarted (next stage) — following from the top ==");
             followed_stage = state_stage(project_root, phase);
         }
-        let new_offset = print_capture_from(path, base, collapse)?;
+        if !read.bytes.is_empty() {
+            use std::io::Write as _;
+            let mut sink = Collapsing {
+                collapse: &mut *collapse,
+                out: std::io::stdout().lock(),
+                notes: std::io::stderr().lock(),
+            };
+            let _ = sink.write_all(&read.bytes);
+            let _ = sink.flush();
+        }
         // Quiescent only if no rollover happened AND no new bytes appeared.
-        let quiescent = base == offset && new_offset == offset;
+        let quiescent = !read.restarted && read.bytes.is_empty();
         if exit_path.exists() && quiescent {
             finish_capture(collapse, WaitEnd::OutputEnded);
             if let Ok(code) = std::fs::read_to_string(&exit_path) {
@@ -6193,7 +6201,6 @@ fn follow_capture(
                 return Ok(());
             }
         }
-        offset = new_offset;
     }
 }
 
@@ -6763,37 +6770,79 @@ fn choice_text(answer: &serde_json::Value) -> String {
     answer.to_string()
 }
 
-/// Detect capture-file rollover for `logs --follow` (14-CR-03): a file
-/// shorter than the follower's offset was deleted and recreated by the next
-/// stage's monitor, so following must restart from 0. A missing file (the
-/// mid-rollover gap) keeps the current offset — the recreated file's shorter
-/// length triggers the reset on a later poll if output restarted.
-fn rollover_offset(path: &Path, offset: u64) -> u64 {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() < offset => 0,
-        _ => offset,
-    }
+/// How far `logs` has read a capture: the byte offset, and the identity (device,
+/// inode) of the file that offset belongs to, once one has been opened.
+#[derive(Default)]
+struct CaptureCursor {
+    offset: u64,
+    id: Option<(u64, u64)>,
 }
 
-/// Print the capture file's contents from `offset` through `collapse` (D-15: a
+/// One [`read_capture_from`]: whether the capture restarted from its top, and the
+/// bytes read.
+struct CaptureRead {
+    restarted: bool,
+    bytes: Vec<u8>,
+}
+
+/// Read the capture from `cursor` to its end and advance `cursor`. A stage
+/// transition archives and recreates the capture file (14-CR-03: `launch_stage` →
+/// `archive_phase_files`), so a file shorter than the offset is a new capture,
+/// read from its top. A missing file (it may not exist yet, or the mid-rollover
+/// gap) reads as no bytes and leaves `cursor` as it was.
+///
+/// # Errors
+/// The open capture could not be inspected, seeked or read.
+fn read_capture_from(path: &Path, cursor: &mut CaptureCursor) -> Result<CaptureRead, CliError> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Ok(CaptureRead {
+            restarted: false,
+            bytes: Vec::new(),
+        });
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| CliError::Message(format!("could not inspect capture file: {err}")))?;
+    let restarted = meta.len() < cursor.offset;
+    if restarted {
+        cursor.offset = 0;
+    }
+    file.seek(SeekFrom::Start(cursor.offset))
+        .map_err(|err| CliError::Message(format!("could not seek capture file: {err}")))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
+    cursor.offset += bytes.len() as u64;
+    cursor.id = Some((meta.dev(), meta.ino()));
+    Ok(CaptureRead { restarted, bytes })
+}
+
+/// Print the capture's bytes from `cursor` through `collapse` (D-15: a
 /// `devflow_ask` call's heartbeats become waiting and closing lines on stderr),
-/// returning the new offset. A missing file is treated as empty (it may not exist
-/// yet under --follow).
+/// returning the read. A failed write to the terminal is ignored.
 fn print_capture_from(
     path: &Path,
-    offset: u64,
+    cursor: &mut CaptureCursor,
     collapse: &mut HeartbeatCollapse,
-) -> Result<u64, CliError> {
-    let mut sink = Collapsing {
-        collapse,
-        out: std::io::stdout().lock(),
-        notes: std::io::stderr().lock(),
-    };
-    write_capture_from(path, offset, &mut sink)
+) -> Result<CaptureRead, CliError> {
+    use std::io::Write as _;
+    let read = read_capture_from(path, cursor)?;
+    if !read.bytes.is_empty() {
+        let mut sink = Collapsing {
+            collapse,
+            out: std::io::stdout().lock(),
+            notes: std::io::stderr().lock(),
+        };
+        let _ = sink.write_all(&read.bytes);
+        let _ = sink.flush();
+    }
+    Ok(read)
 }
 
 /// End `collapse`'s output: print its held partial line and close its open waits
-/// with `end`. A failed write to the terminal is ignored, as [`write_capture_from`]
+/// with `end`. A failed write to the terminal is ignored, as [`print_capture_from`]
 /// ignores one.
 fn finish_capture(collapse: &mut HeartbeatCollapse, end: WaitEnd) {
     let _ = collapse.finish(
@@ -6801,27 +6850,6 @@ fn finish_capture(collapse: &mut HeartbeatCollapse, end: WaitEnd) {
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     );
-}
-
-fn write_capture_from(
-    path: &Path,
-    offset: u64,
-    output: &mut impl std::io::Write,
-) -> Result<u64, CliError> {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(offset);
-    };
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|err| CliError::Message(format!("could not seek capture file: {err}")))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
-        .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
-    if !buf.is_empty() {
-        let _ = output.write_all(&buf);
-        let _ = output.flush();
-    }
-    Ok(offset + buf.len() as u64)
 }
 
 /// Pick the phase `devflow logs` should show when none is given: the single
@@ -14346,22 +14374,66 @@ mod tests {
         stop(root, PhaseId::new(201)).expect("stop against nothing present must succeed");
     }
 
-    /// 14-CR-03: a capture file SHORTER than the follower's offset means the
-    /// next stage's monitor deleted and recreated it — the follower must
-    /// restart from 0, not seek past EOF forever.
+    /// 14-CR-03: a capture SHORTER than the follower's offset is the next stage's,
+    /// read from its top rather than seeking past its end forever.
     #[test]
-    fn rollover_offset_resets_on_shrunken_capture() {
+    fn a_shrunken_capture_restarts_from_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, "abcdefghij").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+        std::fs::write(&path, "abc").unwrap();
+
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(
+            read.restarted,
+            "a shrunken capture was not seen as restarted"
+        );
+        assert_eq!(read.bytes, b"abc");
+        assert_eq!(cursor.offset, 3);
+    }
+
+    #[test]
+    fn the_same_capture_grown_keeps_its_offset() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture");
         std::fs::write(&path, "abc").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
 
-        // File (3 bytes) shorter than offset 10 → rollover → 0.
-        assert_eq!(rollover_offset(&path, 10), 0);
-        // File longer than or equal to the offset → keep the offset.
-        assert_eq!(rollover_offset(&path, 3), 3);
-        assert_eq!(rollover_offset(&path, 2), 2);
-        // Missing file (mid-rollover gap) → keep the offset for now.
-        assert_eq!(rollover_offset(&dir.path().join("gone"), 7), 7);
+        // Equal length: nothing new, not restarted.
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(!read.restarted);
+        assert!(read.bytes.is_empty());
+        assert_eq!(cursor.offset, 3);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"de").unwrap();
+        drop(file);
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(!read.restarted, "an appended capture was seen as restarted");
+        assert_eq!(read.bytes, b"de");
+        assert_eq!(cursor.offset, 5);
+    }
+
+    /// The mid-rollover gap: no file yet, so the cursor waits where it is.
+    #[test]
+    fn a_missing_capture_keeps_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = CaptureCursor {
+            offset: 7,
+            id: Some((1, 2)),
+        };
+        let read = read_capture_from(&dir.path().join("gone"), &mut cursor).unwrap();
+        assert!(!read.restarted);
+        assert!(read.bytes.is_empty());
+        assert_eq!(cursor.offset, 7);
+        assert_eq!(cursor.id, Some((1, 2)));
     }
 
     #[test]
@@ -14369,16 +14441,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture");
         std::fs::write(&path, "hello ").unwrap();
-        let mut output = Vec::new();
+        let mut cursor = CaptureCursor::default();
 
-        let offset = write_capture_from(&path, 0, &mut output).unwrap();
-        assert_eq!(offset, 6);
-        assert_eq!(output, b"hello ");
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 6);
+        assert_eq!(read.bytes, b"hello ");
 
         // Nothing new: offset unchanged.
-        output.clear();
-        assert_eq!(write_capture_from(&path, offset, &mut output).unwrap(), 6);
-        assert!(output.is_empty());
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 6);
+        assert!(read.bytes.is_empty());
 
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -14387,16 +14459,18 @@ mod tests {
             .unwrap();
         f.write_all(b"world").unwrap();
         drop(f);
-        assert_eq!(write_capture_from(&path, offset, &mut output).unwrap(), 11);
-        assert_eq!(output, b"world");
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 11);
+        assert_eq!(read.bytes, b"world");
 
         // Missing file is treated as "no new bytes yet".
-        output.clear();
-        assert_eq!(
-            write_capture_from(Path::new("/nonexistent/x"), 4, &mut output).unwrap(),
-            4
-        );
-        assert!(output.is_empty());
+        let mut cursor = CaptureCursor {
+            offset: 4,
+            id: None,
+        };
+        let read = read_capture_from(Path::new("/nonexistent/x"), &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 4);
+        assert!(read.bytes.is_empty());
     }
 
     /// 13-06 dogfood regression (Codex leg): a fresh headless Codex run can
