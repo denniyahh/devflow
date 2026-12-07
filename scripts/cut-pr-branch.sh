@@ -343,6 +343,49 @@ echo "==> Audit passed: '$PR_BRANCH' carries ZERO personal/agent artifacts."
 # Fidelity report: every path the cut changes must come from a replayed commit,
 # and should read exactly as it does on the source branch. A difference means
 # the base diverges there, or a commit that was not replayed also touched it.
+#
+# A path that differs is judged by its changed lines (D-08): the lines the PR
+# changes against its base must equal the lines the phase changed, from the
+# parent of the first replayed commit touching the path to the phase head.
+# Equal lines mean the difference comes only from the base (1: a declared
+# workspace divergence, 2: develop moving after the fork, 3: phase work
+# committed on the workspace branch before the fork) and the path is listed as
+# benign. A dropped phase hunk (4) or a changed one, whitespace included (6),
+# keeps the warning. The phase side starts at the first replayed commit's
+# parent, not the fork point: from the fork point, pre-fork phase work (3)
+# would read as missing. A mode or binary difference is invisible to the line
+# comparison and always warns. A file changed only by an unreplayed commit or
+# a merge resolution (5) is left to wsx.
+
+# Prints the changed lines of path $3 between $1 and $2, hunk headers dropped,
+# so two diffs of the same change on different bases print the same lines.
+hunk_lines() {
+    git diff -U0 --no-color --no-ext-diff --no-renames "$1" "$2" -- "$3" \
+        | awk '/^@@/{h=1;next} h&&/^[-+\\]/{print}'
+}
+
+# Prints the parent of the first replayed commit touching path $1, or nothing
+# when that commit has no parent or no replayed commit touches the path.
+first_replayed_parent() {
+    local hash
+    for hash in "${INCLUDED_HASHES[@]}"; do
+        if grep -Fxq -- "$1" <<< "$(git diff-tree --no-commit-id --name-only -r "$hash")"; then
+            git rev-parse --verify --quiet "$hash^" || true
+            return 0
+        fi
+    done
+}
+
+# Succeeds when path $1 has a different mode on the PR and source branches, or
+# is binary in the PR's change.
+mode_or_binary_differs() {
+    if git diff --raw --no-renames "$PR_BRANCH" "$ORIG_BRANCH" -- "$1" \
+        | awk '{ if (substr($1, 2) != $2) found = 1 } END { exit !found }'; then
+        return 0
+    fi
+    grep -q $'^-\t-\t' <<< "$(git diff --numstat --no-renames "$BASE_REF" "$PR_BRANCH" -- "$1")"
+}
+
 TOUCHED_SET="$(for HASH in "${INCLUDED_HASHES[@]}"; do git diff-tree --no-commit-id --name-only -r "$HASH"; done | grep -v -E "$FORBIDDEN_REGEX" | sort -u || true)"
 CHANGED_SET="$(git diff --name-only "$BASE_REF" "$PR_BRANCH" | sort -u)"
 UNEXPLAINED="$(comm -13 <(echo "$TOUCHED_SET") <(echo "$CHANGED_SET") | grep -v '^$' || true)"
@@ -354,13 +397,28 @@ if [ -n "$UNEXPLAINED" ]; then
     exit 1
 fi
 DIFFERING=""
+BENIGN=""
 while IFS= read -r f; do
     [ -n "$f" ] || continue
-    if ! git diff --quiet "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
+    if git diff --quiet "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
+        continue
+    fi
+    if mode_or_binary_differs "$f"; then
+        DIFFERING+="  $f"$'\n'
+        continue
+    fi
+    PARENT="$(first_replayed_parent "$f")"
+    if [ -n "$PARENT" ] && [ "$(hunk_lines "$BASE_REF" "$PR_BRANCH" "$f")" = "$(hunk_lines "$PARENT" "$ORIG_BRANCH" "$f")" ]; then
+        BENIGN+="  $f"$'\n'
+    else
         DIFFERING+="  $f"$'\n'
     fi
 done <<< "$CHANGED_SET"
 echo "==> Fidelity: $(echo "$CHANGED_SET" | grep -c . || true) path(s) differ from $BASE_REF, all from replayed commits."
+if [ -n "$BENIGN" ]; then
+    echo "==> Fidelity: these paths differ from $ORIG_BRANCH only by base drift or a declared divergence:"
+    printf '%s' "$BENIGN"
+fi
 if [ -n "$DIFFERING" ]; then
     echo "warning: these paths do not match $ORIG_BRANCH; review each before pushing:"
     printf '%s' "$DIFFERING"
