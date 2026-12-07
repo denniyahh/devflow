@@ -1313,10 +1313,10 @@ pub fn in_force_now(project_root: &Path, model: &str) -> Result<InForce, &'stati
 /// [`in_force_now`] with the configuration it read, for the checks under the
 /// calibration lock that print their refusal. The read's warnings are
 /// captured instead of sent to a sink, so a refusal names that read's own
-/// diagnostic (D-05, #428): a [`skip_reason`] refusal with warnings is
-/// explained by those warnings (a `devflow.toml` that does not parse, rather
-/// than `auto-answer is off`); any other refusal is its reason followed by
-/// the warnings.
+/// diagnostic (D-05, #428): every refusal, a [`skip_reason`] one included,
+/// is its reason followed by the warnings (a `devflow.toml` that does not
+/// parse is named beside `auto-answer is off`, and a warning that does not
+/// explain the skip never hides the reason).
 pub fn in_force_now_explained(
     project_root: &Path,
     model: &str,
@@ -1329,13 +1329,6 @@ pub fn in_force_now_explained(
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("; ");
-    if let Some(reason) = skip_reason(&now) {
-        return Err(if warnings.is_empty() {
-            reason.to_string()
-        } else {
-            warnings
-        });
-    }
     let followed = |reason: &str| {
         if warnings.is_empty() {
             reason.to_string()
@@ -1343,6 +1336,9 @@ pub fn in_force_now_explained(
             format!("{reason}; {warnings}")
         }
     };
+    if let Some(reason) = skip_reason(&now) {
+        return Err(followed(reason));
+    }
     if now.model != model {
         return Err(followed("devflow.toml now configures another model"));
     }
@@ -2735,9 +2731,33 @@ mod tests {
         let refusal = commit_proposal(&root, &proposal)
             .expect_err("a proposal was written over an unparsable devflow.toml")
             .to_string();
+        assert!(
+            refusal.contains("lock (auto-answer is off; "),
+            "the skip reason leads: {refusal}"
+        );
         assert!(refusal.contains("devflow.toml does not parse"), "{refusal}");
-        assert!(!refusal.contains("lock (auto-answer is off"), "{refusal}");
         assert!(!calibration_path(&root).exists(), "a history was written");
+    }
+
+    /// A warning that does not explain the skip is appended to the skip
+    /// reason, never put in its place.
+    #[test]
+    fn a_skip_refusal_keeps_its_reason_beside_an_unrelated_warning() {
+        let (_dir, root) = project();
+        write_toml(
+            &root,
+            "[triage]\nenabled = true\n[auto_answer]\nenabled = false\n",
+        );
+        let refusal = in_force_now_explained(&root, MODEL)
+            .expect_err("auto-answer is off, so nothing is in force");
+        assert!(
+            refusal.starts_with("auto-answer is off; "),
+            "the skip reason was dropped: {refusal}"
+        );
+        assert!(
+            refusal.contains("the [triage] table is ignored"),
+            "the warning was dropped: {refusal}"
+        );
     }
 
     /// A project with 20 agreeing labels under an enabled `[auto_answer]`
