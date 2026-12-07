@@ -69,9 +69,10 @@ of server `devflow`; call the name your tool list shows for that server's `devfl
 Pass the question, every option as `{id, label, description}`, the context the operator \
 needs, `kind` (`decision`, `blocking-human` or `discuss`), and `recommended` if one option \
 is recommended. Wait for the answer and apply exactly that answer. The operator answers, \
-or DevFlow answers for the operator, by a standing answer the operator wrote in devflow.toml \
-or by auto-answer (Jev) on the operator's auto-answer policy; the result's `answered_by` says \
-which, and your final message records it with the answer. Do not choose an option \
+or DevFlow answers in the operator's place, by a standing answer the operator wrote in \
+devflow.toml or by auto-answer (Jev), DevFlow's auto-answer model, when the operator did not \
+answer; the result's `answered_by` says which, and your final message records it with the \
+answer. Record an auto-answer as Jev's answer, not as an operator decision. Do not choose an option \
 yourself, do not choose by position, and do not stop with a report instead of asking. When \
 a GSD subagent you ran stops at such a point, you ask and pass the answer on. Record the \
 question and the answer you received in your final message.\n\

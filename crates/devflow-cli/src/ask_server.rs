@@ -1054,18 +1054,20 @@ fn closed_error(ending: Ending, detail: &str) -> Value {
     ))
 }
 
+/// What an agent must know about an auto-answer: the operator did not give it.
+const AUTO_ANSWER_PROVENANCE: &str = "The operator did not answer this question. \
+     Record it as answered by auto-answer (Jev), not as an operator decision.";
+
 /// The tool result for an answered question, naming who answered it.
 fn answered_result(answer: &AskAnswer) -> Value {
     let by = &answer.answered_by;
     let text = match (answerer_kind(by), &answer.answer) {
         (AnswererKind::AutoAnswer, QuestionChoice::Option { option_id }) => format!(
-            "DevFlow auto-answer (Jev) chose option `{option_id}` on the operator's auto-answer policy."
+            "DevFlow auto-answer (Jev) chose option `{option_id}`. {AUTO_ANSWER_PROVENANCE}"
         ),
-        (AnswererKind::AutoAnswer, QuestionChoice::Text { text }) => {
-            format!(
-                "DevFlow auto-answer (Jev) answered on the operator's auto-answer policy: {text}"
-            )
-        }
+        (AnswererKind::AutoAnswer, QuestionChoice::Text { text }) => format!(
+            "DevFlow auto-answer (Jev) answered. {AUTO_ANSWER_PROVENANCE} Jev's answer: {text}"
+        ),
         (AnswererKind::Rule, QuestionChoice::Option { option_id }) => format!(
             "The operator's standing answer `{}` chose option `{option_id}`.",
             rule_name(by)
