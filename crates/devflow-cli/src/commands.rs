@@ -6149,25 +6149,19 @@ fn follow_capture(
     loop {
         std::thread::sleep(FOLLOW_POLL);
         let state_exists = state_path.exists();
-        // 14-CR-03: a restarted capture means the next stage started; it is read
-        // from its top (`read_capture_from`).
-        let read = read_capture_from(path, &mut cursor)?;
-        if read.restarted {
-            eprintln!("== capture restarted (next stage) — following from the top ==");
+        let offset = cursor.offset;
+        let restarted = follow_poll(
+            path,
+            &mut cursor,
+            collapse,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )?;
+        if restarted {
             followed_stage = state_stage(project_root, phase);
         }
-        if !read.bytes.is_empty() {
-            use std::io::Write as _;
-            let mut sink = Collapsing {
-                collapse: &mut *collapse,
-                out: std::io::stdout().lock(),
-                notes: std::io::stderr().lock(),
-            };
-            let _ = sink.write_all(&read.bytes);
-            let _ = sink.flush();
-        }
         // Quiescent only if no rollover happened AND no new bytes appeared.
-        let quiescent = !read.restarted && read.bytes.is_empty();
+        let quiescent = !restarted && cursor.offset == offset;
         if exit_path.exists() && quiescent {
             finish_capture(collapse, WaitEnd::OutputEnded);
             if let Ok(code) = std::fs::read_to_string(&exit_path) {
@@ -6202,6 +6196,34 @@ fn follow_capture(
             }
         }
     }
+}
+
+/// One `logs -f` poll: read the capture from `cursor` and write its bytes through
+/// `collapse` to `out` and `notes`. A restarted capture (14-CR-03: the next stage
+/// started) gets the restart line on `notes` before its bytes, which are read from
+/// its top. Returns whether the capture restarted. A failed write to the terminal is
+/// ignored.
+///
+/// # Errors
+/// [`read_capture_from`] failed.
+fn follow_poll(
+    path: &Path,
+    cursor: &mut CaptureCursor,
+    collapse: &mut HeartbeatCollapse,
+    out: &mut impl std::io::Write,
+    notes: &mut impl std::io::Write,
+) -> Result<bool, CliError> {
+    let read = read_capture_from(path, cursor)?;
+    if read.restarted {
+        let _ = writeln!(
+            notes,
+            "== capture restarted (next stage) — following from the top =="
+        );
+    }
+    let _ = collapse.feed(&read.bytes, out, notes);
+    let _ = out.flush();
+    let _ = notes.flush();
+    Ok(read.restarted)
 }
 
 /// The state line for a phase with nothing left on disk: no state, no gate file, the
@@ -14419,6 +14441,117 @@ mod tests {
             String::from_utf8_lossy(&read.bytes)
         );
         assert_eq!(read.bytes, b"NEXT STAGE\n");
+    }
+
+    /// A Claude Code heartbeat line for `devflow_ask` call `id`.
+    fn ask_heartbeat_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"tool_progress","tool_use_id":"{id}-heartbeat-1","tool_name":"mcp__devflow__devflow_ask","parent_tool_use_id":"{id}","elapsed_time_seconds":30,"heartbeat":true,"session_id":"s","uuid":"u1"}}"#
+        ) + "\n"
+    }
+
+    /// The `tool_result` line for call `id`.
+    fn ask_result_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"{id}","type":"tool_result","content":"approve"}}]}},"session_id":"s"}}"#
+        ) + "\n"
+    }
+
+    const RESTART_LINE: &str = "== capture restarted (next stage) — following from the top ==\n";
+    const WAITING_A: &str =
+        "== devflow_ask toolu_A: waiting for an answer (its heartbeats are not printed) ==\n";
+    const RESTARTED_A: &str = "== devflow_ask toolu_A: no answer before the capture restarted after 30 s (1 heartbeat) ==\n";
+
+    /// A sink that keeps its own bytes and appends them to a log it shares with
+    /// another sink, so a test can read the order of writes across stdout and notes.
+    struct Logged<'a> {
+        own: Vec<u8>,
+        log: &'a std::cell::RefCell<Vec<u8>>,
+    }
+
+    impl std::io::Write for Logged<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.own.extend_from_slice(buf);
+            self.log.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Replace the capture at `path` the way a stage transition does: archive by
+    /// rename, then write the next stage's capture.
+    fn replace_capture(path: &Path, next: &str) {
+        std::fs::rename(path, path.with_extension("archived")).unwrap();
+        std::fs::write(path, next).unwrap();
+    }
+
+    /// One [`follow_poll`] into fresh sinks: (stdout, notes, both in write order).
+    fn poll_once(
+        path: &Path,
+        cursor: &mut CaptureCursor,
+        collapse: &mut HeartbeatCollapse,
+    ) -> (String, String, String) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut out = Logged {
+            own: Vec::new(),
+            log: &log,
+        };
+        let mut notes = Logged {
+            own: Vec::new(),
+            log: &log,
+        };
+        follow_poll(path, cursor, collapse, &mut out, &mut notes).unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        (text(out.own), text(notes.own), text(log.into_inner()))
+    }
+
+    /// D-15: the old capture's held fragment and open waits end before the restart
+    /// line and the next capture's bytes.
+    #[test]
+    fn a_rollover_closes_the_old_captures_wait_and_writes_its_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, ask_heartbeat_line("toolu_A") + "partial").unwrap();
+        let mut cursor = CaptureCursor::default();
+        let mut collapse = HeartbeatCollapse::default();
+        let (out, notes, _) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!((out.as_str(), notes.as_str()), ("", WAITING_A));
+
+        replace_capture(&path, "next line\n");
+        let (out, notes, order) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!(notes, format!("{RESTARTED_A}{RESTART_LINE}"));
+        assert_eq!(out, "partialnext line\n");
+        assert_eq!(
+            order,
+            format!("partial{RESTARTED_A}{RESTART_LINE}next line\n")
+        );
+    }
+
+    /// D-15: nothing of the old capture's waits reaches the next capture's output.
+    #[test]
+    fn a_rollover_carries_no_wait_into_the_next_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, ask_heartbeat_line("toolu_A")).unwrap();
+        let mut cursor = CaptureCursor::default();
+        let mut collapse = HeartbeatCollapse::default();
+        poll_once(&path, &mut cursor, &mut collapse);
+
+        let answer = ask_result_line("toolu_A");
+        replace_capture(&path, &(answer.clone() + &ask_heartbeat_line("toolu_A")));
+        let (out, notes, _) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!(
+            out, answer,
+            "the next capture's tool_result did not pass through"
+        );
+        assert_eq!(
+            notes,
+            format!("{RESTARTED_A}{RESTART_LINE}{WAITING_A}"),
+            "the next capture's lines were matched against the old capture's wait"
+        );
     }
 
     #[test]
