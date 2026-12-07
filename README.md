@@ -184,7 +184,6 @@ Agents must be installed separately. Run `devflow doctor` to verify availability
 
 - **Rust** stable, edition 2024 (build from source) — see `rust-toolchain.toml`
 - **git** 2.30+
-- **gh CLI** 2.0+ (`devflow doctor` checks for it; no DevFlow command runs it since the Ship stage was removed)
 - **A POSIX shell** (sh/bash)
 - **A systemd user manager** (`systemctl --user`), systemd 254 or later, to launch runs; lingering keeps a run alive past logout
 
