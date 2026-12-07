@@ -244,6 +244,10 @@ pub enum EscalateReason {
     /// for and has no explicit or approved thresholds: every question is
     /// scored and escalated so the calibration window can fill (R1-C2).
     UnmeasuredModel,
+    /// The question's text or an option label is empty once the
+    /// recommendation is removed, or an option id carries a recommendation,
+    /// so the question cannot be sent to Jev (D-02).
+    NotSendable,
 }
 
 impl EscalateReason {
@@ -257,6 +261,7 @@ impl EscalateReason {
             EscalateReason::SingleOption => "single_option",
             EscalateReason::CalibratedEscalateAll => "calibrated_escalate_all",
             EscalateReason::UnmeasuredModel => "unmeasured_model",
+            EscalateReason::NotSendable => "not_sendable",
         }
     }
 }
@@ -844,6 +849,13 @@ pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<Auto
     None
 }
 
+/// Whether `spec` can be sent to Jev (D-02): its question and every option
+/// label keep a letter or digit once the recommendation is removed, and no
+/// option id carries a recommendation (`recommend`, ignoring ASCII case).
+pub fn sendable(_spec: &QuestionSpec) -> bool {
+    true
+}
+
 /// Whether `score` reaches `threshold` (D-24's `>=`). A NaN never reaches.
 pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
     score >= threshold
@@ -1075,6 +1087,80 @@ mod tests {
         assert!(
             matches!(outcome, AutoAnswerOutcome::Decided { .. }),
             "threshold 0.0 decides every score (D-22): {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_question_without_sendable_text_escalates_as_not_sendable() {
+        let config = AutoAnswerConfig::with_thresholds(Some(0.0), Some(0.0));
+        let not_sendable = Some(AutoAnswerOutcome::Escalated {
+            reason: EscalateReason::NotSendable,
+            scores: None,
+        });
+        let with_option_b = |id: &str, label: &str| {
+            spec(
+                vec![option("a", "Flat", None), option(id, label, None)],
+                None,
+            )
+        };
+        let with_question = |question: &str| QuestionSpec {
+            question: question.to_string(),
+            ..two_options()
+        };
+        let mut cases: Vec<(QuestionSpec, String, &str)> = Vec::new();
+        for &(input, kept) in RECOMMENDATION_CASES {
+            cases.push((
+                with_option_b(input, "Nested"),
+                input.to_string(),
+                "option id",
+            ));
+            if kept.is_empty() {
+                cases.push((with_question(input), input.to_string(), "question"));
+                cases.push((with_option_b("b", input), input.to_string(), "label"));
+            }
+        }
+        cases.push((with_question("**"), "**".to_string(), "question"));
+        cases.push((
+            with_option_b("b", "(Recommended)"),
+            "(Recommended)".to_string(),
+            "label",
+        ));
+        cases.push((
+            with_option_b("recommended-a", "Nested"),
+            "recommended-a".to_string(),
+            "option id",
+        ));
+        for (spec, input, surface) in cases {
+            assert_eq!(
+                pre_decide(&spec, &config),
+                not_sendable,
+                "input {input:?} as the {surface} was not escalated as not_sendable"
+            );
+        }
+        assert_eq!(EscalateReason::NotSendable.as_str(), "not_sendable");
+    }
+
+    #[test]
+    fn a_neutral_question_is_sendable() {
+        assert!(sendable(&two_options()), "two neutral options");
+        for id in ["rec-a", "a"] {
+            let spec = spec(
+                vec![option(id, "Flat", None), option("b", "Nested", None)],
+                None,
+            );
+            assert!(sendable(&spec), "id {id:?} is not a recommendation");
+        }
+        let marked = QuestionSpec {
+            question: "Which layout? Recommended: b".to_string(),
+            ..two_options()
+        };
+        assert!(
+            sendable(&marked),
+            "a question that keeps text is sent stripped"
+        );
+        assert_eq!(
+            jev_request(&marked, &[], MODEL)["state"]["question"],
+            "Which layout?"
         );
     }
 
