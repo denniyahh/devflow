@@ -61,10 +61,10 @@ pub mod config;
 pub mod corpus;
 #[cfg(test)]
 mod doc_check;
-#[cfg(test)]
-mod fixture_scan;
 pub(crate) mod durable;
 pub mod events;
+#[cfg(test)]
+mod fixture_scan;
 pub mod gates;
 pub mod git;
 pub mod gsd_config;
