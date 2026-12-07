@@ -317,7 +317,10 @@ written, or not approved, when it would loosen more than 0.05 from the new
 values. When the thresholds in force cannot be resolved again under the lock
 (`devflow.toml` unreadable or with an `[auto_answer]` error, another model,
 or an unreadable calibration source), no proposal is written and no approval
-is recorded; the next label retries a proposal.
+is recorded; the next label retries a proposal. A proposal that cannot take
+the calibration lock (`.devflow/.calibration.lock`) within 5 s is not
+written either: the ask server prints `could not record a calibration
+proposal (...)` naming the busy lock, and the next label retries it.
 
 **Explicit keys.** A `threshold` or `pre_check_threshold` set in
 `devflow.toml` pins that half of every proposal, which is measured with it. An
