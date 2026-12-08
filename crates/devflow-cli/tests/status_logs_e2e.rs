@@ -471,6 +471,155 @@ fn logs_follow_on_a_finished_run_ends_with_finished() {
     );
 }
 
+/// A Claude Code heartbeat line for `devflow_ask` call `id` (#350).
+fn ask_heartbeat(id: &str, number: u32, elapsed: u64) -> String {
+    format!(
+        r#"{{"type":"tool_progress","tool_use_id":"{id}-heartbeat-{number}","tool_name":"mcp__devflow__devflow_ask","parent_tool_use_id":"{id}","elapsed_time_seconds":{elapsed},"heartbeat":true,"session_id":"s","uuid":"u{number}"}}"#
+    ) + "\n"
+}
+
+/// D-15 (#350): `devflow logs` prints a `devflow_ask` call's heartbeats as one waiting
+/// line and one closing line on stderr; every other line reaches stdout.
+#[test]
+fn logs_collapses_a_devflow_ask_wait_into_a_waiting_and_a_closing_line() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(188);
+    std::fs::create_dir_all(root.join(".devflow")).unwrap();
+    let bash_progress = r#"{"type":"tool_progress","tool_use_id":"toolu_X","tool_name":"Bash","parent_tool_use_id":null,"elapsed_time_seconds":5,"session_id":"s","uuid":"b1"}"#;
+    let result = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_A","type":"tool_result","content":"approve"}]},"session_id":"s"}"#;
+    let capture = [
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"asking"}]}}"#
+            .to_string()
+            + "\n",
+        ask_heartbeat("toolu_A", 1, 30),
+        bash_progress.to_string() + "\n",
+        ask_heartbeat("toolu_A", 2, 60),
+        ask_heartbeat("toolu_A", 3, 90),
+        result.to_string() + "\n",
+        "final line\n".to_string(),
+    ]
+    .concat();
+    std::fs::write(
+        devflow_core::agent_result::stdout_path(&root, phase),
+        capture,
+    )
+    .unwrap();
+
+    let output = common::hermetic_devflow(&home)
+        .args(["logs", "--phase", "188"])
+        .arg(&root)
+        .current_dir(&root)
+        .output()
+        .expect("run devflow logs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "logs failed: {}",
+        describe(&output)
+    );
+    assert!(
+        !stdout.contains("toolu_A-heartbeat-"),
+        "a heartbeat reached stdout: {}",
+        describe(&output)
+    );
+    assert!(
+        stdout.contains(bash_progress),
+        "Bash progress dropped: {}",
+        describe(&output)
+    );
+    assert!(
+        stdout.contains(result),
+        "result line dropped: {}",
+        describe(&output)
+    );
+    let waiting =
+        "== devflow_ask toolu_A: waiting for an answer (its heartbeats are not printed) ==";
+    assert_eq!(
+        stderr.matches(waiting).count(),
+        1,
+        "waiting line: {}",
+        describe(&output)
+    );
+    let closing = "== devflow_ask toolu_A: answered after 90 s (3 heartbeats) ==";
+    assert_eq!(
+        stderr.matches(closing).count(),
+        1,
+        "closing line: {}",
+        describe(&output)
+    );
+}
+
+/// D-15 (#350): `logs -f` over a finished run whose capture ends inside a
+/// `devflow_ask` wait closes that wait when the follow ends, before its state line.
+#[test]
+fn logs_follow_closes_an_open_wait_when_the_follow_ends() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(189);
+    let mut state = devflow_core::state::State::new(
+        phase,
+        devflow_core::state::AgentKind::Claude,
+        devflow_core::mode::Mode::Supervise,
+        root.clone(),
+    );
+    state.verification_baseline_captured = true;
+    state.stage = devflow_core::stage::Stage::Validate;
+    state.stopped = true;
+    state.finished = true;
+    devflow_core::workflow::save_state(&state).unwrap();
+    let capture = [
+        "validate output\n".to_string(),
+        ask_heartbeat("toolu_B", 1, 30),
+        ask_heartbeat("toolu_B", 2, 60),
+    ]
+    .concat();
+    std::fs::write(
+        devflow_core::agent_result::stdout_path(&root, phase),
+        capture,
+    )
+    .unwrap();
+    std::fs::write(
+        devflow_core::agent_result::exit_code_path(&root, phase),
+        "0",
+    )
+    .unwrap();
+
+    let output = logs_output(
+        spawn_logs_follow(&home, &root, phase),
+        "logs -f did not end on a finished run",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "logs -f failed: {}",
+        describe(&output)
+    );
+    let waiting =
+        "== devflow_ask toolu_B: waiting for an answer (its heartbeats are not printed) ==";
+    assert_eq!(
+        stderr.matches(waiting).count(),
+        1,
+        "waiting line: {}",
+        describe(&output)
+    );
+    let closing = "== devflow_ask toolu_B: no answer in the capture after 60 s (2 heartbeats) ==";
+    assert_eq!(
+        stderr.matches(closing).count(),
+        1,
+        "closing line: {}",
+        describe(&output)
+    );
+    assert!(
+        last_stderr_line(&output).contains("finished"),
+        "no state line after follow ended: {}",
+        describe(&output)
+    );
+}
+
 /// D-10 (review codex-9): a runner SIGKILLed with its agent group writes no exit file,
 /// and `logs -f` still ends within a bound once its output is quiescent and the runner
 /// reads NotLive, its last line naming crashed with `devflow resume` and `devflow

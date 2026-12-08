@@ -1595,6 +1595,23 @@ mod tests {
             "(Permissions::from_mode(PRIVATE_FILE_MODE))",
             "production code keeping each auto-answer score data file private (0600); nothing is executed",
         ),
+        (
+            "crates/devflow-core/src/events.rs",
+            "(&path, std::fs::Permissions::from_mode(0o200))",
+            "makes the event log write-only for the write-only append test; nothing is executed",
+        ),
+        (
+            "crates/devflow-core/src/events.rs",
+            "(traversable, std::fs::Permissions::from_mode(0o755))",
+            "lets the write-only append test's unprivileged fsuid reach the log as root; \
+             nothing is executed",
+        ),
+        (
+            "crates/devflow-core/src/events.rs",
+            "(&path, std::fs::Permissions::from_mode(0o600))",
+            "restores read access so the write-only append test can read the log back; \
+             nothing is executed",
+        ),
     ];
 
     /// `path: line` for each non-comment line of `sources` that calls

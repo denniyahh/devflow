@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.6"
-current_phase_name: Auto-answer correctness and close-out tooling
+current_phase: "54.7"
+current_phase_name: Unattended dead ends
 status: planning
-stopped_at: Phase 54.6 context gathered
-last_updated: "2026-12-07T00:17:53.456Z"
-last_activity: 2026-12-06
-last_activity_desc: Phase 54.5 complete, transitioned to Phase 54.6
-state_head: caa2691093687b4b75eb3963c6a51be25845cb8c
+stopped_at: Phase 54.6 complete, ready to plan Phase 54.7
+last_updated: "2026-12-08T14:02:22.442Z"
+last_activity: 2026-12-08
+last_activity_desc: Phase 54.6 complete, transitioned to Phase 54.7
+state_head: 05a72455fb38acc7e7961cc3c122d3644426bab3
 progress:
   total_phases: 17
   completed_phases: 1
-  total_plans: 182
-  completed_plans: 182
+  total_plans: 208
+  completed_plans: 208
   percent: 6
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.5 — Test isolation and flaky tests
+**Current focus:** Phase 54.7 — Unattended dead ends
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.6 — Auto-answer correctness and close-out tooling
+Phase: 54.7 — Unattended dead ends
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-06 — Phase 54.5 complete, transitioned to Phase 54.6
+Last activity: 2026-12-08 — Phase 54.6 complete, transitioned to Phase 54.7
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -704,6 +704,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261201-8nv | Record the operator's 54.2 human_verification sign-offs in UAT and RUN-NOTES | 2026-12-01 | 1406653 | [261201-8nv-record-54-2-human-verification-sign-offs](./quick/261201-8nv-record-54-2-human-verification-sign-offs/) |
 | 261203-2vn | Record 54.3 D-16/D-17 operator sign-offs in RUN-NOTES and UAT | 2026-12-03 | 6cab270 | [261203-2vn-record-d-16-d-17-operator-sign-offs-in-5](./quick/261203-2vn-record-d-16-d-17-operator-sign-offs-in-5/) |
 | 261203-5xx | 54.3 VERIFICATION: record D-16 sign-off and D-17 close-out decision, status passed | 2026-12-03 | ba8dd19 | [261203-5xx-54-3-verification-record-d-16-sign-off-a](./quick/261203-5xx-54-3-verification-record-d-16-sign-off-a/) |
+| 261207-pj1 | Close 54.6 D-01 gap: widen strip_recommendation markers (operator fix note) | 2026-12-07 | abcabb4 | [261207-pj1-close-54-6-d-01-gap-widen-strip-recommen](./quick/261207-pj1-close-54-6-d-01-gap-widen-strip-recommen/) |
+| 261207-rpd | Jev-only stripper: strip only (recommended...) parentheticals; revert abcabb4 widening; amend D-01 rules 1-2 | 2026-12-07 | 2f13458 | [261207-rpd-jev-only-stripper-strip-only-recommended](./quick/261207-rpd-jev-only-stripper-strip-only-recommended/) |
 
 ## Decisions
 
@@ -1217,6 +1219,37 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.5]: 54.5-11: #383 fixed per D-17a in the test only (agent files published by rename); 5 s launch window unchanged
 - [Phase 54.5]: 54.5-12: #354, #310, #265 not reproduced, not edited; after-fix queue closed at 9 entries (5164 s est, 15888 s caps), D 1209600 >= R 275088
 - [Phase 54.5]: 54.5-14: every fix held its after-fix loop at 0 named failures (9 of 9 entries); closing comments for 12 issues prepared, none posted
+- [Phase 54.6]: 54.6-01: a recommendation marker cuts the rest of its line; only cut lines left empty are dropped, unmarked lines reach Jev byte-for-byte
+- [Phase 54.6]: 54.6-03: both auto-answer arms share one AUTO_ANSWER_PROVENANCE const so the pinned sentences cannot drift apart
+- [Phase 54.6]: 54.6-04: a busy calibration lock is a WouldBlock error the callers print; a damaged history refuses proposals on both writer paths (InvalidData)
+- [Phase 54.6]: 54.6-10: pipe-holder fixtures publish their status by write-then-rename and the probe tests refuse an empty status as well as 0 (#445, D-05a)
+- [Phase 54.6]: 54.6-11: run_logged reads PIPESTATUS in the || branch and fails a step whose log cannot be written; fix be58997 is cherry-pickable alone (D-19)
+- [Phase 54.6]: 54.6-12: cut fidelity judges a differing path benign when the PR's changed lines equal the phase's, counted from the first replayed commit's parent; mode/binary differences always warn
+- [Phase 54.6]: 54.6-13: the build dirty flag reads tracked files only (git status --porcelain --untracked-files=no, D-10), matching staleness.rs porcelain_tracked_path; git failure still yields false
+- [Phase 54.6]: 54.6-14: follow_capture takes the HeartbeatCollapse from logs so the initial print and the polls share one filter
+- [Phase 54.6]: 54.6-14: WaitEnd::CaptureRestarted carries expect(dead_code) until plan 15 constructs it at a rollover
+- [Phase 54.6]: 54.6-16: commit-msg chains to the global guard on every pass-through path; exempt subjects skip only the local format check (#457)
+- [Phase 54.6]: #451: a shell fixture that backgrounds a child must set .process_group(0) on its builder or carry a background_child allowlist entry naming where the child is grouped; every entry must match a live finding
+- [Phase 54.6]: 54.6-18: SigBlk leader sampled up to 100x20ms until TERM/INT clear; inherited mask read once, must be 0; unreadable status is the row's Err (#383)
+- [Phase 54.6]: 54.6-02: one sendable() rule (strip_recommended_marker then strip_recommendation; ids without recommend) gates pre_decide, precedent selection and the batch scorer; not_sendable runs right after blocking_human
+- [Phase 54.6]: 54.6-08: FIFO fixture counts each reader before closing its write end so a reader at EOF sees its read counted
+- [Phase 54.6]: 54.6-08: calibration e2e controls need a scratch delay longer than gate answer's ~8 s follow window; a 1 s delay is masked
+- [Phase 54.6]: 54.6-15: a logs capture restarts when the open handle's (dev, ino) differs from the cursor's or the file is shorter than the offset; a missing file keeps the cursor
+- [Phase 54.6]: 54.6-15: at a rollover follow_poll calls finish(WaitEnd::CaptureRestarted) before the restart line and the new capture's bytes
+- [Phase 54.6]: 54.6-05: in_force_now_explained explains a skip_reason refusal by the locked read's warnings when it wrote any; other refusals are the reason followed by the warnings
+- [Phase 54.6]: 54.6-05: record_if_due after an intervening approval stays Ok(None) (it measures from the post-approval config); the cap Err is asserted on commit_proposal only
+- [Phase 54.6]: 54.6-09: the proxy e2e fixture already strips all eight proxy variables; the env-proxy control runs in a re-invoked child test with HTTP_PROXY as its only proxy variable
+- [Phase 54.6]: 54.6-06: the unreadable event-line error names the first five line numbers and elides the rest with an ellipsis (#426)
+- [Phase 54.6]: 54.6-07: question_config_to and status read standing-answer rules through a variant without the file-level warning; the auto-answer read owns it, so a broken devflow.toml warns once (#429)
+- [Phase 54.6]: 54.6-19: marker widening goes into Jev-only helpers; strip_recommended_marker stays at develop behaviour (D-01a)
+- [Phase 54.6]: 54.6-20: a fidelity path with no replayed parent, or one git still C-quotes, warns before any comparison
+- [Phase 54.6]: 54.6-21: cut_step keeps grep's status; exit above 1 dies naming the cut log (G-54.6-10)
+- [Phase 54.6]: 54.6-22: D-05 lock tests use a #[cfg(test)] waiter record keyed by lock path so a test changes the pin or approves while the writer is known to wait on the lock
+- [Phase 54.6]: 54.6-23: FIFO publish tests share status_published_over_a_fifo with a 10 s bound that kills and reaps the writer before failing
+- [Phase 54.6]: 54.6-24: fixture_scan's process-group check reads code only (code_text); string_literals unchanged, so literals in a trailing comment are still read as scripts
+- [Phase 54.6]: 54.6-25: ends_torn opens its own read handle; an unreadable log is not torn, so a write-only log takes its event without a prefix (prefix and line stay one write_all)
+- [Phase 54.6]: 54.6-25: follow_poll keeps dropping finish's error; finish now resets before writing, which makes that harmless
+- [Phase 54.6]: 54.6-26: cut-pr-branch removal and leak audit read names NUL-delimited; classifier and unmerged lists use core.quotePath=false (a name still quoted there fails safe)
 
 ## Roadmap Evolution
 
@@ -1508,12 +1541,38 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.5 P11 | 25min | 3 tasks | 3 files |
 | Phase 54.5 P12 | 30 min | 2 tasks | 2 files |
 | Phase 54.5 P14 | 30 min | 3 tasks | 3 files |
+| Phase 54.6 P01 | 15min | 2 tasks | 1 files |
+| Phase 54.6 P03 | 12min | 1 tasks | 9 files |
+| Phase 54.6 P04 | 5min | 2 tasks | 2 files |
+| Phase 54.6 P10 | 3min | 2 tasks | 1 files |
+| Phase 54.6 P11 | 12 min | 2 tasks | 2 files |
+| Phase 54.6 P12 | 4min | 2 tasks | 2 files |
+| Phase 54.6 P13 | 2min | 2 tasks | 3 files |
+| Phase 54.6 P14 | 9m | 3 tasks | 5 files |
+| Phase 54.6 P16 | 5 min | 3 tasks | 5 files |
+| Phase 54.6 P17 | 10min | 2 tasks | 4 files |
+| Phase 54.6 P18 | 6 min | 2 tasks | 1 files |
+| Phase 54.6 P02 | 12min | 3 tasks | 6 files |
+| Phase 54.6 P08 | 5min | 2 tasks | 3 files |
+| Phase 54.6 P15 | 9m | 2 tasks | 2 files |
+| Phase 54.6 P05 | 12m | 3 tasks | 3 files |
+| Phase 54.6 P09 | 15min | 2 tasks | 2 files |
+| Phase 54.6 P06 | 12min | 2 tasks | 5 files |
+| Phase 54.6 P07 | 12 min | 2 tasks | 3 files |
+| Phase 54.6 P19 | 15min | 3 tasks | 2 files |
+| Phase 54.6 P20 | 5 min | 3 tasks | 2 files |
+| Phase 54.6 P21 | 2min | 2 tasks | 2 files |
+| Phase 54.6 P22 | 12min | 2 tasks | 1 files |
+| Phase 54.6 P23 | 15min | 2 tasks | 1 files |
+| Phase 54.6 P24 | 7min | 2 tasks | 1 files |
+| Phase 54.6 P25 | 15min | 3 tasks | 4 files |
+| Phase 54.6 P26 | 12min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-07T00:17:44.091Z
-**Stopped at:** Phase 54.6 context gathered
-**Resume file:** .planning/phases/54.6-auto-answer-correctness-and-close-out-tooling/54.6-CONTEXT.md
+**Last session:** 2026-12-07T21:50:13.944Z
+**Stopped at:** Phase 54.6 complete, ready to plan Phase 54.7
+**Resume file:** None
 
 ## Operator Next Steps
 

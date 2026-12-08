@@ -285,8 +285,8 @@ fn score_all(
 }
 
 /// Score `entry` with precedents from `project_entries` other than itself
-/// (D-04, D-06), in the request the run sends. A `blocking-human` entry is
-/// never sent (D-08).
+/// (D-04, D-06), in the request the run sends. A `blocking-human` entry
+/// (D-08) and a not-sendable one (D-02) are never sent.
 fn score_entry(
     endpoint: &JevEndpoint,
     model: &str,
@@ -304,6 +304,9 @@ fn score_entry(
         kind: entry.kind,
         recommended: None,
     };
+    if !auto_answer::sendable(&spec) {
+        return ScoredEntry::not_sendable(entry);
+    }
     let chosen = corpus::select_precedent_entries(project_entries, &spec, Some(&entry.id));
     let precedent_ids: Vec<String> = chosen.iter().map(|chosen| chosen.id.clone()).collect();
     let precedents: Vec<Precedent> = chosen.iter().map(|chosen| chosen.precedent()).collect();

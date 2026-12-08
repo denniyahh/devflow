@@ -531,9 +531,10 @@ fn negotiate(requested: &str) -> &'static str {
 fn ask_tool_definition() -> Value {
     json!({
         "name": ASK_TOOL,
-        "description": "Ask the operator a question and wait for their answer. The call \
-            returns the option the operator chose, or a `pending` result naming a question_id \
-            to call again with while the question stays open.",
+        "description": "Ask the operator a question and wait for the answer. The call \
+            returns the chosen option and says who chose it (the operator, a standing answer, \
+            or Jev's auto-answer), or a `pending` result naming a question_id to call again \
+            with while the question stays open.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1054,18 +1055,20 @@ fn closed_error(ending: Ending, detail: &str) -> Value {
     ))
 }
 
+/// What an agent must know about an auto-answer: the operator did not give it.
+const AUTO_ANSWER_PROVENANCE: &str = "The operator did not answer this question. \
+     Record it as answered by auto-answer (Jev), not as an operator decision.";
+
 /// The tool result for an answered question, naming who answered it.
 fn answered_result(answer: &AskAnswer) -> Value {
     let by = &answer.answered_by;
     let text = match (answerer_kind(by), &answer.answer) {
         (AnswererKind::AutoAnswer, QuestionChoice::Option { option_id }) => format!(
-            "DevFlow auto-answer (Jev) chose option `{option_id}` on the operator's auto-answer policy."
+            "DevFlow auto-answer (Jev) chose option `{option_id}`. {AUTO_ANSWER_PROVENANCE}"
         ),
-        (AnswererKind::AutoAnswer, QuestionChoice::Text { text }) => {
-            format!(
-                "DevFlow auto-answer (Jev) answered on the operator's auto-answer policy: {text}"
-            )
-        }
+        (AnswererKind::AutoAnswer, QuestionChoice::Text { text }) => format!(
+            "DevFlow auto-answer (Jev) answered. {AUTO_ANSWER_PROVENANCE} Jev's answer: {text}"
+        ),
         (AnswererKind::Rule, QuestionChoice::Option { option_id }) => format!(
             "The operator's standing answer `{}` chose option `{option_id}`.",
             rule_name(by)
@@ -1812,6 +1815,16 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn the_tool_description_never_calls_every_answer_the_operators() {
+        let description = ask_tool_definition()["description"]
+            .as_str()
+            .expect("a string description")
+            .to_string();
+        assert!(!description.contains("the operator chose"), "{description}");
+        assert!(description.contains("Jev's auto-answer"), "{description}");
+    }
+
+    #[test]
     fn about_a_tenth_of_draws_fall_below_the_default_rate() {
         const DRAWS: usize = 2000;
         let below = (0..DRAWS)
@@ -2226,5 +2239,62 @@ mod tests {
                 assert_eq!(fields["rules"], json!(["a", "b"]), "{fields}");
             }
         }
+    }
+
+    /// The text of `answered_result` for an answer Jev gave.
+    fn auto_answered_text(answer: QuestionChoice) -> String {
+        let result = answered_result(&AskAnswer {
+            question_id: "q-1".to_string(),
+            answer,
+            answered_by: auto_answer::AUTO_ANSWERER.to_string(),
+            answered_at: unix_now(),
+        });
+        result["content"][0]["text"]
+            .as_str()
+            .expect("the result has a text")
+            .to_string()
+    }
+
+    /// The sentences every auto-answered result carries, and the old wording it must not.
+    fn assert_names_jev_and_not_the_operator(text: &str) {
+        assert!(text.contains("DevFlow auto-answer (Jev)"), "{text}");
+        assert!(
+            text.contains("The operator did not answer this question."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "Record it as answered by auto-answer (Jev), not as an operator decision."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("auto-answer policy"), "{text}");
+    }
+
+    #[test]
+    fn an_auto_answered_option_names_jev_and_not_the_operator() {
+        let text = auto_answered_text(QuestionChoice::Option {
+            option_id: "b".to_string(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
+        assert!(text.contains("`b`"), "{text}");
+    }
+
+    #[test]
+    fn an_auto_answered_text_names_jev_and_not_the_operator() {
+        let answer = "Größe\nzwei Zeilen";
+        let text = auto_answered_text(QuestionChoice::Text {
+            text: answer.to_string(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
+        assert!(text.ends_with(answer), "{text}");
+    }
+
+    #[test]
+    fn an_empty_auto_answered_text_still_names_jev() {
+        let text = auto_answered_text(QuestionChoice::Text {
+            text: String::new(),
+        });
+        assert_names_jev_and_not_the_operator(&text);
     }
 }

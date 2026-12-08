@@ -13,7 +13,7 @@ const SCOPED_DOCS: &[&str] = &[
 ];
 
 #[derive(Debug, Default, serde::Deserialize)]
-struct Allowlist {
+pub(crate) struct Allowlist {
     #[serde(default)]
     exceptions: Vec<AllowlistEntry>,
 }
@@ -37,7 +37,7 @@ fn validate_allowlist(allowlist: &Allowlist) -> Result<(), String> {
     Ok(())
 }
 
-fn load_allowlist() -> Allowlist {
+pub(crate) fn load_allowlist() -> Allowlist {
     let contents = std::fs::read_to_string(workspace_root().join("doc-check-allowlist.toml"))
         .expect("doc-check-allowlist.toml must be readable");
     let allowlist: Allowlist = toml::from_str(&contents).expect("allowlist must be valid TOML");
@@ -50,6 +50,16 @@ fn is_allowlisted(allowlist: &Allowlist, kind: &str, token: &str) -> bool {
         .exceptions
         .iter()
         .any(|entry| entry.kind == kind && entry.token == token)
+}
+
+/// The token of every allowlist entry of `kind`.
+pub(crate) fn allowlisted_tokens<'a>(allowlist: &'a Allowlist, kind: &str) -> Vec<&'a str> {
+    allowlist
+        .exceptions
+        .iter()
+        .filter(|entry| entry.kind == kind)
+        .map(|entry| entry.token.as_str())
+        .collect()
 }
 
 fn scoped_doc_paths() -> Vec<PathBuf> {
@@ -83,7 +93,7 @@ fn rust_source() -> String {
 
 /// Every `.rs` file under `<workspace>/crates`, both crates, src and tests,
 /// in sorted order.
-fn rust_file_paths() -> Vec<PathBuf> {
+pub(crate) fn rust_file_paths() -> Vec<PathBuf> {
     fn visit(dir: &Path, files: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -241,7 +251,7 @@ fn source_contains_path_shape(source: &str, token: &str) -> bool {
     !fragments.is_empty() && fragments.iter().all(|fragment| source.contains(fragment))
 }
 
-fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -560,7 +570,7 @@ const REMOVED_STATE_FIELD: &str = concat!("monitor", "_pid");
 
 /// Lines that survive comment stripping, numbered from 1: a line whose trimmed
 /// start is `//` (doc comments included) is dropped.
-fn uncommented_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+pub(crate) fn uncommented_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.lines()
         .enumerate()
         .filter(|(_, line)| !line.trim_start().starts_with("//"))

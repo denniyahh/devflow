@@ -171,6 +171,96 @@ impl Fixture {
     fn short(&self, sha: &str) -> String {
         self.git(&["rev-parse", "--short", sha])
     }
+
+    /// Writes `content` to `path`, commits it as `subject` and returns the
+    /// commit's full SHA.
+    fn write_commit(&self, subject: &str, path: &str, content: &str) -> String {
+        let file = self.work().join(path);
+        std::fs::create_dir_all(file.parent().expect("a file has a parent"))
+            .expect("create the file's directory");
+        std::fs::write(&file, content).expect("write file");
+        self.git(&["add", "--", path]);
+        self.git(&["commit", "-q", "-m", subject]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// Points branch `name` at `start` and checks it out.
+    fn branch_from(&self, name: &str, start: &str) {
+        self.git(&["checkout", "-q", "-B", name, start]);
+    }
+
+    /// Commits `content` to `path` on `develop`, pushes it to `origin` and
+    /// returns to the branch that was checked out.
+    fn advance_develop(&self, subject: &str, path: &str, content: &str) {
+        let current = self.git(&["symbolic-ref", "--short", "HEAD"]);
+        self.git(&["checkout", "-q", "develop"]);
+        self.write_commit(subject, path, content);
+        self.git(&["push", "-q", "origin", "develop"]);
+        self.git(&["checkout", "-q", &current]);
+    }
+}
+
+/// The header the cutter prints above paths it cannot explain; close-phase.sh
+/// stops on it.
+const FIDELITY_WARNING: &str = "warning: these paths do not match";
+/// The header the cutter prints above paths whose difference from the phase
+/// branch comes only from the base.
+const FIDELITY_BENIGN: &str = "==> Fidelity: these paths differ from";
+
+/// The indented paths listed under the first stdout line starting with
+/// `header`, or nothing when no such line is printed.
+fn listed_under(out: &Output, header: &str) -> Vec<String> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip_while(|line| !line.starts_with(header))
+        .skip(1)
+        .map_while(|line| line.strip_prefix("  "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `count` lines `line N`, with the given 1-based lines replaced.
+fn numbered(count: usize, edits: &[(usize, &str)]) -> String {
+    (1..=count)
+        .map(|number| {
+            edits.iter().find(|(line, _)| *line == number).map_or_else(
+                || format!("line {number}\n"),
+                |(_, text)| format!("{text}\n"),
+            )
+        })
+        .collect()
+}
+
+/// Asserts the cut passed, printed no fidelity warning, and reported `path`
+/// as differing only by the base.
+fn assert_benign(out: &Output, path: &str) {
+    assert!(out.status.success(), "the cut must pass: {}", describe(out));
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains(FIDELITY_WARNING),
+        "a difference that comes only from the base must not be reported as a mismatch: {}",
+        describe(out)
+    );
+    assert!(
+        listed_under(out, FIDELITY_BENIGN).iter().any(|p| p == path),
+        "{path} must be listed as differing only by the base: {}",
+        describe(out)
+    );
+}
+
+/// Asserts the cut passed and printed the fidelity warning naming `path`.
+fn assert_mismatch(out: &Output, path: &str) {
+    assert!(
+        out.status.success(),
+        "the cut reports a mismatch and still exits 0: {}",
+        describe(out)
+    );
+    assert!(
+        listed_under(out, FIDELITY_WARNING)
+            .iter()
+            .any(|p| p == path),
+        "{path} must be listed under the fidelity warning: {}",
+        describe(out)
+    );
 }
 
 /// The script's `  skipped <short-sha> <subject>` stderr lines, as
@@ -360,6 +450,32 @@ fn a_skipped_planning_only_commit_is_not_listed() {
     );
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("chore(notes): planning"),
+        "a commit that touches only forbidden paths must not be listed: {}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn a_skipped_non_ascii_planning_only_commit_is_not_listed() {
+    let fixture = Fixture::new();
+    fixture.commit(SENTINEL, &["src/sentinel.txt"]);
+    fixture.commit("chore(notes): größe", &[".planning/größe.md"]);
+
+    let out = fixture.cut(&[]);
+
+    assert!(
+        out.status.success(),
+        "the cut must pass: {}",
+        describe(&out)
+    );
+    assert_eq!(
+        fixture.pr_subjects(),
+        [SENTINEL],
+        "the planning-only commit must not be replayed: {}",
+        describe(&out)
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("chore(notes): größe"),
         "a commit that touches only forbidden paths must not be listed: {}",
         describe(&out)
     );
@@ -820,6 +936,52 @@ fn without_a_phase_every_commit_is_replayed_minus_its_forbidden_paths() {
     );
 }
 
+/// The PR branch's paths, read NUL-delimited so git's quoting of non-ASCII
+/// and special names cannot hide one from the check.
+fn pr_tree_paths(fixture: &Fixture) -> Vec<String> {
+    let out = fixture.try_git(&["ls-tree", "-r", "-z", "--name-only", PR_BRANCH]);
+    assert!(out.status.success(), "ls-tree: {}", describe(&out));
+    out.stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
+}
+
+/// Replays a phase commit touching `src/c.txt` and `forbidden`, and checks
+/// the PR branch holds the code file and nothing under `.planning/`.
+fn assert_forbidden_path_removed(forbidden: &str) {
+    let fixture = Fixture::new();
+    fixture.commit("fix(52.1-review): mixed", &["src/c.txt", forbidden]);
+
+    let out = fixture.cut(&[]);
+
+    assert!(
+        out.status.success(),
+        "the cut must pass: {}",
+        describe(&out)
+    );
+    let paths = pr_tree_paths(&fixture);
+    assert!(
+        paths.iter().any(|path| path == "src/c.txt"),
+        "the code file must be replayed: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.starts_with(".planning/")),
+        "no forbidden path may reach the PR branch: {paths:?}"
+    );
+}
+
+#[test]
+fn a_non_ascii_forbidden_path_in_a_replayed_commit_is_removed() {
+    assert_forbidden_path_removed(".planning/größe.md");
+}
+
+#[test]
+fn a_forbidden_path_git_still_quotes_is_removed() {
+    assert_forbidden_path_removed(".planning/back\\slash.md");
+}
+
 #[test]
 fn an_inferred_pr_branch_preserves_a_hyphenated_slug() {
     let fixture = Fixture::new();
@@ -867,4 +1029,194 @@ fn an_inferred_pr_branch_strips_the_resolved_workspace_handle() {
         "the inferred branch must strip the full handle: {}",
         describe(&out)
     );
+}
+
+#[test]
+fn a_declared_workspace_divergence_is_not_reported_as_a_mismatch() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: ignore", ".gitignore", "target/\n*.log\n");
+    fixture.branch_from("workspace/fixture", "develop");
+    fixture.write_commit(
+        "chore: workspace-only ignore",
+        ".gitignore",
+        ".workspace-only\ntarget/\n*.log\n",
+    );
+    fixture.branch_from(PHASE_BRANCH, "workspace/fixture");
+    fixture.write_commit(
+        "feat(52.1): ignore calibration",
+        ".gitignore",
+        ".workspace-only\ntarget/\n*.log\n.devflow/calibration\n.devflow/calibration.lock\n",
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_benign(&out, ".gitignore");
+}
+
+#[test]
+fn a_path_that_differs_only_by_develop_moving_is_not_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: f", "f.rs", &numbered(10, &[]));
+    fixture.branch_from(PHASE_BRANCH, "develop");
+    fixture.write_commit(
+        "feat(52.1): head of f",
+        "f.rs",
+        &numbered(10, &[(1, "phase 1"), (2, "phase 2")]),
+    );
+    fixture.advance_develop(
+        "fix: tail of f",
+        "f.rs",
+        &numbered(10, &[(8, "develop 8"), (9, "develop 9")]),
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_benign(&out, "f.rs");
+}
+
+#[test]
+fn phase_work_from_before_the_fork_is_not_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: g", "g.rs", &numbered(10, &[]));
+    fixture.branch_from("workspace/fixture", "develop");
+    fixture.write_commit(
+        "chore: workspace g",
+        "g.rs",
+        &numbered(10, &[(10, "workspace 10")]),
+    );
+    fixture.write_commit(
+        "feat(52.1): head of g",
+        "g.rs",
+        &numbered(10, &[(1, "phase 1"), (10, "workspace 10")]),
+    );
+    fixture.branch_from(PHASE_BRANCH, "workspace/fixture");
+    fixture.write_commit(
+        "fix(52.1): middle of g",
+        "g.rs",
+        &numbered(10, &[(1, "phase 1"), (5, "phase 5"), (10, "workspace 10")]),
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_benign(&out, "g.rs");
+}
+
+#[test]
+fn a_dropped_phase_hunk_on_a_drifted_path_is_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: h", "h.rs", &numbered(15, &[]));
+    fixture.branch_from(PHASE_BRANCH, "develop");
+    fixture.write_commit(
+        "feat(52.1): head of h",
+        "h.rs",
+        &numbered(15, &[(1, "phase 1")]),
+    );
+    fixture.write_commit(
+        "chore: middle of h",
+        "h.rs",
+        &numbered(15, &[(1, "phase 1"), (7, "unscoped 7")]),
+    );
+    fixture.advance_develop(
+        "fix: tail of h",
+        "h.rs",
+        &numbered(15, &[(13, "develop 13")]),
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "h.rs");
+}
+
+#[test]
+fn a_whitespace_only_difference_in_a_replayed_hunk_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add k", "k.rs", "let x = 1;\n");
+    fixture.write_commit("chore: trailing space in k", "k.rs", "let x = 1; \n");
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "k.rs");
+}
+
+#[test]
+fn a_mode_only_difference_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add m", "m.sh", "echo m\n");
+    // The bit is set on disk too, so the working tree stays clean for the cut.
+    devflow_core::test_support::write_executable(&fixture.work().join("m.sh"), "echo m\n");
+    fixture.git(&["update-index", "--chmod=+x", "m.sh"]);
+    fixture.git(&["commit", "-q", "-m", "chore: make m executable"]);
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "m.sh");
+}
+
+#[test]
+fn a_mode_change_with_an_unreplayed_binary_rewrite_is_reported() {
+    let fixture = Fixture::new();
+    fixture.advance_develop("chore: m", "m.sh", "echo m\n");
+    fixture.branch_from(PHASE_BRANCH, "develop");
+    // The bit is set on disk too, so the working tree stays clean for the cut.
+    devflow_core::test_support::write_executable(&fixture.work().join("m.sh"), "echo m\n");
+    fixture.git(&["update-index", "--chmod=+x", "m.sh"]);
+    fixture.git(&["commit", "-q", "-m", "feat(52.1): make m executable"]);
+    // Overwriting the file keeps its executable bit.
+    fixture.write_commit("chore: rewrite m as binary", "m.sh", "m\0binary\n");
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "m.sh");
+}
+
+#[test]
+fn a_textconv_driver_cannot_hide_a_whitespace_difference() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add k", "k.rs", "let x = 1;\n");
+    fixture.write_commit("chore: trailing space in k", "k.rs", "let x = 1; \n");
+    fixture.git(&["config", "diff.trim.textconv", "sed 's/[[:space:]]*$//'"]);
+    // Repository-local attributes, so no committed path joins the cut.
+    std::fs::write(
+        fixture.work().join(".git/info/attributes"),
+        "k.rs diff=trim\n",
+    )
+    .expect("write the attributes");
+    let driven = fixture.git(&["diff", "HEAD~1", "HEAD", "--", "k.rs"]);
+    assert!(
+        !driven
+            .lines()
+            .any(|line| line.starts_with('+') && line.contains("let x = 1;")),
+        "the textconv driver must hide the trailing space: {driven:?}"
+    );
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "k.rs");
+}
+
+#[test]
+fn a_dropped_hunk_in_a_non_ascii_path_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add größe", "größe.txt", "line 1\n");
+    fixture.write_commit("chore: more größe", "größe.txt", "line 1\nline 2\n");
+
+    let out = fixture.cut(&[]);
+
+    assert_mismatch(&out, "größe.txt");
+}
+
+#[test]
+fn a_path_git_still_quotes_is_reported() {
+    let fixture = Fixture::new();
+    fixture.write_commit("feat(52.1): add back\\slash", "back\\slash.txt", "line 1\n");
+    fixture.write_commit(
+        "chore: more back\\slash",
+        "back\\slash.txt",
+        "line 1\nline 2\n",
+    );
+
+    let out = fixture.cut(&[]);
+
+    // Git C-quotes a name holding a backslash even under core.quotePath=false.
+    assert_mismatch(&out, r#""back\\slash.txt""#);
 }

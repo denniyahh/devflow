@@ -11,6 +11,7 @@
 //! This module is pure: it builds the request, parses the response and
 //! applies the rule. The HTTP call and the event writes live with the caller.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -244,6 +245,10 @@ pub enum EscalateReason {
     /// for and has no explicit or approved thresholds: every question is
     /// scored and escalated so the calibration window can fill (R1-C2).
     UnmeasuredModel,
+    /// The question's text or an option label is empty once the
+    /// recommendation is removed, or an option id carries a recommendation,
+    /// so the question cannot be sent to Jev (D-02).
+    NotSendable,
 }
 
 impl EscalateReason {
@@ -257,6 +262,7 @@ impl EscalateReason {
             EscalateReason::SingleOption => "single_option",
             EscalateReason::CalibratedEscalateAll => "calibrated_escalate_all",
             EscalateReason::UnmeasuredModel => "unmeasured_model",
+            EscalateReason::NotSendable => "not_sendable",
         }
     }
 }
@@ -401,8 +407,10 @@ pub fn jev_request(spec: &QuestionSpec, precedents: &[Precedent], model: &str) -
         "question".into(),
         json!(strip_recommendation(&spec.question)),
     );
-    if let Some(context) = &spec.context {
-        state.insert("context".into(), json!(strip_recommendation(context)));
+    if let Some(context) = spec.context.as_deref().map(strip_recommendation)
+        && has_content(&context)
+    {
+        state.insert("context".into(), json!(context));
     }
     state.insert("options".into(), options_state(&spec.options));
     let precedents: Vec<Value> = precedents.iter().map(precedent_state).collect();
@@ -422,19 +430,16 @@ pub fn jev_request(spec: &QuestionSpec, precedents: &[Precedent], model: &str) -
     })
 }
 
-/// The options as Jev's `state` carries them.
+/// The options as Jev's `state` carries them, each label and description
+/// without its recommendation; a description left without content is omitted.
 fn options_state(options: &[QuestionOption]) -> Value {
     let options = options
         .iter()
         .map(|option| {
             let mut entry = Map::new();
             entry.insert("id".into(), json!(option.id));
-            entry.insert(
-                "label".into(),
-                json!(strip_recommended_marker(&option.label).0),
-            );
-            if let Some(description) = &option.description {
-                let description = strip_recommended_marker(description).0;
+            entry.insert("label".into(), json!(strip_recommendation(&option.label)));
+            if let Some(description) = stripped_description(option) {
                 entry.insert("description".into(), json!(description));
             }
             Value::Object(entry)
@@ -443,54 +448,82 @@ fn options_state(options: &[QuestionOption]) -> Value {
     Value::Array(options)
 }
 
-/// One precedent as Jev's `state` carries it.
+/// One precedent as Jev's `state` carries it, its question stripped like the
+/// live one (#356).
 pub(crate) fn precedent_state(precedent: &Precedent) -> Value {
     let answer = match &precedent.answer {
         PrecedentAnswer::Option { option_id } => json!({"option": option_id}),
         PrecedentAnswer::OwnWords { text } => json!({"own_words": text}),
     };
     json!({
-        "question": precedent.question,
+        "question": strip_recommendation(&precedent.question),
         "options": options_state(&precedent.options),
         "operator_answer": answer,
     })
 }
 
-/// Line prefixes, compared ignoring ASCII case, that mark a line of free
-/// text as a recommendation (D-10).
-const RECOMMENDATION_LINE_PREFIXES: [&str; 2] = ["Recommended:", "I recommend"];
-
-/// Whether `line`, leading whitespace aside, starts with a recommendation
-/// prefix.
-fn is_recommendation_line(line: &str) -> bool {
-    let line = line.trim_start();
-    RECOMMENDATION_LINE_PREFIXES.iter().any(|prefix| {
-        line.get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-    })
-}
-
-/// Free text (a question or its context) without the recommendation (D-10):
-/// a recommendation line is dropped and a marker is stripped from every
-/// other line, which keep their order. Work is per line because
-/// [`strip_recommended_marker`] collapses whitespace, newlines included.
-/// Text with no recommendation is returned unchanged.
+/// Free text without its recommendation (D-01): on every line that holds a
+/// marker ([`recommended_group`]) each marker is removed, parentheses
+/// included, and the rest of the line is kept; where a space stood on both
+/// sides of a marker the doubled space collapses to one, and the line is
+/// trimmed at both ends. A stripped line left with no letter or digit is
+/// dropped. Lines keep their order. Text with no marker is returned
+/// unchanged; whitespace-only text is returned empty.
 fn strip_recommendation(text: &str) -> String {
-    let mut changed = false;
-    let mut kept = Vec::new();
-    for line in text.lines() {
-        if is_recommendation_line(line) {
-            changed = true;
-            continue;
-        }
-        let (stripped, removed) = strip_recommended_marker(line);
-        changed |= removed;
-        kept.push(stripped);
+    if text.trim().is_empty() {
+        return String::new();
     }
-    if !changed {
+    if !text.lines().any(|line| recommended_group(line).is_some()) {
         return text.to_string();
     }
-    kept.join("\n")
+    text.lines()
+        .filter_map(|line| {
+            if recommended_group(line).is_none() {
+                return Some(line.to_string());
+            }
+            let kept = strip_recommended_groups(line);
+            has_content(&kept).then_some(kept)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `line` with every [`recommended_group`] removed, the doubled space each
+/// leaves collapsed to one, and both ends trimmed.
+fn strip_recommended_groups(line: &str) -> String {
+    let mut kept = line.to_string();
+    while let Some(group) = recommended_group(&kept) {
+        let before = &kept[..group.start];
+        let after = &kept[group.end..];
+        let after = if before.ends_with(char::is_whitespace) {
+            after.trim_start()
+        } else {
+            after
+        };
+        kept = format!("{before}{after}");
+    }
+    kept.trim().to_string()
+}
+
+/// Whether `text` holds a letter or a digit.
+fn has_content(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// The byte range of the first recommendation marker on `line`: a `(` whose
+/// text starts with the word `recommended`, in any ASCII case, after
+/// optional whitespace ([`starts_with_recommended`], the same group test the
+/// public stripper uses), through its first `)`, or to the end of the line
+/// when it is never closed. D-01 rules 1 and 2, operator decision
+/// 2026-12-08: no other form is a marker, and only the parenthetical goes.
+fn recommended_group(line: &str) -> Option<Range<usize>> {
+    let (open, _) = line
+        .char_indices()
+        .find(|&(index, ch)| ch == '(' && starts_with_recommended(&line[index + 1..]))?;
+    let end = line[open..]
+        .find(')')
+        .map_or(line.len(), |close| open + close + 1);
+    Some(open..end)
 }
 
 /// `text` without a recommendation marker, and whether one was removed (D-10).
@@ -552,13 +585,22 @@ fn trailing_recommended_dash(text: &str) -> Option<usize> {
     })
 }
 
-/// An option's `pick` criterion: `label — description`, or the label alone.
+/// An option's `pick` criterion, both parts without their recommendation:
+/// `label — description`, or the label alone when the description is absent
+/// or left without content.
 fn criterion(option: &QuestionOption) -> String {
-    let (label, _) = strip_recommended_marker(&option.label);
-    match &option.description {
-        Some(description) => format!("{label} — {}", strip_recommended_marker(description).0),
+    let label = strip_recommendation(&option.label);
+    match stripped_description(option) {
+        Some(description) => format!("{label} — {description}"),
         None => label,
     }
+}
+
+/// An option's description without its recommendation, or `None` when it is
+/// absent or left without a letter or digit.
+fn stripped_description(option: &QuestionOption) -> Option<String> {
+    let description = strip_recommendation(option.description.as_deref()?);
+    has_content(&description).then_some(description)
 }
 
 /// The scores a Jev response gives `spec`. A missing or malformed field is a
@@ -722,7 +764,8 @@ pub fn decide(scores: &JevScores, config: &AutoAnswerConfig) -> AutoAnswerOutcom
 }
 
 /// The outcome of a question that is not sent to Jev at all: a
-/// `blocking-human` question (D-08), then any question while a threshold is
+/// `blocking-human` question (D-08), then a question that is not
+/// [`sendable`] (D-02), then any question while a threshold is
 /// unset (D-07) unless shadow scoring keeps it scored, then a question with a single option, which Jev could only
 /// pick. `None` means the question is to be scored.
 pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<AutoAnswerOutcome> {
@@ -735,6 +778,9 @@ pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<Auto
     if spec.kind == QuestionKind::BlockingHuman {
         return skip(EscalateReason::BlockingHuman);
     }
+    if !sendable(spec) {
+        return skip(EscalateReason::NotSendable);
+    }
     let unset = config.threshold.is_none() || config.pre_check_threshold.is_none();
     if unset && config.shadow_scoring.is_none() {
         return skip(EscalateReason::NoThreshold);
@@ -745,16 +791,100 @@ pub fn pre_decide(spec: &QuestionSpec, config: &AutoAnswerConfig) -> Option<Auto
     None
 }
 
+/// Whether `spec` can be sent to Jev (D-02): its question and every option
+/// label keep a letter or digit once the recommendation is removed, and no
+/// option id carries a recommendation (`recommend`, ignoring ASCII case).
+pub fn sendable(spec: &QuestionSpec) -> bool {
+    text_sendable(&spec.question) && options_sendable(&spec.options)
+}
+
+/// Whether `precedent` can be sent to Jev (D-02): the [`sendable`] test on
+/// its question and options, and its recorded answer id carries no
+/// recommendation.
+pub(crate) fn precedent_sendable(precedent: &Precedent) -> bool {
+    let answer_sendable = match &precedent.answer {
+        PrecedentAnswer::Option { option_id } => !id_carries_recommendation(option_id),
+        PrecedentAnswer::OwnWords { .. } => true,
+    };
+    answer_sendable && text_sendable(&precedent.question) && options_sendable(&precedent.options)
+}
+
+/// Whether every option label keeps content once the recommendation is
+/// removed and no option id carries a recommendation (D-02).
+fn options_sendable(options: &[QuestionOption]) -> bool {
+    options
+        .iter()
+        .all(|option| text_sendable(&option.label) && !id_carries_recommendation(&option.id))
+}
+
+/// Whether `text` keeps a letter or digit once its recommendation is removed,
+/// judged on the same stripped text the Jev request carries.
+fn text_sendable(text: &str) -> bool {
+    has_content(&strip_recommendation(text))
+}
+
+/// Whether an option id names a recommendation: it contains `recommend`,
+/// ignoring ASCII case.
+fn id_carries_recommendation(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("recommend")
+}
+
 /// Whether `score` reaches `threshold` (D-24's `>=`). A NaN never reaches.
 pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
     score >= threshold
 }
+
+/// Recommendation inputs that D-01 rules 1 and 2, as amended by the operator
+/// decision of 2026-12-08, still cut, each with what it keeps: only the
+/// parenthetical that starts with `recommended` goes, with the doubled space
+/// it leaves collapsed and the line trimmed at both ends; markup before the
+/// `(` stays, and a line left with no letter or digit is dropped. Every other
+/// form reaches Jev unchanged and is pinned in `tests::jev_only_stripper`.
+#[cfg(test)]
+pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
+    ("(Recommended) Use SQLite", "Use SQLite"),
+    ("(Recommended: b) Which layout?", "Which layout?"),
+    ("Which layout? (Recommended)", "Which layout?"),
+    ("Which layout? (recommended)", "Which layout?"),
+    ("Which layout? (Recommended by researcher)", "Which layout?"),
+    ("- (Recommended) b", "- b"),
+    ("1) (recommended) b", "1) b"),
+    ("> ( Recommended ) b", "> b"),
+    ("(Recommended)", ""),
+    ("(Recommended: b)", ""),
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MODEL: &str = "jev-1.14.0";
+
+    /// A label with `suffix` after it, as a stripped label must read.
+    fn sqlite_label(suffix: &str) -> String {
+        format!("Use SQLite {suffix}").trim_end().to_string()
+    }
+
+    /// Fails when the serialised `request` holds the word `recommend`.
+    fn assert_no_recommendation(request: &Value, input: &str, surface: &str) {
+        let body = serde_json::to_string(request)
+            .expect("the request serializes")
+            .to_ascii_lowercase();
+        assert!(
+            !body.contains("recommend"),
+            "input {input:?} as the {surface} reached Jev: {body}"
+        );
+    }
+
+    fn precedent_asking(question: &str, label: &str) -> Precedent {
+        Precedent {
+            question: question.to_string(),
+            options: vec![option("a", label, None)],
+            answer: PrecedentAnswer::Option {
+                option_id: "a".to_string(),
+            },
+        }
+    }
 
     fn option(id: &str, label: &str, description: Option<&str>) -> QuestionOption {
         QuestionOption {
@@ -932,6 +1062,80 @@ mod tests {
     }
 
     #[test]
+    fn a_question_without_sendable_text_escalates_as_not_sendable() {
+        let config = AutoAnswerConfig::with_thresholds(Some(0.0), Some(0.0));
+        let not_sendable = Some(AutoAnswerOutcome::Escalated {
+            reason: EscalateReason::NotSendable,
+            scores: None,
+        });
+        let with_option_b = |id: &str, label: &str| {
+            spec(
+                vec![option("a", "Flat", None), option(id, label, None)],
+                None,
+            )
+        };
+        let with_question = |question: &str| QuestionSpec {
+            question: question.to_string(),
+            ..two_options()
+        };
+        let mut cases: Vec<(QuestionSpec, String, &str)> = Vec::new();
+        for &(input, kept) in RECOMMENDATION_CASES {
+            cases.push((
+                with_option_b(input, "Nested"),
+                input.to_string(),
+                "option id",
+            ));
+            if kept.is_empty() {
+                cases.push((with_question(input), input.to_string(), "question"));
+                cases.push((with_option_b("b", input), input.to_string(), "label"));
+            }
+        }
+        cases.push((with_question("**"), "**".to_string(), "question"));
+        cases.push((
+            with_option_b("b", "(Recommended)"),
+            "(Recommended)".to_string(),
+            "label",
+        ));
+        cases.push((
+            with_option_b("recommended-a", "Nested"),
+            "recommended-a".to_string(),
+            "option id",
+        ));
+        for (spec, input, surface) in cases {
+            assert_eq!(
+                pre_decide(&spec, &config),
+                not_sendable,
+                "input {input:?} as the {surface} was not escalated as not_sendable"
+            );
+        }
+        assert_eq!(EscalateReason::NotSendable.as_str(), "not_sendable");
+    }
+
+    #[test]
+    fn a_neutral_question_is_sendable() {
+        assert!(sendable(&two_options()), "two neutral options");
+        for id in ["rec-a", "a"] {
+            let spec = spec(
+                vec![option(id, "Flat", None), option("b", "Nested", None)],
+                None,
+            );
+            assert!(sendable(&spec), "id {id:?} is not a recommendation");
+        }
+        let marked = QuestionSpec {
+            question: "Which layout? (Recommended: b)".to_string(),
+            ..two_options()
+        };
+        assert!(
+            sendable(&marked),
+            "a question that keeps text is sent stripped"
+        );
+        assert_eq!(
+            jev_request(&marked, &[], MODEL)["state"]["question"],
+            "Which layout?"
+        );
+    }
+
+    #[test]
     fn a_blocking_human_question_is_never_scored() {
         let config = AutoAnswerConfig::with_thresholds(Some(0.0), Some(0.0));
         let of_kind = |kind| QuestionSpec {
@@ -1061,15 +1265,18 @@ mod tests {
     fn a_recommendation_line_in_the_context_never_reaches_jev() {
         let spec = QuestionSpec {
             context: Some(
-                "planning\nRecommended: b\n  I recommend the nested layout.\nkeep the old path"
+                "planning\n(Recommended: b)\n  (Recommended by the researcher: the nested layout.)\nkeep the old path"
                     .to_string(),
             ),
             ..two_options()
         };
         let request = jev_request(&spec, &[], MODEL);
         let serialized = serde_json::to_string(&request).expect("the request serializes");
-        assert!(!serialized.contains("Recommended: b"), "{serialized}");
-        assert!(!serialized.contains("I recommend"), "{serialized}");
+        assert!(!serialized.contains("(Recommended: b)"), "{serialized}");
+        assert!(
+            !serialized.contains("(Recommended by the researcher"),
+            "{serialized}"
+        );
         assert_eq!(request["state"]["context"], "planning\nkeep the old path");
     }
 
@@ -1077,7 +1284,7 @@ mod tests {
     fn a_recommended_marker_in_the_question_never_reaches_jev() {
         let spec = QuestionSpec {
             question: "Which layout? (Recommended: b)".to_string(),
-            context: Some("planning [recommended]".to_string()),
+            context: Some("planning (recommended)".to_string()),
             ..two_options()
         };
         let request = jev_request(&spec, &[], MODEL);
@@ -1101,15 +1308,417 @@ mod tests {
                 (stripped.to_string(), true),
                 "{label}"
             );
+            // Only a parenthetical is a Jev marker (D-01 rule 1): the bracket
+            // and dash forms reach Jev unchanged by decision.
+            let jev_label = if label.contains('(') { stripped } else { label };
             let spec = spec(vec![option("a", label, None)], None);
             let request = jev_request(&spec, &[], MODEL);
-            assert_eq!(request["questions"]["pick"]["criteria"]["a"], stripped);
+            assert_eq!(
+                request["questions"]["pick"]["criteria"]["a"], jev_label,
+                "{label}"
+            );
         }
         for kept in [
             "The recommended Rust layout",
             "Keep it (not recommended for CI)",
         ] {
             assert_eq!(strip_recommended_marker(kept), (kept.to_string(), false));
+        }
+    }
+
+    #[test]
+    fn the_public_marker_stripper_leaves_an_emphasised_marker_unchanged() {
+        for input in ["Use SQLite (**Recommended**)", "Use SQLite — _Recommended_"] {
+            assert_eq!(
+                strip_recommended_marker(input),
+                (input.to_string(), false),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_recommendation_reaches_jev_from_the_question_or_context() {
+        for &(input, kept) in RECOMMENDATION_CASES {
+            let spec = QuestionSpec {
+                question: input.to_string(),
+                ..two_options()
+            };
+            let request = jev_request(&spec, &[], MODEL);
+            assert_no_recommendation(&request, input, "question");
+            assert_eq!(request["state"]["question"], kept, "question {input:?}");
+
+            let spec = QuestionSpec {
+                context: Some(format!("{input}\nkeep the old path")),
+                ..two_options()
+            };
+            let request = jev_request(&spec, &[], MODEL);
+            assert_no_recommendation(&request, input, "context");
+            let context = if kept.is_empty() {
+                "keep the old path".to_string()
+            } else {
+                format!("{kept}\nkeep the old path")
+            };
+            assert_eq!(request["state"]["context"], context, "context {input:?}");
+        }
+    }
+
+    #[test]
+    fn no_recommendation_reaches_jev_from_an_option_label_or_description() {
+        for &(input, kept) in RECOMMENDATION_CASES {
+            let label = sqlite_label(kept);
+            let labelled = spec(
+                vec![
+                    option("a", &format!("Use SQLite {input}"), None),
+                    option("b", "Nested", None),
+                ],
+                None,
+            );
+            let request = jev_request(&labelled, &[], MODEL);
+            assert_no_recommendation(&request, input, "label");
+            assert_eq!(
+                request["state"]["options"][0]["label"], label,
+                "label {input:?}"
+            );
+            let criterion = request["questions"]["pick"]["criteria"]["a"]
+                .as_str()
+                .expect("the criterion is a string");
+            assert!(
+                criterion.starts_with(&label),
+                "criterion {criterion:?} for label {input:?}"
+            );
+
+            let described = spec(
+                vec![
+                    option("a", "Flat", Some(input)),
+                    option("b", "Nested", None),
+                ],
+                None,
+            );
+            let request = jev_request(&described, &[], MODEL);
+            assert_no_recommendation(&request, input, "description");
+            let entry = &request["state"]["options"][0];
+            let criterion = &request["questions"]["pick"]["criteria"]["a"];
+            if kept.is_empty() {
+                assert!(
+                    entry.get("description").is_none(),
+                    "description {input:?}: {entry}"
+                );
+                assert_eq!(criterion, "Flat", "criterion for description {input:?}");
+            } else {
+                assert_eq!(entry["description"], kept, "description {input:?}");
+                assert_eq!(*criterion, format!("Flat — {kept}"), "criterion {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_recommendation_reaches_jev_from_a_precedent() {
+        for &(input, kept) in RECOMMENDATION_CASES {
+            let precedents = [precedent_asking(input, &format!("Use SQLite {input}"))];
+            let request = jev_request(&two_options(), &precedents, MODEL);
+            assert_no_recommendation(&request, input, "precedent");
+            let precedent = &request["state"]["precedents"][0];
+            assert_eq!(precedent["question"], kept, "precedent question {input:?}");
+            assert_eq!(
+                precedent["options"][0]["label"],
+                sqlite_label(kept),
+                "precedent label {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn neutral_text_reaches_jev_unchanged() {
+        for text in [
+            "The recommended Rust layout",
+            "Keep it (not recommended for CI)",
+        ] {
+            let spec = QuestionSpec {
+                question: text.to_string(),
+                context: Some(text.to_string()),
+                ..spec(
+                    vec![option("a", text, Some(text)), option("b", "Nested", None)],
+                    None,
+                )
+            };
+            let precedents = [precedent_asking(text, text)];
+            let request = jev_request(&spec, &precedents, MODEL);
+            let state = &request["state"];
+            assert_eq!(state["question"], text, "question");
+            assert_eq!(state["context"], text, "context");
+            assert_eq!(state["options"][0]["label"], text, "label");
+            assert_eq!(state["options"][0]["description"], text, "description");
+            assert_eq!(
+                state["precedents"][0]["question"], text,
+                "precedent question"
+            );
+            assert_eq!(
+                state["precedents"][0]["options"][0]["label"], text,
+                "precedent label"
+            );
+        }
+        let neutral = Precedent {
+            question: "Which layout?".to_string(),
+            options: vec![option("a", "Flat", Some("one module"))],
+            answer: PrecedentAnswer::Option {
+                option_id: "a".to_string(),
+            },
+        };
+        assert_eq!(
+            precedent_state(&neutral),
+            json!({
+                "question": "Which layout?",
+                "options": [{"id": "a", "label": "Flat", "description": "one module"}],
+                "operator_answer": {"option": "a"},
+            })
+        );
+    }
+
+    #[test]
+    fn stripping_keeps_non_ascii_text_before_the_marker() {
+        let spec = spec(
+            vec![
+                option("a", "Größe (Recommended: b)", None),
+                option("b", "Größe(Recommended)", None),
+            ],
+            None,
+        );
+        let request = jev_request(&spec, &[], MODEL);
+        assert_eq!(request["state"]["options"][0]["label"], "Größe");
+        assert_eq!(request["state"]["options"][1]["label"], "Größe");
+        assert_eq!(strip_recommendation("Résumé layout"), "Résumé layout");
+        assert_eq!(strip_recommendation("(RECOMMENDED) b"), "b");
+        assert_eq!(strip_recommendation("(recommended) b"), "b");
+    }
+
+    #[test]
+    fn stripping_empty_input_returns_empty() {
+        assert_eq!(strip_recommendation(""), "");
+        assert_eq!(strip_recommendation("   "), "");
+        for markup in ["-", "**", " — "] {
+            assert!(!has_content(markup), "{markup:?}");
+        }
+    }
+
+    #[test]
+    fn a_description_or_context_left_empty_is_omitted() {
+        let spec = QuestionSpec {
+            context: Some("(Recommended: b)".to_string()),
+            ..spec(
+                vec![
+                    option("a", "Flat", Some("(Recommended)")),
+                    option("b", "Nested", None),
+                ],
+                None,
+            )
+        };
+        let request = jev_request(&spec, &[], MODEL);
+        let state = &request["state"];
+        assert!(state.get("context").is_none(), "context: {state}");
+        assert!(state["options"][0].get("description").is_none(), "{state}");
+        assert_eq!(request["questions"]["pick"]["criteria"]["a"], "Flat");
+    }
+
+    /// The scope of the Jev-only stripper under D-01 rules 1 and 2 as amended
+    /// by the operator decision of 2026-12-08: only a parenthetical that
+    /// starts with "recommended", any case, is cut, and only the
+    /// parenthetical, not the rest of its line. Every other form reaches Jev
+    /// unchanged.
+    mod jev_only_stripper {
+        use super::*;
+
+        fn assert_question_reaches_jev_unchanged(question: &str) {
+            let spec = QuestionSpec {
+                question: question.to_string(),
+                ..two_options()
+            };
+            assert_eq!(
+                jev_request(&spec, &[], MODEL)["state"]["question"],
+                question,
+                "question {question:?} did not reach Jev unchanged"
+            );
+            assert!(sendable(&spec), "question {question:?} was not sendable");
+        }
+
+        fn assert_question_reaches_jev_as(question: &str, expected: &str) {
+            let spec = QuestionSpec {
+                question: question.to_string(),
+                ..two_options()
+            };
+            assert_eq!(
+                jev_request(&spec, &[], MODEL)["state"]["question"],
+                expected,
+                "question {question:?} did not reach Jev as {expected:?}"
+            );
+        }
+
+        fn assert_label_reaches_jev_stripped(label: &str) {
+            let spec = spec(
+                vec![option("a", label, None), option("b", "Nested", None)],
+                None,
+            );
+            let request = jev_request(&spec, &[], MODEL);
+            assert_eq!(request["state"]["options"][0]["label"], "Use SQLite");
+            assert_no_recommendation(&request, label, "label");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_which_approach_you_recommend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Which approach do you recommend: SQLite or Postgres?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_what_you_would_recommend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("What would you recommend here: a or b?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_for_the_recommended_setup_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("What is the recommended setup: flat or nested?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_for_a_recommended_way_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Is there a recommended way: a or b?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_for_a_recommendation_service_backend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Which backend for the recommendation service: Redis or Postgres?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_about_our_recommendation_service_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Should we cache results in our recommendation service?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_should_recommend_nextest_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Do you think we should recommend nextest in the README?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_also_recommend_a_guide_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Should we also recommend the migration guide?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_only_recommend_b_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Should we only recommend b?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_which_crate_i_would_recommend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Which crate would I normally recommend to new users?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_recommend_nextest_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Should we recommend nextest?");
+        }
+
+        /// By the operator decision of 2026-12-08, a non-parenthetical
+        /// recommendation is not a marker and reaches Jev unchanged.
+        #[test]
+        fn i_would_recommend_b_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("I'd recommend b");
+        }
+
+        /// By the operator decision of 2026-12-08, a colon label is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_recommended_label_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Recommended: b");
+        }
+
+        /// By the operator decision of 2026-12-08, a third-person
+        /// recommendation is not a marker and reaches Jev unchanged.
+        #[test]
+        fn the_planner_recommends_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("The planner recommends B.");
+        }
+
+        /// By the operator decision of 2026-12-08, a bracket form is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_bracketed_recommended_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Use SQLite [Recommended]");
+        }
+
+        /// By the operator decision of 2026-12-08, a dash form is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_dashed_recommended_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Use SQLite — recommended");
+        }
+
+        /// By the operator decision of 2026-12-08, a heading form is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_recommended_heading_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("## Recommended");
+        }
+
+        /// By the operator decision of 2026-12-08, an emphasised
+        /// parenthetical is not a marker and reaches Jev unchanged.
+        #[test]
+        fn an_emphasised_recommended_parenthetical_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Use SQLite (**Recommended**)");
+        }
+
+        #[test]
+        fn a_capitalised_recommended_parenthetical_is_stripped() {
+            assert_label_reaches_jev_stripped("Use SQLite (Recommended)");
+        }
+
+        #[test]
+        fn a_lowercase_recommended_parenthetical_is_stripped() {
+            assert_label_reaches_jev_stripped("Use SQLite (recommended)");
+        }
+
+        #[test]
+        fn a_recommended_parenthetical_with_more_words_is_stripped() {
+            assert_label_reaches_jev_stripped("Use SQLite (Recommended by researcher)");
+        }
+
+        /// By the operator decision of 2026-12-08 (paren-only), only the
+        /// parenthetical is cut: the text after it on the line is kept.
+        #[test]
+        fn only_the_recommended_parenthetical_is_cut_from_its_line() {
+            assert_question_reaches_jev_as("Option a (Recommended) is flat", "Option a is flat");
         }
     }
 

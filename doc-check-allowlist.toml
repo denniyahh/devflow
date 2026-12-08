@@ -64,3 +64,13 @@ reason = "Test-only: #[cfg(test)] hold points in a launcher's reservation (reser
 kind = "source_to_docs"
 token = "DEVFLOW_TEST_GSD_HOME"
 reason = "Test-only: the CLI #[cfg(test)] build reads GSD's verification status under the stub home a unit test passes to its child process (and the supervisors it spawns) through this variable, so no unit test reaches a real GSD install; a release build reads HOME and never this variable, so it is not an operator setting (Phase 52, plan 52-22)."
+
+[[exceptions]]
+kind = "background_child"
+token = 'crates/devflow-cli/src/service.rs: sleep 3 & exit 0'
+reason = "Test of run_bounded (crates/devflow-cli/src/service.rs), which sets .process_group(0) on the command it is handed and kills that group on timeout; the backgrounded sleep is the grandchild the test needs, and it runs in the call's own group."
+
+[[exceptions]]
+kind = "background_child"
+token = 'crates/devflow-cli/src/service.rs: sleep 30 & echo $! > \"$1\"; exit 0'
+reason = "Test of run_bounded (crates/devflow-cli/src/service.rs), which sets .process_group(0) on the command it is handed and kills that group on timeout; the backgrounded sleep is the grandchild the test needs, and it runs in the call's own group."

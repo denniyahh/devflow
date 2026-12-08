@@ -805,10 +805,48 @@ Recast by the operator's category review 2026-12-05.
      on the parent commit.
   2. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.5
-**Plans:** 0 plans
+**Plans:** 26/26 plans complete
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.6 to break down)
+**Wave 1**
+- [x] 54.6-01-PLAN.md — #355 #356: strip a recommendation anywhere on a line, precedents included
+- [x] 54.6-03-PLAN.md — #382: auto-answer text names Jev, not the operator
+- [x] 54.6-04-PLAN.md — #425 #427: busy lock and damaged history become printed errors
+- [x] 54.6-10-PLAN.md — #445: pipe-holder status files published whole
+- [x] 54.6-11-PLAN.md — #452: close-phase.sh stops reading a failed step as success
+- [x] 54.6-12-PLAN.md — #430 #453 (case 1): no false fidelity stops from base drift
+- [x] 54.6-13-PLAN.md — #453 (case 2): untracked files stop marking the binary dirty
+- [x] 54.6-14-PLAN.md — #350: logs collapse devflow_ask heartbeats
+- [x] 54.6-16-PLAN.md — #457 #363: commit-msg chains on every path; dispatcher proof
+- [x] 54.6-17-PLAN.md — #451: source scan refuses fixtures that background a child outside their group
+- [x] 54.6-18-PLAN.md — #383: SigBlk row samples the leader within a bound
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 54.6-02-PLAN.md — #358: not-sendable questions escalate or are skipped
+- [x] 54.6-08-PLAN.md — #429 (c, d): two e2e fixtures stop relying on timing
+- [x] 54.6-15-PLAN.md — #458 #350: logs -f detects a replaced capture
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 54.6-05-PLAN.md — #428 #429 (a): writers judge under the lock; approve overlap synchronised
+- [x] 54.6-09-PLAN.md — #359: environment-proxy control
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 54.6-06-PLAN.md — #426: torn last line repaired; unreadable lines named
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 54.6-07-PLAN.md — #429 (b, e), #357: re-ask order pinned; broken devflow.toml warns once
+
+**Gap closure, Wave 1** *(UAT gaps from the operator's diff review, #472)*
+- [x] 54.6-19-PLAN.md — G-54.6-6, G-54.6-17 (G-54.6-5): public marker stripper frozen again; eight more forms and mined labels stripped before Jev
+- [x] 54.6-20-PLAN.md — G-54.6-7, G-54.6-8, G-54.6-9: cut fidelity catches binary rewrites, ignores textconv, judges non-ASCII paths
+- [x] 54.6-21-PLAN.md — G-54.6-10: close-phase.sh stops on an unreadable cut log
+- [x] 54.6-22-PLAN.md — G-54.6-11: calibration lock tests catch a read taken before the lock
+- [x] 54.6-23-PLAN.md — G-54.6-12: setpgid stub waits per call; in-place status writes fail a test
+- [x] 54.6-24-PLAN.md — G-54.6-14 (G-54.6-5): fixture scan refuses the four bypass shapes
+- [x] 54.6-25-PLAN.md — G-54.6-15, G-54.6-16, G-54.6-13 (G-54.6-5): finish resets on a failed write; write-only event log; dirty flag outside git
+
+**Gap closure, Wave 2** *(blocked on 54.6-20: same files)*
+- [x] 54.6-26-PLAN.md — #473: forbidden-path removal and leak audit match non-ASCII and quoted names
 
 ### Phase 54.7: Unattended dead ends (INSERTED)
 
@@ -1087,7 +1125,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.3. Agent notification at every stop point | 13/13 | Complete    | 2026-12-03 |
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
-| 54.6. Auto-answer correctness and close-out tooling | 0/0 | Not started | - |
+| 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
 | 54.7. Unattended dead ends | 0/0 | Not started | - |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |

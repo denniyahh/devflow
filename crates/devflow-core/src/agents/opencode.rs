@@ -764,13 +764,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("create stub dir");
         let stub = dir.path().join("opencode");
         let script = format!(
-            "#!/bin/sh\nsetsid sleep {sleep_secs} &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwait \"$child\"\nprintf '%s\\n' \"$?\" > \"$0.setsid-status\"\nexit 0\n"
+            "#!/bin/sh\nsetsid sleep {sleep_secs} &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwait \"$child\"\nstatus=$?\nprintf '%s\\n' \"$status\" > \"$0.setsid-status.tmp\"\nmv \"$0.setsid-status.tmp\" \"$0.setsid-status\"\nexit 0\n"
         );
         crate::test_support::write_executable(&stub, &script);
         std::os::unix::fs::symlink("/usr/bin/sleep", dir.path().join("sleep"))
             .expect("link the required sleep utility into the isolated PATH");
         std::os::unix::fs::symlink("/usr/bin/setsid", dir.path().join("setsid"))
             .expect("link the required setsid utility into the isolated PATH");
+        std::os::unix::fs::symlink("/usr/bin/mv", dir.path().join("mv"))
+            .expect("link the required mv utility into the isolated PATH");
         dir
     }
 
@@ -778,20 +780,175 @@ mod tests {
     /// The Python child records whether `setpgid(0, 0)` succeeded, then would
     /// retain the inherited pipes after the shell parent exits. Unlike
     /// `setsid`, this proves the second syscall denied by the guard.
+    /// health() and capabilities() each run the stub, so each call removes
+    /// the previous call's status first and its wait loop waits for its own
+    /// child.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn stub_parent_exits_after_attempting_setpgid(sleep_secs: u64) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("create stub dir");
         let stub = dir.path().join("opencode");
         let escape = dir.path().join("opencode.setpgid.py");
-        let script = "#!/bin/sh\npython3 \"$0.setpgid.py\" \"$0.setpgid-status\" &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwhile [ ! -e \"$0.setpgid-status\" ]; do :; done\nexit 0\n";
+        let script = "#!/bin/sh\nrm -f \"$0.setpgid-status\"\npython3 \"$0.setpgid.py\" \"$0.setpgid-status\" &\nchild=$!\nprintf '%s\\n' \"$child\" > \"$0.pid\"\nwhile [ ! -e \"$0.setpgid-status\" ]; do :; done\nexit 0\n";
         let python = format!(
-            "import os, sys, time\nstatus = sys.argv[1]\ntry:\n    os.setpgid(0, 0)\nexcept OSError as error:\n    open(status, 'w', encoding='utf-8').write(str(error.errno))\n    raise\nopen(status, 'w', encoding='utf-8').write('0')\ntime.sleep({sleep_secs})\n"
+            "import os, sys, time\nstatus = sys.argv[1]\ndef publish(value):\n    with open(status + '.tmp', 'w', encoding='utf-8') as staged:\n        staged.write(value)\n    os.replace(status + '.tmp', status)\ntry:\n    os.setpgid(0, 0)\nexcept OSError as error:\n    publish(str(error.errno))\n    raise\npublish('0')\ntime.sleep({sleep_secs})\n"
         );
         crate::test_support::write_executable(&stub, script);
         std::fs::write(&escape, python).expect("write setpgid escape helper");
         std::os::unix::fs::symlink("/usr/bin/python3", dir.path().join("python3"))
             .expect("link the required Python utility into the isolated PATH");
+        std::os::unix::fs::symlink("/usr/bin/rm", dir.path().join("rm"))
+            .expect("link the required rm utility into the isolated PATH");
         dir
+    }
+
+    /// Decides whether a pipe-holder fixture's recorded escape status proves
+    /// the guard denied the syscall: `0` means the escape succeeded.
+    fn child_status_checked(status: &str) -> Result<(), String> {
+        if status.trim().is_empty() {
+            return Err(
+                "the status file was read before its writer finished: it is empty".to_string(),
+            );
+        }
+        if status.trim() == "0" {
+            return Err(format!(
+                "the escape syscall succeeded (status {:?})",
+                status.trim()
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_file_held_open_empty_fails_the_status_check() {
+        let dir = tempfile::tempdir().expect("create status dir");
+        let status_path = dir.path().join("opencode.setpgid-status");
+        // The writer has created the file but not written to it yet.
+        let _writer = std::fs::File::create(&status_path).expect("create status file");
+        let status = std::fs::read_to_string(&status_path).expect("read status file");
+        assert_eq!(status, "");
+        // The old `assert_ne!(status.trim(), "0")` check passes on this read.
+        assert_ne!(status.trim(), "0");
+        let verdict = child_status_checked(&status);
+        let why = verdict.expect_err("an empty status must not pass the check");
+        assert!(
+            why.contains("empty"),
+            "the refusal must name an empty status: {why}"
+        );
+    }
+
+    /// health() and capabilities() each run the stub, so the second call
+    /// starts with the first call's status file already in place. The stub
+    /// must still wait for its own child's status, not exit on the old one.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_setpgid_fixture_waits_for_its_own_status_on_a_second_call() {
+        let stub_dir = stub_parent_exits_after_attempting_setpgid(0);
+        let status_path = stub_dir.path().join("opencode.setpgid-status");
+        std::fs::write(&status_path, "stale\n").expect("write the first call's status");
+        let exit = std::process::Command::new(stub_dir.path().join("opencode"))
+            .env("PATH", stub_dir.path())
+            .status()
+            .expect("run the setpgid stub");
+        assert!(exit.success(), "the stub exits 0: {exit:?}");
+        let status = std::fs::read_to_string(&status_path).expect("read status file");
+        assert_eq!(
+            status.trim(),
+            "0",
+            "the stub exited before its own child published: read {status:?}"
+        );
+    }
+
+    /// Bound on a fixture writer publishing its status over a FIFO.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const STATUS_PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Runs a fixture writer with a FIFO pre-created at its status path and
+    /// returns the published status. A rename replaces the FIFO with the
+    /// finished file, while an in-place `open` of the status path blocks on a
+    /// FIFO no one reads, so this separates the two without timing. On the
+    /// bound the writer is killed and reaped before the test fails.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn status_published_over_a_fifo(
+        mut writer: std::process::Command,
+        status_path: &std::path::Path,
+        label: &str,
+    ) -> String {
+        use std::os::unix::fs::FileTypeExt;
+        let made = std::process::Command::new("mkfifo")
+            .arg(status_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo exits 0: {made:?}");
+        assert!(
+            std::fs::symlink_metadata(status_path)
+                .expect("stat the FIFO")
+                .file_type()
+                .is_fifo(),
+            "the status path starts as a FIFO"
+        );
+        let mut child = writer
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the status writer");
+        let started = std::time::Instant::now();
+        let exit = loop {
+            if let Some(exit) = child.try_wait().expect("poll the status writer") {
+                break exit;
+            }
+            if started.elapsed() >= STATUS_PUBLISH_WAIT {
+                child.kill().expect("kill the blocked status writer");
+                child.wait().expect("reap the blocked status writer");
+                panic!(
+                    "the {label} status was written in place: the writer blocked opening the FIFO at the status path"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(exit.success(), "the {label} writer exits 0: {exit:?}");
+        let kind = std::fs::symlink_metadata(status_path)
+            .expect("stat the published status")
+            .file_type();
+        assert!(
+            kind.is_file(),
+            "the {label} status is a regular file: {kind:?}"
+        );
+        std::fs::read_to_string(status_path).expect("read the published status")
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_setsid_fixture_publishes_its_status_by_rename() {
+        let stub_dir = stub_parent_exits_after_attempting_setsid(0);
+        let mut writer = std::process::Command::new(stub_dir.path().join("opencode"));
+        writer.env("PATH", stub_dir.path());
+        let status = status_published_over_a_fifo(
+            writer,
+            &stub_dir.path().join("opencode.setsid-status"),
+            "setsid",
+        );
+        assert_eq!(status.trim(), "0", "the setsid status: {status:?}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_setpgid_fixture_publishes_its_status_by_rename() {
+        let stub_dir = stub_parent_exits_after_attempting_setpgid(0);
+        let status_path = stub_dir.path().join("opencode.setpgid-status");
+        let mut writer = std::process::Command::new(stub_dir.path().join("python3"));
+        writer
+            .arg(stub_dir.path().join("opencode.setpgid.py"))
+            .arg(&status_path)
+            .env("PATH", stub_dir.path());
+        let status = status_published_over_a_fifo(writer, &status_path, "setpgid");
+        assert_eq!(status.trim(), "0", "the setpgid status: {status:?}");
+    }
+
+    #[test]
+    fn the_status_check_refuses_zero_and_accepts_a_signal_status() {
+        assert!(child_status_checked("0\n").is_err());
+        assert_eq!(child_status_checked("143\n"), Ok(()));
     }
 
     fn hanging_stub_child_pid(stub_dir: &tempfile::TempDir) -> u32 {
@@ -1333,11 +1490,11 @@ mod tests {
 
         let status = std::fs::read_to_string(stub_dir.path().join("opencode.setsid-status"))
             .expect("the guarded fixture records the setsid exit status");
-        assert_ne!(
-            status.trim(),
-            "0",
-            "the guarded probe must deny the escape syscall rather than merely timing out after it succeeds"
-        );
+        child_status_checked(&status).unwrap_or_else(|why| {
+            panic!(
+                "the guarded probe must deny the escape syscall rather than merely timing out after it succeeds; opencode.setsid-status: {why}"
+            )
+        });
         let pid = hanging_stub_child_pid(&stub_dir);
         assert!(
             !crate::agent::agent_running(pid),
@@ -1398,11 +1555,12 @@ mod tests {
         }
         let status = std::fs::read_to_string(&status_path)
             .expect("the guarded fixture records the setpgid exit status");
-        assert_ne!(
-            status.trim(),
-            "0",
-            "the guarded probe must deny setpgid rather than merely timing out after it succeeds"
-        );
+        child_status_checked(&status).unwrap_or_else(|why| {
+            panic!(
+                "the guarded probe must deny setpgid rather than merely timing out after it succeeds; {}: {why}",
+                status_path.display()
+            )
+        });
         let pid = hanging_stub_child_pid(&stub_dir);
         // One reading decides: the poll hands back the observation that ended
         // it, so a second, later read cannot contradict the one that stopped
