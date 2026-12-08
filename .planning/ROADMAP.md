@@ -824,7 +824,8 @@ no by-hand exception). Recast 2026-12-05.
   #460 (Plan relaunch after a rate limit takes a partial plan set as done; added 2026-12-07 from the 54.6 run),
   #475 (`gate answer` drops its confirmation line), #477 (`wait --for <seconds>`, `wait` only; operator 2026-12-07),
   #483 (strip an emphasised `(**Recommended**)` before Jev; operator 2026-12-08),
-  #484 (sign-offs need `gate reject`; discuss and rework, operator 2026-12-08)
+  #484 (sign-offs need `gate reject`; discuss and rework, operator 2026-12-08),
+  #486 (54.6 review round 2 findings; operator 2026-12-08)
 - Also (operator 2026-12-06, small 54.5 leftovers judged by title; re-check fit at discuss): #442, #443, #444 (flake
   harness), #446 (54.5 code review backlog), #435 (command guard blocks semver-checks under a timeout)
 **Success Criteria** (what must be TRUE):
