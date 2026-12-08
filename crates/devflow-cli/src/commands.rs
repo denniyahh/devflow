@@ -7218,12 +7218,6 @@ fn doctor_checks() -> Vec<Check> {
             "curl https://sh.rustup.rs -sSf | sh",
         ),
         cmd_check(
-            "gh CLI",
-            "gh",
-            "--version",
-            "brew install gh / apt install gh",
-        ),
-        cmd_check(
             "claude",
             "claude",
             "--version",
@@ -16971,6 +16965,16 @@ mod tests {
                 antg.install_hint
             );
         }
+    }
+
+    #[test]
+    fn doctor_omits_the_github_cli_check() {
+        let checks = doctor_checks();
+        assert!(checks.iter().any(|check| check.name == "git"));
+        assert!(
+            checks.iter().all(|check| check.name != "gh CLI"),
+            "doctor must omit the obsolete gh CLI check"
+        );
     }
 
     #[test]
