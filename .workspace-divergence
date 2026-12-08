@@ -32,5 +32,8 @@ only crates/devflow-cli/tests/fixtures/nyquist-signoff
 only scripts/close-phase.sh
 only crates/devflow-cli/tests/close_phase_script.rs
 
+# Personal ci-run opt-in (usain test router); develop does not carry it
+only .github/test-routing.toml
+
 # Tracks .planning/ instead of ignoring it, and ignores graphify-out/ wholesale
 modified .gitignore
