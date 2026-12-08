@@ -659,9 +659,9 @@ fn classify_block(block: &LogBlock, options: &[QuestionOption]) -> LogOutcome {
 
 /// The options a block's rows offer, ids `a`, `b`, `c`… in order, labels and
 /// descriptions as the log wrote them, and the id of the first option marked
-/// recommended (D-10). The marker stays so the Jev request's stripper
-/// (`auto_answer::strip_recommendation` through `precedent_state`) cuts the
-/// rest of its line too.
+/// recommended (D-10). The marker stays: the Jev request's stripper
+/// (`auto_answer::strip_recommendation` through `precedent_state`) removes a
+/// recommended parenthetical (D-01, operator decision 2026-12-08).
 fn block_options(block: &LogBlock) -> (Vec<QuestionOption>, Option<String>) {
     let mut recommended = None;
     let options = block
@@ -1847,7 +1847,7 @@ mod tests {
             "marked",
             CorpusSource::Events,
             1,
-            "Which layout? Recommended: b",
+            "Which layout? (Recommended: b)",
         );
         let entries = vec![marked];
         assert_eq!(
@@ -2444,8 +2444,11 @@ mod tests {
         assert_eq!(entries[0].answer, option("b"));
     }
 
+    /// Only the recommended parenthetical is cut; the text after it on the
+    /// line is kept (D-01 rules 1 and 2, operator decision 2026-12-08,
+    /// paren-only).
     #[test]
-    fn a_mined_label_reaches_jev_without_the_text_after_its_marker() {
+    fn a_mined_label_reaches_jev_without_its_recommended_parenthetical() {
         let (_dir, root) = project();
         let text = log_file(&[area(
             "Store",
@@ -2466,11 +2469,10 @@ mod tests {
         let body = precedent_state(&entries[0].precedent());
         let serialised = body.to_string().to_lowercase();
         assert!(!serialised.contains("recommend"), "{serialised}");
-        assert!(
-            !serialised.contains("because postgresql is overkill"),
-            "{serialised}"
+        assert_eq!(
+            body["options"][0]["label"], "Use SQLite because PostgreSQL is overkill",
+            "{body}"
         );
-        assert_eq!(body["options"][0]["label"], "Use SQLite", "{body}");
         assert_eq!(entries[0].recommended.as_deref(), Some("a"));
     }
 

@@ -586,7 +586,7 @@ fn a_question_emptied_by_stripping_is_escalated_without_asking_jev() {
         CALL_ID,
         "tools/call",
         json!({ "name": "devflow_ask", "arguments": {
-            "question": "Recommended: b",
+            "question": "(Recommended)",
             "options": [
                 { "id": "a", "label": "Flat" },
                 { "id": "b", "label": "Nested" }

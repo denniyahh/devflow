@@ -11,6 +11,7 @@
 //! This module is pure: it builds the request, parses the response and
 //! applies the rule. The HTTP call and the event writes live with the caller.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -461,37 +462,47 @@ pub(crate) fn precedent_state(precedent: &Precedent) -> Value {
     })
 }
 
-/// Markup that may sit directly before a recommendation marker: list,
-/// quote, heading and emphasis characters (a numbered item is handled in
-/// [`markup_start`]).
-const MARKUP_CHARS: [char; 6] = ['-', '*', '+', '#', '>', '_'];
-
-/// Free text without its recommendation (D-01): every line is cut where its
-/// earliest marker starts ([`recommendation_start`]) and right-trimmed, and a
-/// cut line left with no letter or digit is dropped. Lines keep their order.
-/// There is no sentence parsing: a marker takes the rest of its line. Text
-/// with no marker is returned unchanged; whitespace-only text is returned
-/// empty.
+/// Free text without its recommendation (D-01): on every line that holds a
+/// marker ([`recommended_group`]) each marker is removed, parentheses
+/// included, and the rest of the line is kept; where a space stood on both
+/// sides of a marker the doubled space collapses to one, and the line is
+/// trimmed at both ends. A stripped line left with no letter or digit is
+/// dropped. Lines keep their order. Text with no marker is returned
+/// unchanged; whitespace-only text is returned empty.
 fn strip_recommendation(text: &str) -> String {
     if text.trim().is_empty() {
         return String::new();
     }
-    if !text
-        .lines()
-        .any(|line| recommendation_start(line).is_some())
-    {
+    if !text.lines().any(|line| recommended_group(line).is_some()) {
         return text.to_string();
     }
     text.lines()
-        .filter_map(|line| match recommendation_start(line) {
-            Some(start) => {
-                let kept = line[..start].trim_end();
-                has_content(kept).then_some(kept)
+        .filter_map(|line| {
+            if recommended_group(line).is_none() {
+                return Some(line.to_string());
             }
-            None => Some(line),
+            let kept = strip_recommended_groups(line);
+            has_content(&kept).then_some(kept)
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `line` with every [`recommended_group`] removed, the doubled space each
+/// leaves collapsed to one, and both ends trimmed.
+fn strip_recommended_groups(line: &str) -> String {
+    let mut kept = line.to_string();
+    while let Some(group) = recommended_group(&kept) {
+        let before = &kept[..group.start];
+        let after = &kept[group.end..];
+        let after = if before.ends_with(char::is_whitespace) {
+            after.trim_start()
+        } else {
+            after
+        };
+        kept = format!("{before}{after}");
+    }
+    kept.trim().to_string()
 }
 
 /// Whether `text` holds a letter or a digit.
@@ -499,257 +510,20 @@ fn has_content(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric)
 }
 
-/// The byte index where the earliest recommendation marker on `line` begins,
-/// including the markup and spaces directly before it (D-01). Markers,
-/// matched ignoring ASCII case: the whole word `recommend`, `recommended` or
-/// `recommendation` followed, after optional emphasis and spaces and at most
-/// one noun word, by `:` ([`labelled_marker`]); a `(` or `[` group whose
-/// first word, after optional spaces and emphasis (`*`, `_`), is
-/// `recommended` or `recommendation` ([`group_opens_with_marker`]); a dash
-/// run introducing either word ([`marker_dash`]); the whole word `recommend`
-/// after `I` or `We`, with a contraction and up to three modal or adverb
-/// modifiers allowed between them ([`pronoun_marker`]); `recommendation`
-/// after `My` or `Our` ([`possessive_marker`]); and a heading that is only
-/// `recommended` or `recommendation` ([`heading_marker`]). The last three
-/// forms are D-01 rule 1 as the operator decided it on 2026-12-07.
-fn recommendation_start(line: &str) -> Option<usize> {
-    let lower = line.to_ascii_lowercase();
-    let words = lower
-        .match_indices("recommend")
-        .map(|(index, _)| index)
-        .filter(|&index| word_starts_at(&lower, index))
-        .filter_map(|index| {
-            pronoun_marker(&lower, index)
-                .or(possessive_marker(&lower, index))
-                .or(labelled_marker(&lower, index))
-        });
-    let groups = lower
+/// The byte range of the first recommendation marker on `line`: a `(` whose
+/// text starts with the word `recommended`, in any ASCII case, after
+/// optional whitespace ([`starts_with_recommended`], the same group test the
+/// public stripper uses), through its first `)`, or to the end of the line
+/// when it is never closed. D-01 rules 1 and 2, operator decision
+/// 2026-12-08: no other form is a marker, and only the parenthetical goes.
+fn recommended_group(line: &str) -> Option<Range<usize>> {
+    let (open, _) = line
         .char_indices()
-        .filter(|&(index, ch)| {
-            matches!(ch, '(' | '[') && group_opens_with_marker(&lower[index + 1..])
-        })
-        .map(|(index, _)| index);
-    let earliest = words
-        .chain(groups)
-        .chain(marker_dash(&lower))
-        .chain(heading_marker(&lower))
-        .min()?;
-    Some(markup_start(line, earliest))
-}
-
-/// Where a heading that is only a marker word starts in `text`: a run of `#`
-/// that opens the text or follows whitespace, then, after optional spaces and
-/// emphasis, `recommended` or `recommendation`, and nothing else to the end
-/// but emphasis, `:` and whitespace (D-01 rule 1, operator decision
-/// 2026-12-07). A heading with more words (`## Recommended approach`) and a
-/// `#` attached to a word (`C#`) are not this marker.
-fn heading_marker(text: &str) -> Option<usize> {
-    text.char_indices().find_map(|(index, ch)| {
-        let previous = text[..index].chars().next_back();
-        if ch != '#' || !previous.is_none_or(char::is_whitespace) {
-            return None;
-        }
-        let after = text[index..].trim_start_matches('#');
-        if !group_opens_with_marker(after) {
-            return None;
-        }
-        let word = after.trim_start().trim_start_matches(['*', '_']);
-        let rest = word.trim_start_matches(char::is_alphanumeric);
-        rest.chars()
-            .all(|next| matches!(next, '*' | '_' | ':') || next.is_whitespace())
-            .then_some(index)
-    })
-}
-
-/// Whether the first word of `text`, after optional spaces and Markdown
-/// emphasis (`*`, `_`), is `recommended` or `recommendation`, in any case.
-/// Jev-only: the public [`strip_recommended_marker`] keeps
-/// [`starts_with_recommended`] (D-01a).
-fn group_opens_with_marker(text: &str) -> bool {
-    text.trim_start()
-        .trim_start_matches(['*', '_'])
-        .split(|ch: char| !ch.is_alphanumeric())
-        .next()
-        .is_some_and(|word| {
-            word.eq_ignore_ascii_case("recommended") || word.eq_ignore_ascii_case("recommendation")
-        })
-}
-
-/// Whether `ch` is a hyphen, an em dash or an en dash.
-fn is_dash(ch: char) -> bool {
-    matches!(ch, '—' | '–' | '-')
-}
-
-/// Where a dash run introducing `recommended` or `recommendation` starts in
-/// `text`, after optional spaces and emphasis. The run introduces when it
-/// opens the text or follows whitespace; an em or en dash also when it
-/// follows another character directly. A hyphen attached to a word
-/// (`well-recommended`) does not. Jev-only: the public path keeps
-/// [`trailing_recommended_dash`] (D-01a).
-fn marker_dash(text: &str) -> Option<usize> {
-    text.char_indices().find_map(|(index, ch)| {
-        let previous = text[..index].chars().next_back();
-        if !is_dash(ch) || previous.is_some_and(is_dash) {
-            return None;
-        }
-        let introduces = previous.is_none_or(|prev| prev.is_whitespace() || ch != '-');
-        let run = &text[index..];
-        let run_end = run.find(|next: char| !is_dash(next)).unwrap_or(run.len());
-        (introduces && group_opens_with_marker(&run[run_end..])).then_some(index)
-    })
-}
-
-/// Whether a word starts at byte `index` of `text`: the character before it,
-/// if any, is not a letter or digit.
-fn word_starts_at(text: &str, index: usize) -> bool {
-    !text[..index]
-        .chars()
-        .next_back()
-        .is_some_and(char::is_alphanumeric)
-}
-
-/// `index` when the word there is `recommend`, `recommended` or
-/// `recommendation` and a colon follows it, after optional emphasis and
-/// spaces, either directly or after exactly one word of letters or digits
-/// (`Recommended approach:`, D-01 rule 1, operator decision 2026-12-07). One
-/// word only, so prose such as `not recommended for CI: ...` keeps its text.
-fn labelled_marker(lower: &str, index: usize) -> Option<usize> {
-    let rest = &lower[index..];
-    let word_end = rest
-        .find(|ch: char| !ch.is_alphanumeric())
-        .unwrap_or(rest.len());
-    let is_marker_word = matches!(
-        &rest[..word_end],
-        "recommend" | "recommended" | "recommendation"
-    );
-    let after = skip_emphasis_and_spaces(&rest[word_end..]);
-    let after_noun = skip_emphasis_and_spaces(after.trim_start_matches(char::is_alphanumeric));
-    let labelled = after.starts_with(':') || after_noun.starts_with(':');
-    (is_marker_word && labelled).then_some(index)
-}
-
-/// `text` without the emphasis (`*`, `_`) and whitespace that open it.
-fn skip_emphasis_and_spaces(text: &str) -> &str {
-    text.trim_start_matches(|ch: char| ch == '*' || ch == '_' || ch.is_whitespace())
-}
-
-/// Modal verbs that may sit between the pronoun and `recommend` (`We would
-/// recommend`). Modals are a closed class, so the list is complete.
-const MODALS: [&str; 9] = [
-    "can", "could", "may", "might", "must", "shall", "should", "will", "would",
-];
-
-/// Adverbs other than `-ly` words that may sit between the pronoun and
-/// `recommend` (`I also recommend`).
-const PLAIN_ADVERBS: [&str; 3] = ["also", "still", "not"];
-
-/// Contraction suffixes a pronoun may carry (`I'd`, `we'll`), with an ASCII
-/// or typographic (U+2019) apostrophe.
-const PRONOUN_SUFFIXES: [&str; 5] = ["", "'d", "'ll", "\u{2019}d", "\u{2019}ll"];
-
-/// Most modifier words allowed between the pronoun and `recommend`.
-const MAX_MODIFIERS: usize = 3;
-
-/// Where `I recommend` or `We recommend` starts, when the whole word
-/// `recommend` at `index` follows the pronoun (D-01 rule 1, operator decision
-/// 2026-12-07). The pronoun may carry a contraction ([`PRONOUN_SUFFIXES`]),
-/// and up to [`MAX_MODIFIERS`] modifier words may stand between it and
-/// `recommend`: a modal ([`MODALS`]) or an adverb, meaning an all-letter word
-/// ending in `ly` or one of [`PLAIN_ADVERBS`] ([`is_modifier`]). Each word is
-/// separated from the next by at least one whitespace character, and emphasis
-/// (`*`, `_`) may wrap any of them (`I **recommend**`, `**I** recommend`).
-fn pronoun_marker(lower: &str, index: usize) -> Option<usize> {
-    let word_end = index + "recommend".len();
-    if lower[word_end..].starts_with(char::is_alphanumeric) {
-        return None;
-    }
-    let mut boundary = index;
-    for _ in 0..=MAX_MODIFIERS {
-        let end = previous_word_end(lower, boundary)?;
-        let pronoun = ["i", "we"].iter().find_map(|pronoun| {
-            PRONOUN_SUFFIXES
-                .iter()
-                .find_map(|suffix| word_ending(lower, end, &format!("{pronoun}{suffix}")))
-        });
-        if pronoun.is_some() {
-            return pronoun;
-        }
-        let token = lower[..end].rsplit(char::is_whitespace).next()?;
-        if !is_modifier(token.trim_start_matches(['*', '_'])) {
-            return None;
-        }
-        boundary = end - token.len();
-    }
-    None
-}
-
-/// Where `My recommendation` or `Our recommendation` starts, when the whole
-/// word at `index` is `recommendation` and the possessive is the word before
-/// it, emphasis allowed around either word. The possessive is the marker
-/// whatever verb follows (`My recommendation is`, `My recommendation would
-/// be`): the verb adds nothing to the bias (D-01 rule 1, operator decision
-/// 2026-12-07).
-fn possessive_marker(lower: &str, index: usize) -> Option<usize> {
-    let rest = &lower[index..];
-    let word_end = rest
-        .find(|ch: char| !ch.is_alphanumeric())
-        .unwrap_or(rest.len());
-    if &rest[..word_end] != "recommendation" {
-        return None;
-    }
-    let end = previous_word_end(lower, index)?;
-    ["my", "our"]
-        .iter()
-        .find_map(|possessive| word_ending(lower, end, possessive))
-}
-
-/// The end of the word before byte `boundary` of `lower`, with the emphasis
-/// around it trimmed, when at least one whitespace character separates the
-/// two; `None` when nothing does.
-fn previous_word_end(lower: &str, boundary: usize) -> Option<usize> {
-    let before = lower[..boundary].trim_end_matches(['*', '_']);
-    let spaced = before.trim_end();
-    (spaced.len() < before.len()).then(|| spaced.trim_end_matches(['*', '_']).len())
-}
-
-/// Where `word` starts, when `lower[..end]` ends with it and a word starts
-/// there ([`word_starts_at`]).
-fn word_ending(lower: &str, end: usize, word: &str) -> Option<usize> {
-    let start = end.checked_sub(word.len())?;
-    (lower[..end].ends_with(word) && word_starts_at(lower, start)).then_some(start)
-}
-
-/// Whether `word` is a modal ([`MODALS`]) or an adverb: an all-letter word
-/// ending in `ly`, or one of [`PLAIN_ADVERBS`].
-fn is_modifier(word: &str) -> bool {
-    let ly_adverb =
-        word.len() > "ly".len() && word.ends_with("ly") && word.chars().all(char::is_alphabetic);
-    ly_adverb || MODALS.contains(&word) || PLAIN_ADVERBS.contains(&word)
-}
-
-/// `marker` moved back over the markup and spaces directly before it: list,
-/// quote, heading and emphasis characters, and a numbered item (`1.`, `1)`).
-fn markup_start(line: &str, marker: usize) -> usize {
-    let mut start = marker;
-    loop {
-        let before = line[..start].trim_end();
-        let without_markup = before.trim_end_matches(MARKUP_CHARS);
-        let without_number = before
-            .strip_suffix(['.', ')'])
-            .map(|rest| rest.trim_end_matches(|ch: char| ch.is_ascii_digit()))
-            .filter(|rest| {
-                let has_digits = rest.len() + 1 < before.len();
-                has_digits && (rest.is_empty() || rest.ends_with(char::is_whitespace))
-            });
-        let next = if without_markup.len() < before.len() {
-            without_markup.len()
-        } else if let Some(rest) = without_number {
-            rest.len()
-        } else {
-            return start;
-        };
-        start = next;
-    }
+        .find(|&(index, ch)| ch == '(' && starts_with_recommended(&line[index + 1..]))?;
+    let end = line[open..]
+        .find(')')
+        .map_or(line.len(), |close| open + close + 1);
+    Some(open..end)
 }
 
 /// `text` without a recommendation marker, and whether one was removed (D-10).
@@ -1060,58 +834,24 @@ pub(crate) fn reaches(score: f64, threshold: f64) -> bool {
     score >= threshold
 }
 
-/// Recommendation inputs and what each keeps once stripped: the input cut at
-/// its marker and right-trimmed. Sources: the issue inputs of #355 and #358,
-/// and the forms D-03 adds (emphasis before the colon, a full stop after the
-/// marker, markup before it), a marker group that opens the text,
-/// emphasis inside a group or after a dash, and the forms of #472 item 12
-/// (emphasis around `I recommend`, a line-start dash, an attached dash, a
-/// dash run, and a `recommendation` group), and the forms of D-01 rule 1 as
-/// the operator decided them on 2026-12-07 (a pronoun verb phrase with a
-/// contraction, modal or adverb, a labelled noun, a possessive
-/// recommendation, and a heading that is only the marker word).
+/// Recommendation inputs that D-01 rules 1 and 2, as amended by the operator
+/// decision of 2026-12-08, still cut, each with what it keeps: only the
+/// parenthetical that starts with `recommended` goes, with the doubled space
+/// it leaves collapsed and the line trimmed at both ends; markup before the
+/// `(` stays, and a line left with no letter or digit is dropped. Every other
+/// form reaches Jev unchanged and is pinned in `tests::jev_only_stripper`.
 #[cfg(test)]
 pub(crate) const RECOMMENDATION_CASES: &[(&str, &str)] = &[
-    ("Which layout? Recommended: b", "Which layout?"),
-    ("- Recommended: b", ""),
-    ("**Recommended:** b", ""),
-    ("> Recommended: b", ""),
-    ("* I recommend b", ""),
-    ("We recommend b.", ""),
-    ("Recommendation: b", ""),
-    ("I recommend reading the RFC before choosing.", ""),
-    ("I recommend b; which do you pick?", ""),
-    ("**Recommended**: b", ""),
-    ("Recommended: 2. Use SQLite.", ""),
-    ("I recommend option a (e.g. flat). Which layout?", ""),
-    ("> We recommend b", ""),
-    ("1) recommendation: b", ""),
-    ("(Recommended) Use SQLite", ""),
-    ("(Recommended: b) Which layout?", ""),
-    ("Use SQLite (**Recommended**)", "Use SQLite"),
-    ("Use SQLite — _Recommended_", "Use SQLite"),
-    ("I **recommend** b", ""),
-    ("**I** recommend b", ""),
-    ("- Recommended", ""),
-    ("- **Recommended**", ""),
-    ("Use SQLite—Recommended", "Use SQLite"),
-    ("Use SQLite -- recommended", "Use SQLite"),
-    ("[Recommendation] Use SQLite", ""),
-    ("(Recommendation) Use SQLite", ""),
-    ("I strongly recommend b", ""),
-    ("I'd recommend b", ""),
-    ("We'll recommend b", ""),
-    ("We would recommend option b", ""),
-    ("I’d recommend b", ""),
-    ("We would strongly recommend b", ""),
-    ("Which layout? I'd recommend b", "Which layout?"),
-    ("Recommended approach: b", ""),
-    ("Which layout? **Recommended option:** b", "Which layout?"),
-    ("My recommendation is b", ""),
-    ("Our recommendation is b", ""),
-    ("Recommend: b", ""),
-    ("## Recommended", ""),
-    ("### **Recommendation**", ""),
+    ("(Recommended) Use SQLite", "Use SQLite"),
+    ("(Recommended: b) Which layout?", "Which layout?"),
+    ("Which layout? (Recommended)", "Which layout?"),
+    ("Which layout? (recommended)", "Which layout?"),
+    ("Which layout? (Recommended by researcher)", "Which layout?"),
+    ("- (Recommended) b", "- b"),
+    ("1) (recommended) b", "1) b"),
+    ("> ( Recommended ) b", "> b"),
+    ("(Recommended)", ""),
+    ("(Recommended: b)", ""),
 ];
 
 #[cfg(test)]
@@ -1382,7 +1122,7 @@ mod tests {
             assert!(sendable(&spec), "id {id:?} is not a recommendation");
         }
         let marked = QuestionSpec {
-            question: "Which layout? Recommended: b".to_string(),
+            question: "Which layout? (Recommended: b)".to_string(),
             ..two_options()
         };
         assert!(
@@ -1525,15 +1265,18 @@ mod tests {
     fn a_recommendation_line_in_the_context_never_reaches_jev() {
         let spec = QuestionSpec {
             context: Some(
-                "planning\nRecommended: b\n  I recommend the nested layout.\nkeep the old path"
+                "planning\n(Recommended: b)\n  (Recommended by the researcher: the nested layout.)\nkeep the old path"
                     .to_string(),
             ),
             ..two_options()
         };
         let request = jev_request(&spec, &[], MODEL);
         let serialized = serde_json::to_string(&request).expect("the request serializes");
-        assert!(!serialized.contains("Recommended: b"), "{serialized}");
-        assert!(!serialized.contains("I recommend"), "{serialized}");
+        assert!(!serialized.contains("(Recommended: b)"), "{serialized}");
+        assert!(
+            !serialized.contains("(Recommended by the researcher"),
+            "{serialized}"
+        );
         assert_eq!(request["state"]["context"], "planning\nkeep the old path");
     }
 
@@ -1541,7 +1284,7 @@ mod tests {
     fn a_recommended_marker_in_the_question_never_reaches_jev() {
         let spec = QuestionSpec {
             question: "Which layout? (Recommended: b)".to_string(),
-            context: Some("planning [recommended]".to_string()),
+            context: Some("planning (recommended)".to_string()),
             ..two_options()
         };
         let request = jev_request(&spec, &[], MODEL);
@@ -1565,6 +1308,9 @@ mod tests {
                 (stripped.to_string(), true),
                 "{label}"
             );
+            if !label.contains('(') {
+                continue;
+            }
             let spec = spec(vec![option("a", label, None)], None);
             let request = jev_request(&spec, &[], MODEL);
             assert_eq!(request["questions"]["pick"]["criteria"]["a"], stripped);
@@ -1584,20 +1330,6 @@ mod tests {
                 strip_recommended_marker(input),
                 (input.to_string(), false),
                 "{input}"
-            );
-            let spec = spec(vec![option("a", input, None)], None);
-            let request = jev_request(&spec, &[], MODEL);
-            assert_eq!(
-                request["questions"]["pick"]["criteria"]["a"], "Use SQLite",
-                "{input}"
-            );
-            assert_eq!(
-                request["state"]["options"][0]["label"], "Use SQLite",
-                "{input}"
-            );
-            assert!(
-                !request.to_string().to_lowercase().contains("recommend"),
-                "{input}: {request}"
             );
         }
     }
@@ -1744,8 +1476,8 @@ mod tests {
     fn stripping_keeps_non_ascii_text_before_the_marker() {
         let spec = spec(
             vec![
-                option("a", "Größe — Recommended: b", None),
-                option("b", "Größe Recommended: b", None),
+                option("a", "Größe (Recommended: b)", None),
+                option("b", "Größe(Recommended)", None),
             ],
             None,
         );
@@ -1753,8 +1485,8 @@ mod tests {
         assert_eq!(request["state"]["options"][0]["label"], "Größe");
         assert_eq!(request["state"]["options"][1]["label"], "Größe");
         assert_eq!(strip_recommendation("Résumé layout"), "Résumé layout");
-        assert_eq!(strip_recommendation("RECOMMENDED: b"), "");
-        assert_eq!(strip_recommendation("recommended: b"), "");
+        assert_eq!(strip_recommendation("(RECOMMENDED) b"), "b");
+        assert_eq!(strip_recommendation("(recommended) b"), "b");
     }
 
     #[test]
@@ -1769,7 +1501,7 @@ mod tests {
     #[test]
     fn a_description_or_context_left_empty_is_omitted() {
         let spec = QuestionSpec {
-            context: Some("Recommended: b".to_string()),
+            context: Some("(Recommended: b)".to_string()),
             ..spec(
                 vec![
                     option("a", "Flat", Some("(Recommended)")),
