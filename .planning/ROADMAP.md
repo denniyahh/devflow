@@ -854,24 +854,27 @@ Plans:
 every stage has a hang deadline on every agent, verification gaps have a route to the gaps plan, and a relaunch is
 not refused for work already answered. Second priority: these block v4.0's success measure (a month of runs with
 no by-hand exception). Recast 2026-12-05.
-**Requirements**: GitHub issues, in priority order —
-- #424 (re-verify prompt misstates unexecuted gap plans; phase completed twice), #339 (gaps_found has no route to
-  the --gaps Plan), #378 (no idle timeout for Codex or pi), #278 (mutation audit has no stopping point headless),
-  #432 (Code relaunch refused for an answered checkpoint), #315 (launch failure ends the run with no gate or cause),
-  #215 (orphaned execute-phase waves), #306 (GSD 1.21 project loops on state.json), #167 (loop-back prompt wording),
-  #460 (Plan relaunch after a rate limit takes a partial plan set as done; added 2026-12-07 from the 54.6 run),
-  #475 (`gate answer` drops its confirmation line), #477 (`wait --for <seconds>`, `wait` only; operator 2026-12-07),
-  #483 (strip an emphasised `(**Recommended**)` before Jev; operator 2026-12-08),
-  #484 (sign-offs need `gate reject`; discuss and rework, operator 2026-12-08),
-  #486 (54.6 review round 2 findings; operator 2026-12-08)
-- Also (operator 2026-12-06, small 54.5 leftovers judged by title; re-check fit at discuss): #442, #443, #444 (flake
-  harness), #446 (54.5 code review backlog), #435 (command guard blocks semver-checks under a timeout)
+**Requirements**: GitHub issues, in three clusters by shared code (rescoped 2026-12-08, operator; each cluster's
+plans run in sequence on its files, the clusters as parallel waves) —
+- Gap and relaunch routing (`prompt.rs`, `pipeline_outcomes.rs`): #424 (re-verify prompt misstates unexecuted gap
+  plans; phase completed twice), #339 (gaps_found has no route to the --gaps Plan), #460 (Plan relaunch after a rate
+  limit takes a partial plan set as done), #432 (Code relaunch refused for an answered checkpoint), #167 (loop-back
+  prompt wording)
+- Hangs and uncaused endings (`pipeline_launch.rs`, the Validate loop): #378 (no idle timeout for Codex or pi), #315
+  (launch failure ends the run with no gate or cause), #215 (orphaned execute-phase waves), #278 (mutation audit has
+  no stopping point headless), #306 (GSD 1.21 project loops on state.json)
+- Gate and wait verbs (`commands.rs`, `wait.rs`): #475 (`gate answer` drops its confirmation line), #477
+  (`wait --for <seconds>`, `wait` only), #484 (sign-offs need `gate reject`; discuss and rework)
+- Settle at discuss: the sign-off verb for #484 and the stopping rule for #278 (neither is designed); #378 needs hang
+  trials on Codex and pi before a fix; whether #215 is taken whole or only its silent-success half.
+- Moved to Phase 54.8 (operator 2026-12-08): #483, #486, #442, #443, #444, #446, #435.
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
      with a comment citing the evidence that it no longer applies. **Control:** each regression test is shown failing
      on the parent commit.
-  2. #315 and #215 are first checked against the current runner; one found not live is closed with that evidence.
+  2. The first plan checks the five issues that predate Phase 52's removals (#315, #215, #278, #306, #167) against the
+     current runner; one found not live is closed with that evidence before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.6
 **Plans:** 0 plans
@@ -889,6 +892,11 @@ removals. Recast 2026-12-05.
   record lost under a held lock)
 - Then: #370 (with #349, same root), #421, #270, #304, #374, #299, #303, #293 (test gap)
 - Liveness check first, likely obsolete or edge: #319, #317, #291, #269, #252, #254, #420
+- Moved from Phase 54.7 (operator 2026-12-08; not about state or recovery, grouped by shared code): 54.6 carry-over
+  #483 (strip an emphasised `(**Recommended**)` before Jev) with #486 (54.6 review round 2, eight findings); flake
+  harness #442 (same defect as #446's WR-01), #443, #444, #446 (54.5 code review backlog); #435 (command guard blocks
+  semver-checks under a timeout: the hook is in no git repo, so it closes on evidence from the hook's own must-trip
+  and must-pass tests, not on a commit here)
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed

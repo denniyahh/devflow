@@ -716,6 +716,110 @@
     {
       "estimateTokens": 100000,
       "actualTokens": 10900
+    },
+    {
+      "estimateTokens": 80000,
+      "actualTokens": 5100
+    },
+    {
+      "estimateTokens": 120000,
+      "actualTokens": 7800
+    },
+    {
+      "estimateTokens": 60000,
+      "actualTokens": 8100
+    },
+    {
+      "estimateTokens": 70000,
+      "actualTokens": 2100
+    },
+    {
+      "estimateTokens": 120000,
+      "actualTokens": 7879
+    },
+    {
+      "estimateTokens": 80000,
+      "actualTokens": 3500
+    },
+    {
+      "estimateTokens": 70000,
+      "actualTokens": 2485
+    },
+    {
+      "estimateTokens": 70000,
+      "actualTokens": 2750
+    },
+    {
+      "estimateTokens": 70000,
+      "actualTokens": 1400
+    },
+    {
+      "estimateTokens": 60000,
+      "actualTokens": 1521
+    },
+    {
+      "estimateTokens": 80000,
+      "actualTokens": 1771
+    },
+    {
+      "estimateTokens": 120000,
+      "actualTokens": 2994
+    },
+    {
+      "estimateTokens": 50000,
+      "actualTokens": 1519
+    },
+    {
+      "estimateTokens": 140000,
+      "actualTokens": 7400
+    },
+    {
+      "estimateTokens": 90000,
+      "actualTokens": 4351
+    },
+    {
+      "estimateTokens": 110000,
+      "actualTokens": 6400
+    },
+    {
+      "estimateTokens": 70000,
+      "actualTokens": 4000
+    },
+    {
+      "estimateTokens": 60000,
+      "actualTokens": 2244
+    },
+    {
+      "estimateTokens": 90000,
+      "actualTokens": 3156
+    },
+    {
+      "estimateTokens": 80000,
+      "actualTokens": 2078
+    },
+    {
+      "estimateTokens": 40000,
+      "actualTokens": 780
+    },
+    {
+      "estimateTokens": 60000,
+      "actualTokens": 1930
+    },
+    {
+      "estimateTokens": 60000,
+      "actualTokens": 1881
+    },
+    {
+      "estimateTokens": 60000,
+      "actualTokens": 1982
+    },
+    {
+      "estimateTokens": 70000,
+      "actualTokens": 2410
+    },
+    {
+      "estimateTokens": 50000,
+      "actualTokens": 1859
     }
   ]
 }

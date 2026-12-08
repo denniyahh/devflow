@@ -6,10 +6,10 @@ current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: planning
 stopped_at: Phase 54.6 complete, ready to plan Phase 54.7
-last_updated: "2026-12-08T14:02:22.442Z"
+last_updated: "2026-12-08T18:49:47.478Z"
 last_activity: 2026-12-08
-last_activity_desc: Phase 54.6 complete, transitioned to Phase 54.7
-state_head: 05a72455fb38acc7e7961cc3c122d3644426bab3
+last_activity_desc: Phase 54.6 learnings extracted; Phase 54.7 rescoped (7 issues moved to 54.8)
+state_head: 94d6d850f20f888a56d5e86c57c93b533a30d81e
 progress:
   total_phases: 17
   completed_phases: 1
@@ -181,7 +181,7 @@ change earns 2.0.
 Phase: 54.7 — Unattended dead ends
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-08 — Phase 54.6 complete, transitioned to Phase 54.7
+Last activity: 2026-12-08 — Phase 54.6 learnings extracted; Phase 54.7 rescoped (7 issues moved to 54.8)
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
