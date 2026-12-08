@@ -1785,6 +1785,180 @@ mod tests {
         assert_eq!(request["questions"]["pick"]["criteria"]["a"], "Flat");
     }
 
+    /// The scope of the Jev-only stripper under D-01 rules 1 and 2 as amended
+    /// by the operator decision of 2026-12-08: only a parenthetical that
+    /// starts with "recommended", any case, is cut, and only the
+    /// parenthetical, not the rest of its line. Every other form reaches Jev
+    /// unchanged.
+    mod jev_only_stripper {
+        use super::*;
+
+        fn assert_question_reaches_jev_unchanged(question: &str) {
+            let spec = QuestionSpec {
+                question: question.to_string(),
+                ..two_options()
+            };
+            assert_eq!(
+                jev_request(&spec, &[], MODEL)["state"]["question"],
+                question,
+                "question {question:?} did not reach Jev unchanged"
+            );
+            assert!(sendable(&spec), "question {question:?} was not sendable");
+        }
+
+        fn assert_question_reaches_jev_as(question: &str, expected: &str) {
+            let spec = QuestionSpec {
+                question: question.to_string(),
+                ..two_options()
+            };
+            assert_eq!(
+                jev_request(&spec, &[], MODEL)["state"]["question"],
+                expected,
+                "question {question:?} did not reach Jev as {expected:?}"
+            );
+        }
+
+        fn assert_label_reaches_jev_stripped(label: &str) {
+            let spec = spec(
+                vec![option("a", label, None), option("b", "Nested", None)],
+                None,
+            );
+            let request = jev_request(&spec, &[], MODEL);
+            assert_eq!(request["state"]["options"][0]["label"], "Use SQLite");
+            assert_no_recommendation(&request, label, "label");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_which_approach_you_recommend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Which approach do you recommend: SQLite or Postgres?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_what_you_would_recommend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("What would you recommend here: a or b?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_for_the_recommended_setup_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("What is the recommended setup: flat or nested?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_for_a_recommended_way_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Is there a recommended way: a or b?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_for_a_recommendation_service_backend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Which backend for the recommendation service: Redis or Postgres?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_about_our_recommendation_service_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Should we cache results in our recommendation service?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_should_recommend_nextest_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Do you think we should recommend nextest in the README?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_also_recommend_a_guide_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Should we also recommend the migration guide?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_only_recommend_b_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Should we only recommend b?");
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_which_crate_i_would_recommend_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged(
+                "Which crate would I normally recommend to new users?",
+            );
+        }
+
+        /// The question carries no recommendation and must reach Jev with its
+        /// meaning intact (D-03 neutral-text control).
+        #[test]
+        fn asking_whether_we_recommend_nextest_reaches_jev_unchanged() {
+            assert_question_reaches_jev_unchanged("Should we recommend nextest?");
+        }
+
+        /// By the operator decision of 2026-12-08, a non-parenthetical
+        /// recommendation is not a marker and reaches Jev unchanged.
+        #[test]
+        fn i_would_recommend_b_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("I'd recommend b");
+        }
+
+        /// By the operator decision of 2026-12-08, a colon label is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_recommended_label_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Recommended: b");
+        }
+
+        /// By the operator decision of 2026-12-08, a third-person
+        /// recommendation is not a marker and reaches Jev unchanged.
+        #[test]
+        fn the_planner_recommends_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("The planner recommends B.");
+        }
+
+        #[test]
+        fn a_capitalised_recommended_parenthetical_is_stripped() {
+            assert_label_reaches_jev_stripped("Use SQLite (Recommended)");
+        }
+
+        #[test]
+        fn a_lowercase_recommended_parenthetical_is_stripped() {
+            assert_label_reaches_jev_stripped("Use SQLite (recommended)");
+        }
+
+        #[test]
+        fn a_recommended_parenthetical_with_more_words_is_stripped() {
+            assert_label_reaches_jev_stripped("Use SQLite (Recommended by researcher)");
+        }
+
+        /// By the operator decision of 2026-12-08 (paren-only), only the
+        /// parenthetical is cut: the text after it on the line is kept.
+        #[test]
+        fn only_the_recommended_parenthetical_is_cut_from_its_line() {
+            assert_question_reaches_jev_as("Option a (Recommended) is flat", "Option a is flat");
+        }
+    }
+
     fn unparsable(body: &Value) -> String {
         match parse_jev_response(body, &two_options(), MODEL) {
             Err((FallbackReason::Unparsable, detail)) => detail,
