@@ -1,0 +1,27 @@
+# Copy to <repo>/.github/test-routing.toml to opt a repository into GitHub Actions offloading.
+# Without this file (or with enabled = false), agents stay on local + mac-run.
+
+# Default billing/execution account ("denniyahhco" or "denniyahh").
+# If this differs from the repo's owner, ci-run dispatches via <account>/test-runner.
+account = "denniyahhco"
+warn_pct = 80
+
+[account_types]
+denniyahhco = "org"
+denniyahh = "user"
+
+[included_actions_minutes_by_account]
+denniyahhco = 3000
+denniyahh = 2000
+
+[actions]
+enabled = true
+workflow = "agent-test.yml"
+runner_workflow = "cross-repo-test.yml"
+default_runner = "ubuntu-latest"
+allow_larger_runners = false
+
+# Optional explicit cross-account runner repos:
+# [actions.runner_repos]
+# denniyahhco = "denniyahhco/test-runner"
+# denniyahh = "denniyahh/test-runner"
