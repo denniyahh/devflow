@@ -1,0 +1,43 @@
+# Copy to <repo>/.github/workflows/agent-test.yml for same-account `ci-run` dispatch.
+name: Agent Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Test suite to run
+        required: true
+        default: full
+        type: string
+      runner:
+        description: GitHub Actions runner label
+        required: false
+        default: ubuntu-latest
+        type: string
+      cmd:
+        description: Optional custom command override
+        required: false
+        default: ""
+        type: string
+      shards:
+        description: Optional shard count (unused unless matrix is configured)
+        required: false
+        default: "1"
+        type: string
+
+jobs:
+  test:
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ inputs.cmd }}" ]]; then
+            bash -lc "${{ inputs.cmd }}"
+          else
+            echo "Customize this workflow for suite=${{ inputs.suite }}"
+            exit 1
+          fi

@@ -431,6 +431,8 @@ Where the two diverge, `CONTRIBUTING.md` wins; update it first, then this file.
   explicit guard against silent rot.
 - [ ] **[PROJECT]** `.github/workflows/devcontainer.yml` (separate workflow — check its trigger
   and purpose if replicating).
+- [ ] **[PERSONAL]** `.github/workflows/agent-test.yml` — the `ci-run` dispatch workflow (workspace-only, with
+  `.github/test-routing.toml`); still the uncustomised template: with no `cmd` input it exits 1.
 - [ ] **[PROJECT]** `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/*.md`.
 - [ ] No CODEOWNERS file in this repo (confirmed absent) — not part of the current setup.
 

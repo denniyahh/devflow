@@ -34,6 +34,7 @@ only crates/devflow-cli/tests/close_phase_script.rs
 
 # Personal ci-run opt-in (usain test router); develop does not carry it
 only .github/test-routing.toml
+only .github/workflows/agent-test.yml
 
 # Tracks .planning/ instead of ignoring it, and ignores graphify-out/ wholesale
 modified .gitignore
