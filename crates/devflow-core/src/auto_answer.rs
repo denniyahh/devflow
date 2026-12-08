@@ -1308,12 +1308,15 @@ mod tests {
                 (stripped.to_string(), true),
                 "{label}"
             );
-            if !label.contains('(') {
-                continue;
-            }
+            // Only a parenthetical is a Jev marker (D-01 rule 1): the bracket
+            // and dash forms reach Jev unchanged by decision.
+            let jev_label = if label.contains('(') { stripped } else { label };
             let spec = spec(vec![option("a", label, None)], None);
             let request = jev_request(&spec, &[], MODEL);
-            assert_eq!(request["questions"]["pick"]["criteria"]["a"], stripped);
+            assert_eq!(
+                request["questions"]["pick"]["criteria"]["a"], jev_label,
+                "{label}"
+            );
         }
         for kept in [
             "The recommended Rust layout",
@@ -1666,6 +1669,27 @@ mod tests {
         #[test]
         fn the_planner_recommends_reaches_jev_unchanged_by_decision() {
             assert_question_reaches_jev_unchanged("The planner recommends B.");
+        }
+
+        /// By the operator decision of 2026-12-08, a bracket form is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_bracketed_recommended_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Use SQLite [Recommended]");
+        }
+
+        /// By the operator decision of 2026-12-08, a dash form is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_dashed_recommended_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Use SQLite — recommended");
+        }
+
+        /// By the operator decision of 2026-12-08, a heading form is not a
+        /// marker and reaches Jev unchanged.
+        #[test]
+        fn a_recommended_heading_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("## Recommended");
         }
 
         #[test]
