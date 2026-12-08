@@ -183,7 +183,7 @@ fn a_not_sendable_entry_is_skipped_and_not_counted_as_sent() {
     let events = [
         asked("q1", "Which retry budget fits the poll", 10),
         answered("q1", json!({"option_id": "a"}), 11),
-        asked("q2", "Recommended: b", 20),
+        asked("q2", "(Recommended)", 20),
         answered("q2", json!({"option_id": "a"}), 21),
     ];
     let devflow = project.path().join(".devflow");
