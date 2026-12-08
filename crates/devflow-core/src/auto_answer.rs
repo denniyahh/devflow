@@ -1692,6 +1692,13 @@ mod tests {
             assert_question_reaches_jev_unchanged("## Recommended");
         }
 
+        /// By the operator decision of 2026-12-08, an emphasised
+        /// parenthetical is not a marker and reaches Jev unchanged.
+        #[test]
+        fn an_emphasised_recommended_parenthetical_reaches_jev_unchanged_by_decision() {
+            assert_question_reaches_jev_unchanged("Use SQLite (**Recommended**)");
+        }
+
         #[test]
         fn a_capitalised_recommended_parenthetical_is_stripped() {
             assert_label_reaches_jev_stripped("Use SQLite (Recommended)");
