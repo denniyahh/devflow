@@ -6,10 +6,10 @@ current_phase: "54.6"
 current_phase_name: Auto-answer correctness and close-out tooling
 status: verifying
 stopped_at: Completed 54.6-26-PLAN.md
-last_updated: "2026-12-07T23:37:55.840Z"
+last_updated: "2026-12-08T01:45:59.165Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 54.6 execution started
-state_head: abcabb4e9b50f38f0c30d88ef2eb93d14b833f18
+state_head: 2f13458809d6afb03e9baf4c75cfade11f9d3ed3
 progress:
   total_phases: 17
   completed_phases: 1
@@ -181,7 +181,7 @@ change earns 2.0.
 Phase: 54.6 (Auto-answer correctness and close-out tooling) — EXECUTING
 Plan: 26 of 26
 Status: Phase complete — ready for verification
-Last activity: 2026-12-07 - Completed quick task 261207-pj1: Close 54.6 D-01 gap: widen strip_recommendation markers
+Last activity: 2026-12-07 - Completed quick task 261207-rpd: Jev-only stripper strips only (recommended...) parentheticals (operator decision 2026-12-08)
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -705,6 +705,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261203-2vn | Record 54.3 D-16/D-17 operator sign-offs in RUN-NOTES and UAT | 2026-12-03 | 6cab270 | [261203-2vn-record-d-16-d-17-operator-sign-offs-in-5](./quick/261203-2vn-record-d-16-d-17-operator-sign-offs-in-5/) |
 | 261203-5xx | 54.3 VERIFICATION: record D-16 sign-off and D-17 close-out decision, status passed | 2026-12-03 | ba8dd19 | [261203-5xx-54-3-verification-record-d-16-sign-off-a](./quick/261203-5xx-54-3-verification-record-d-16-sign-off-a/) |
 | 261207-pj1 | Close 54.6 D-01 gap: widen strip_recommendation markers (operator fix note) | 2026-12-07 | abcabb4 | [261207-pj1-close-54-6-d-01-gap-widen-strip-recommen](./quick/261207-pj1-close-54-6-d-01-gap-widen-strip-recommen/) |
+| 261207-rpd | Jev-only stripper: strip only (recommended...) parentheticals; revert abcabb4 widening; amend D-01 rules 1-2 | 2026-12-07 | 2f13458 | [261207-rpd-jev-only-stripper-strip-only-recommended](./quick/261207-rpd-jev-only-stripper-strip-only-recommended/) |
 
 ## Decisions
 
