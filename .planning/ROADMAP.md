@@ -877,7 +877,8 @@ plans run in sequence on its files, the clusters as parallel waves) —
      operator): if plan 05's trial shows Codex or pi writes only at the end and a hung tool call never ends by itself,
      #378 stays open for that agent with the trial evidence recorded, and SC1 counts #378 as met for the other agents.
   2. The first plan checks the five issues that predate Phase 52's removals (#315, #215, #278, #306, #167) against the
-     current runner; one found not live is closed with that evidence before any fix plan is written.
+     current runner; one found not live is closed with that evidence before any fix work for it runs (operator,
+     2026-12-08, 54.7-REVIEWS.md).
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.6
 **Plans:** 14 plans
