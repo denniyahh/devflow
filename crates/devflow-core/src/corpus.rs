@@ -70,8 +70,9 @@ pub struct CorpusEntry {
     pub kind: QuestionKind,
     /// The question.
     pub question: String,
-    /// The options it offered, recommendation markers stripped from log
-    /// labels.
+    /// The options it offered, labels and descriptions as the log wrote
+    /// them; the Jev request strips the recommendation
+    /// (`auto_answer::strip_recommendation` through `precedent_state`).
     pub options: Vec<QuestionOption>,
     /// Context given with the question, if any.
     pub context: Option<String>,
@@ -136,19 +137,19 @@ pub fn mine_project(
     report
 }
 
-/// The event log's v1 lines in `(ts, line index)` order, and how many lines
-/// were not a JSON object (a torn last line while another process appends,
+/// The event log's v1 lines in `(ts, line index)` order, and the 1-based
+/// numbers of the lines that were not a JSON object (a torn last line while another process appends,
 /// or garbage). Blank lines are neither. A missing log is an empty one; any
 /// other read error is returned. For readers whose wrong answer on an
 /// unreadable log would loosen or revive a calibration: the calibration
 /// window here, and the epoch, status and approval that read through it.
-pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, usize)> {
+pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Value>, Vec<usize>)> {
     let text = match std::fs::read_to_string(events::events_path(project_root)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    let mut unreadable = 0;
+    let mut unreadable = Vec::new();
     let mut indexed: Vec<(u64, usize, Value)> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -161,7 +162,7 @@ pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Va
                     indexed.push((ts, index, event));
                 }
             }
-            _ => unreadable += 1,
+            _ => unreadable.push(index + 1),
         }
     }
     indexed.sort_by_key(|(ts, index, _)| (*ts, *index));
@@ -172,7 +173,9 @@ pub(crate) fn read_events_strict(project_root: &Path) -> std::io::Result<(Vec<Va
 /// [`read_events_strict`] with an unreadable log read as an empty one: the
 /// corpus miner's reader, whose result an unreadable log only shrinks.
 pub(crate) fn read_events(project_root: &Path) -> (Vec<Value>, usize) {
-    read_events_strict(project_root).unwrap_or_default()
+    read_events_strict(project_root)
+        .map(|(events, unreadable)| (events, unreadable.len()))
+        .unwrap_or_default()
 }
 
 /// Whether the answerer an event field names is the operator (D-13). An
@@ -654,8 +657,11 @@ fn classify_block(block: &LogBlock, options: &[QuestionOption]) -> LogOutcome {
     LogOutcome::Label(answer)
 }
 
-/// The options a block's rows offer, ids `a`, `b`, `c`… in order, markers
-/// stripped, and the id of the first option marked recommended (D-10).
+/// The options a block's rows offer, ids `a`, `b`, `c`… in order, labels and
+/// descriptions as the log wrote them, and the id of the first option marked
+/// recommended (D-10). The marker stays: the Jev request's stripper
+/// (`auto_answer::strip_recommendation` through `precedent_state`) removes a
+/// recommended parenthetical (D-01, operator decision 2026-12-08).
 fn block_options(block: &LogBlock) -> (Vec<QuestionOption>, Option<String>) {
     let mut recommended = None;
     let options = block
@@ -667,8 +673,8 @@ fn block_options(block: &LogBlock) -> (Vec<QuestionOption>, Option<String>) {
                 Ok(offset) if offset < 26 => char::from(b'a' + offset).to_string(),
                 _ => format!("option-{}", index + 1),
             };
-            let (label, label_marked) = strip_recommended_marker(label);
-            let (description, description_marked) = strip_recommended_marker(description);
+            let (_, label_marked) = strip_recommended_marker(label);
+            let (_, description_marked) = strip_recommended_marker(description);
             if (label_marked || description_marked) && recommended.is_none() {
                 recommended = Some(id.clone());
             }
@@ -807,7 +813,10 @@ pub fn select_precedent_entries<'a>(
     let target = question_words(&spec.question, &spec.options);
     let mut ranked: Vec<(f64, &CorpusEntry)> = entries
         .iter()
-        .filter(|entry| Some(entry.id.as_str()) != exclude_entry_id)
+        .filter(|entry| {
+            Some(entry.id.as_str()) != exclude_entry_id
+                && crate::auto_answer::precedent_sendable(&entry.precedent())
+        })
         .map(|entry| {
             (
                 jaccard(&target, &question_words(&entry.question, &entry.options)),
@@ -944,6 +953,16 @@ pub struct ScoredEntry {
     pub error: Option<String>,
     /// The input tokens the response reported, if any.
     pub input_tokens: Option<u64>,
+    /// Whether the entry was sent to Jev: false for a `blocking-human` or a
+    /// not-sendable entry (D-02). A line written before this field existed
+    /// reads as true.
+    #[serde(default = "sent_by_default")]
+    pub sent: bool,
+}
+
+/// `ScoredEntry::sent` for a `scores.jsonl` line without the key.
+fn sent_by_default() -> bool {
+    true
 }
 
 impl ScoredEntry {
@@ -972,7 +991,19 @@ impl ScoredEntry {
 
     /// A `blocking-human` `entry`, never sent to Jev (D-08).
     pub fn skipped(entry: &CorpusEntry) -> Self {
-        Self::unscored(entry, Vec::new(), None)
+        Self {
+            sent: false,
+            ..Self::unscored(entry, Vec::new(), None)
+        }
+    }
+
+    /// An `entry` that is not [`crate::auto_answer::sendable`], never sent to
+    /// Jev (D-02).
+    pub fn not_sendable(entry: &CorpusEntry) -> Self {
+        Self {
+            sent: false,
+            ..Self::unscored(entry, Vec::new(), None)
+        }
     }
 
     fn unscored(entry: &CorpusEntry, precedent_ids: Vec<String>, error: Option<String>) -> Self {
@@ -990,6 +1021,7 @@ impl ScoredEntry {
             picked_recommended: picked(&entry.answer, entry.recommended.as_deref()),
             error,
             input_tokens: None,
+            sent: true,
         }
     }
 
@@ -1297,7 +1329,7 @@ pub struct MeasurementReport {
     pub projects: Vec<ProjectCounts>,
     /// Entries answered in the operator's own words (D-11).
     pub free_text: usize,
-    /// Requests sent: every entry but `blocking-human` ones.
+    /// Requests sent: every entry but `blocking-human` and not-sendable ones.
     pub requests: usize,
     /// Failed requests by reason.
     pub errors: BTreeMap<String, usize>,
@@ -1321,7 +1353,7 @@ impl MeasurementReport {
     pub fn new(model: &str, projects: Vec<ProjectCounts>, scores: &[ScoredEntry]) -> Self {
         let sent: Vec<&ScoredEntry> = scores
             .iter()
-            .filter(|entry| entry.kind != QuestionKind::BlockingHuman)
+            .filter(|entry| entry.kind != QuestionKind::BlockingHuman && entry.sent)
             .collect();
         let mut errors = BTreeMap::new();
         for reason in sent.iter().filter_map(|entry| entry.error.as_deref()) {
@@ -1645,6 +1677,10 @@ mod tests {
             .map(|entry| entry.id.as_str())
             .collect();
         assert_eq!(ids, ["events:q1", "events:q2"]);
+        assert_eq!(
+            report.entries[0].order, 2,
+            "a re-asked question must keep its later ask (first-ask-wins keeps ts 1)"
+        );
     }
 
     #[test]
@@ -1714,6 +1750,119 @@ mod tests {
             .iter()
             .map(|p| p.to_string().chars().count())
             .sum()
+    }
+
+    /// The ids `select_precedent_entries` picks for `spec` from `entries`.
+    fn selected_ids(entries: &[CorpusEntry], spec: &QuestionSpec) -> Vec<String> {
+        select_precedent_entries(entries, spec, None)
+            .into_iter()
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    /// One entry like the poll question that carries `input` on `surface`.
+    fn carrying(input: &str, surface: &str) -> CorpusEntry {
+        let mut bad = entry(
+            "bad",
+            CorpusSource::Events,
+            2,
+            "How long should the poll wait?",
+        );
+        match surface {
+            "option id" => bad.options = options(&[("a", "Thirty seconds"), (input, "One minute")]),
+            "answer id" => {
+                bad.answer = PrecedentAnswer::Option {
+                    option_id: input.to_string(),
+                }
+            }
+            "question" => bad.question = input.to_string(),
+            "label" => bad.options = options(&[("a", input)]),
+            other => panic!("unknown surface {other}"),
+        }
+        bad
+    }
+
+    #[test]
+    fn a_precedent_that_is_not_sendable_is_never_selected() {
+        let question = spec("How long should the poll wait?", &[("a", "Thirty seconds")]);
+        let mut cases: Vec<(String, &str)> = Vec::new();
+        for &(input, kept) in crate::auto_answer::RECOMMENDATION_CASES {
+            cases.push((input.to_string(), "option id"));
+            cases.push((input.to_string(), "answer id"));
+            if kept.is_empty() {
+                cases.push((input.to_string(), "question"));
+                cases.push((input.to_string(), "label"));
+            }
+        }
+        cases.push(("(Recommended)".to_string(), "label"));
+        for id in ["(Recommended)", "recommended-a"] {
+            cases.push((id.to_string(), "option id"));
+            cases.push((id.to_string(), "answer id"));
+        }
+        for (input, surface) in cases {
+            let entries = vec![
+                carrying(&input, surface),
+                entry("neutral", CorpusSource::Events, 1, "Pick a poll budget"),
+            ];
+            assert_eq!(
+                selected_ids(&entries, &question),
+                vec!["neutral".to_string()],
+                "input {input:?} as the precedent {surface} was selected"
+            );
+            let precedents: Vec<Precedent> = select_precedent_entries(&entries, &question, None)
+                .into_iter()
+                .map(CorpusEntry::precedent)
+                .collect();
+            let body = crate::auto_answer::jev_request(&question, &precedents, "m")
+                .to_string()
+                .to_ascii_lowercase();
+            assert!(
+                !body.contains("recommend"),
+                "input {input:?} as the precedent {surface} reached Jev: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_precedent_does_not_use_the_budget() {
+        let question = spec("How long should the poll wait?", &[("a", "Thirty seconds")]);
+        let mut entries = vec![carrying("recommended-a", "answer id")];
+        for index in 0..MAX_PRECEDENTS {
+            entries.push(entry(
+                &format!("neutral{index}"),
+                CorpusSource::Events,
+                index as u64,
+                "How long should the build wait?",
+            ));
+        }
+        let ids = selected_ids(&entries, &question);
+        assert_eq!(ids.len(), MAX_PRECEDENTS, "{ids:?}");
+        assert!(!ids.contains(&"bad".to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn a_precedent_with_a_marker_in_its_question_is_sent_stripped() {
+        let question = spec("Which layout?", &[("a", "Thirty seconds")]);
+        let marked = entry(
+            "marked",
+            CorpusSource::Events,
+            1,
+            "Which layout? (Recommended: b)",
+        );
+        let entries = vec![marked];
+        assert_eq!(
+            selected_ids(&entries, &question),
+            vec!["marked".to_string()]
+        );
+        let precedents: Vec<Precedent> = select_precedent_entries(&entries, &question, None)
+            .into_iter()
+            .map(CorpusEntry::precedent)
+            .collect();
+        let request = crate::auto_answer::jev_request(&question, &precedents, "m");
+        assert_eq!(
+            request["state"]["precedents"][0]["question"],
+            "Which layout?"
+        );
     }
 
     #[test]
@@ -2276,7 +2425,7 @@ mod tests {
     }
 
     #[test]
-    fn a_log_recommended_marker_is_stripped_and_kept_for_the_baseline() {
+    fn a_log_recommended_marker_is_kept_for_the_jev_stripper_and_the_baseline() {
         let (_dir, root) = project();
         let text = log_file(&[area(
             "Keep",
@@ -2288,9 +2437,43 @@ mod tests {
         let report = mine_project(&root, "p", &[]);
         let entries = log_entries(&report);
         assert_eq!(entries.len(), 1, "{:?}", report.excluded);
-        assert_eq!(entries[0].options[1].label, "Keep it");
+        assert_eq!(entries[0].options[1].label, "Keep it (Recommended)");
+        let body = precedent_state(&entries[0].precedent());
+        assert_eq!(body["options"][1]["label"], "Keep it", "{body}");
         assert_eq!(entries[0].recommended.as_deref(), Some("b"));
         assert_eq!(entries[0].answer, option("b"));
+    }
+
+    /// Only the recommended parenthetical is cut; the text after it on the
+    /// line is kept (D-01 rules 1 and 2, operator decision 2026-12-08,
+    /// paren-only).
+    #[test]
+    fn a_mined_label_reaches_jev_without_its_recommended_parenthetical() {
+        let (_dir, root) = project();
+        let text = log_file(&[area(
+            "Store",
+            &[
+                (
+                    "Use SQLite (Recommended) because PostgreSQL is overkill",
+                    "✓",
+                ),
+                ("Use PostgreSQL", ""),
+            ],
+            "",
+        )]);
+        write_log(&root, ".planning/phases/60-x/60-DISCUSSION-LOG.md", &text);
+
+        let report = mine_project(&root, "p", &[]);
+        let entries = log_entries(&report);
+        assert_eq!(entries.len(), 1, "{:?}", report.excluded);
+        let body = precedent_state(&entries[0].precedent());
+        let serialised = body.to_string().to_lowercase();
+        assert!(!serialised.contains("recommend"), "{serialised}");
+        assert_eq!(
+            body["options"][0]["label"], "Use SQLite because PostgreSQL is overkill",
+            "{body}"
+        );
+        assert_eq!(entries[0].recommended.as_deref(), Some("a"));
     }
 
     #[test]
@@ -2332,6 +2515,7 @@ mod tests {
             picked_recommended: false,
             error: None,
             input_tokens: None,
+            sent: true,
         }
     }
 
@@ -2399,6 +2583,29 @@ mod tests {
                 agreeing: 20
             }
         );
+    }
+
+    #[test]
+    fn a_not_sendable_entry_is_not_counted_as_sent() {
+        let mut recommended = entry("events:bad", CorpusSource::Events, 1, "Recommended: b");
+        recommended.recommended = Some("a".to_string());
+        let mut sent = agreeing(0.9, 0.9);
+        sent.recommended_known = true;
+        let scores = vec![sent, ScoredEntry::not_sendable(&recommended)];
+        let report = MeasurementReport::new("m", Vec::new(), &scores);
+        assert_eq!(report.requests, 1, "{report:?}");
+        assert_eq!(report.baseline_overall.known, 1, "{report:?}");
+    }
+
+    #[test]
+    fn an_old_scores_line_without_sent_reads_as_sent() {
+        let mut line = serde_json::to_value(agreeing(0.9, 0.9)).expect("serialize");
+        line.as_object_mut()
+            .expect("an object")
+            .remove("sent")
+            .expect("the line carries sent");
+        let read: ScoredEntry = serde_json::from_value(line).expect("deserialize");
+        assert!(read.sent, "{read:?}");
     }
 
     #[test]

@@ -10,8 +10,14 @@
 //! unavailable (e.g. a `cargo install` from crates.io with no `.git`
 //! present) — absence of provenance is not staleness.
 //!
-//! **Always re-runs (CR-02).** `git status --porcelain` (the whole working
-//! tree) and `SystemTime::now()` are inputs cargo cannot fingerprint by
+//! **Dirty means tracked changes only (D-10, #453).** The flag reads
+//! `git status --porcelain --untracked-files=no` (`build_dirty.rs`): an
+//! edited or staged tracked file marks the build dirty, an untracked one (a
+//! scratch log, an editor file) does not, since no build can contain it. This
+//! matches `staleness.rs`'s `porcelain_tracked_path`, which skips `??` lines.
+//!
+//! **Always re-runs (CR-02).** `git status` (the tracked working tree)
+//! and `SystemTime::now()` are inputs cargo cannot fingerprint by
 //! path — no `rerun-if-changed` path expresses "the working tree changed"
 //! or "time passed". The previous version watched only `HEAD`/`refs`/
 //! `packed-refs`, so editing a tracked source file without moving a ref
@@ -30,6 +36,8 @@
 //! changes when the commit or the dirty flag actually changes, so
 //! always-rerunning this script (a few cheap git calls) does not cause
 //! spurious recompiles of the crate it builds for.
+mod build_dirty;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,9 +57,7 @@ fn main() {
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
 
     let commit = run_git(&manifest_dir, &["rev-parse", "HEAD"]);
-    let dirty = run_git(&manifest_dir, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let dirty = build_dirty::dirty_from(|args| run_git(&manifest_dir, args));
 
     // D-20: MUST degrade gracefully when git metadata is unavailable —
     // emit an empty string rather than failing the build. Absence of

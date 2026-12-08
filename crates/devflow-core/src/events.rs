@@ -15,7 +15,10 @@
 //! Emission is **fail-soft**: an unwritable log warns and returns — recording
 //! an event must never abort the workflow it records. Appends are a single
 //! `write_all` of a complete line on an `O_APPEND` handle, so concurrent
-//! phase monitors' lines interleave without tearing.
+//! phase monitors' lines interleave without tearing. When the log ends in a
+//! torn line (a writer killed mid-line), the repair newline goes out in that
+//! same single write; a racing appender can at worst add one blank line,
+//! which readers skip.
 
 use crate::phase_id::PhaseId;
 use std::io::Write;
@@ -145,12 +148,40 @@ fn append_event(
             source,
         });
     }
+    // Write-only, so a log the process may only write still takes the event;
+    // the torn-line check reads through its own handle.
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+        .and_then(|mut f| {
+            let record = if ends_torn(&path)? {
+                format!("\n{line}\n")
+            } else {
+                format!("{line}\n")
+            };
+            f.write_all(record.as_bytes())
+        })
         .map_err(|source| AppendError::Append { path, source })
+}
+
+/// Whether the log's last byte is not a newline: a writer killed mid-line
+/// left a torn last line that the next event must not be glued onto. The
+/// log is read through its own handle; a log that cannot be opened for
+/// reading is not torn, so its event is appended without a newline prefix.
+fn ends_torn(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(false);
+    };
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let mut last = [0_u8; 1];
+    // A log truncated since the length was read yields 0 bytes: nothing torn.
+    let read = file.read_at(&mut last, len - 1)?;
+    Ok(read == 1 && last[0] != b'\n')
 }
 
 /// A phase's latest event plus its newest matching `stage_launched`
@@ -476,6 +507,84 @@ mod tests {
         assert_eq!(lines[0]["from"], "code");
         assert_eq!(lines[1]["phase"], 15);
         assert_eq!(lines[1]["stage"], "validate");
+    }
+
+    #[test]
+    fn an_event_after_a_torn_last_line_starts_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let complete = r#"{"v":1,"ts":4,"phase":54,"event":"question_asked"}"#;
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        std::fs::write(&path, format!("{complete}\n{torn}")).unwrap();
+
+        emit(
+            dir.path(),
+            PhaseId::new(54),
+            "after_torn",
+            serde_json::json!({}),
+        );
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "the torn fragment and the event must be separate lines: {text:?}"
+        );
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "question_asked");
+        assert_eq!(lines[1], torn, "the torn fragment must stand alone");
+        let last: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["event"], "after_torn");
+    }
+
+    #[test]
+    fn an_intact_log_gains_no_blank_line() {
+        let dir = tempfile::tempdir().unwrap();
+        emit(dir.path(), PhaseId::new(7), "first", serde_json::json!({}));
+        emit(dir.path(), PhaseId::new(7), "second", serde_json::json!({}));
+
+        let text = std::fs::read_to_string(events_path(dir.path())).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "two events must be exactly two lines: {text:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.is_empty()),
+            "no blank line: {text:?}"
+        );
+        let events: Vec<serde_json::Value> = read_lines(dir.path());
+        assert_eq!(events[0]["event"], "first");
+        assert_eq!(events[1]["event"], "second");
+    }
+
+    #[test]
+    fn an_empty_log_gets_no_leading_newline() {
+        let missing = tempfile::tempdir().unwrap();
+        emit(
+            missing.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({}),
+        );
+        let bytes = std::fs::read(events_path(missing.path())).unwrap();
+        assert_eq!(bytes.first(), Some(&b'{'), "missing log: {bytes:?}");
+
+        let empty = tempfile::tempdir().unwrap();
+        let path = events_path(empty.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        emit(
+            empty.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({}),
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.first(), Some(&b'{'), "zero-byte log: {bytes:?}");
     }
 
     #[test]
@@ -825,5 +934,66 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["event"], "probe");
         assert_eq!(lines[0]["question_id"], "q-1");
+    }
+
+    /// The unprivileged uid and gid the root branch of the write-only test
+    /// switches to, so that mode bits stop a read.
+    const NOBODY: u32 = 65534;
+
+    #[test]
+    fn a_write_only_event_log_takes_the_append() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path());
+        let devflow_dir = path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&devflow_dir).unwrap();
+        std::fs::write(
+            &path,
+            "{\"v\":1,\"ts\":4,\"phase\":7,\"event\":\"intact\"}\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let as_root = unsafe { libc::geteuid() } == 0;
+        if as_root {
+            for owned in [dir.path(), devflow_dir.as_path(), path.as_path()] {
+                std::os::unix::fs::chown(owned, Some(NOBODY), Some(NOBODY)).unwrap();
+            }
+            for traversable in [dir.path(), devflow_dir.as_path()] {
+                std::fs::set_permissions(traversable, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            // SAFETY: setfsuid changes only this test thread's filesystem uid;
+            // it is restored to 0 below before anything else reads the log.
+            unsafe { libc::setfsuid(NOBODY) };
+        }
+        let read_write = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path);
+        let emitted = try_emit(
+            dir.path(),
+            PhaseId::new(7),
+            "probe",
+            serde_json::json!({"question_id": "q-1"}),
+        );
+        if as_root {
+            // SAFETY: restores the filesystem uid this test changed above.
+            unsafe { libc::setfsuid(0) };
+        }
+        assert_eq!(
+            read_write.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "precondition: the log must refuse a read-write open"
+        );
+        emitted.expect("a write-only log takes the append");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "one intact line and the event: {text:?}");
+        let last: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(last["event"], "probe");
     }
 }

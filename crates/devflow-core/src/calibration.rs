@@ -89,6 +89,12 @@ const CALIBRATION_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// How often a waiting proposal write tries the calibration lock again.
 const CALIBRATION_LOCK_POLL: Duration = Duration::from_millis(50);
 
+/// The lock paths of [`try_with_calibration_lock`] calls that found the lock
+/// busy and are about to wait for it. Tests read it to act while a writer is
+/// known to be waiting, so a change lands during the wait, not after a sleep.
+#[cfg(test)]
+static CALIBRATION_LOCK_WAITERS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// [`with_calibration_lock`] that waits at most `wait` for the lock, trying
 /// it every [`CALIBRATION_LOCK_POLL`]. `Ok(None)` when it stayed busy, so `f`
 /// did not run. Proposal writes use it; `devflow calibration approve`, the
@@ -106,10 +112,20 @@ fn try_with_calibration_lock<T>(
         .truncate(false)
         .open(calibration_lock_path(project_root))?;
     let started = Instant::now();
+    #[cfg(test)]
+    let mut recorded_wait = false;
     loop {
         match file.try_lock() {
             Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                #[cfg(test)]
+                if !recorded_wait {
+                    recorded_wait = true;
+                    CALIBRATION_LOCK_WAITERS
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(calibration_lock_path(project_root));
+                }
                 std::thread::sleep(CALIBRATION_LOCK_POLL);
             }
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
@@ -195,13 +211,37 @@ fn epoch_boundary(log: &[Value], model: &str) -> Option<(usize, String)> {
 /// none either.
 fn read_log(project_root: &Path) -> std::io::Result<Vec<Value>> {
     let (log, unreadable) = corpus::read_events_strict(project_root)?;
-    if unreadable > 0 {
+    if !unreadable.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{unreadable} unreadable line(s) in .devflow/events.jsonl"),
+            format!(
+                "{} unreadable line(s) in .devflow/events.jsonl ({})",
+                unreadable.len(),
+                named_lines(&unreadable)
+            ),
         ));
     }
     Ok(log)
+}
+
+/// How many unreadable line numbers an error names before it elides the rest.
+const NAMED_LINES_MAX: usize = 5;
+
+/// `line N` or `lines N, M, …` for the operator to repair: the first
+/// [`NAMED_LINES_MAX`] numbers, then `…` when there are more.
+fn named_lines(numbers: &[usize]) -> String {
+    let shown: Vec<String> = numbers
+        .iter()
+        .take(NAMED_LINES_MAX)
+        .map(ToString::to_string)
+        .collect();
+    let more = if numbers.len() > NAMED_LINES_MAX {
+        ", …"
+    } else {
+        ""
+    };
+    let noun = if numbers.len() == 1 { "line" } else { "lines" };
+    format!("{noun} {}{more}", shown.join(", "))
 }
 
 /// `model`'s calibration epoch (R1-C2): the `"{ts}:{question_id}"` of the
@@ -1122,12 +1162,34 @@ pub fn prepare_proposal(
     Ok(propose(&window, &InForce::of(config)))
 }
 
+/// An `InvalidData` error naming the damage when `history` has an unreadable
+/// line: a dropped line may be a proposal or the approval in force, so no
+/// proposal is written over it (#427).
+fn refuse_damage(history: &CalibrationHistory) -> std::io::Result<()> {
+    match history.damage() {
+        Some(damage) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the calibration history is damaged ({damage}); nothing was written. Repair or \
+                 remove the damaged line(s)"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Append `proposal` with `append` unless, under the calibration lock, the
 /// re-read history shows it is no longer [`due`] or already holds a
-/// proposal for its model with the same `last_label` (R1-C5), or it now
-/// sits past the move cap of the thresholds in force (R3-C2). `Ok(true)`
-/// when it was appended. A lock still busy after [`CALIBRATION_LOCK_WAIT`]
-/// appends nothing and returns `Ok(false)`; the next label retries it (WR-02).
+/// proposal for its model with the same `last_label` (R1-C5): those return
+/// `Ok(false)`. A due proposal measured with other `devflow.toml` pins than
+/// those read under the lock, one that now sits past the move cap of the
+/// thresholds in force (R3-C2), or thresholds that cannot be resolved again
+/// append nothing and return an error naming the reason for the caller to
+/// print (D-05, #428). `Ok(true)` when it was appended. A lock still busy after [`CALIBRATION_LOCK_WAIT`]
+/// appends nothing and returns an error of kind `WouldBlock` for the caller
+/// to print; the next label retries it (WR-02, #425).
+/// A re-read history with an unreadable line appends nothing and returns an
+/// `InvalidData` error (#427).
 pub(crate) fn commit_proposal_with(
     project_root: &Path,
     proposal: &Proposal,
@@ -1135,6 +1197,7 @@ pub(crate) fn commit_proposal_with(
 ) -> std::io::Result<bool> {
     let committed = try_with_calibration_lock(project_root, CALIBRATION_LOCK_WAIT, || {
         let history = read_history(project_root)?;
+        refuse_damage(&history)?;
         let repeated = history.proposals.iter().any(|existing| {
             existing.model == proposal.model && existing.last_label == proposal.last_label
         });
@@ -1142,27 +1205,47 @@ pub(crate) fn commit_proposal_with(
         if repeated || !due_for(&proposal.model, epoch, proposal.labels_total, &history) {
             return Ok(false);
         }
-        // A proposal is prepared before this lock, and an approval that lands
-        // in between moves the reference its cap counted from. Resolve the
-        // thresholds in force again here (the caller already printed the
-        // warnings) and refuse one that now loosens past the cap; the next
-        // label prepares a proposal against the new values (R3-C2). A config
-        // that cannot be resolved again writes nothing (DR-3).
-        let now = in_force_now(project_root, &proposal.model).map_err(|reason| {
+        // A proposal is prepared before this lock: a devflow.toml pin can
+        // change, or an approval can move the reference its cap counted
+        // from, in between. Resolve the thresholds in force again here and
+        // refuse, with an error the caller prints, a proposal measured with
+        // other pins or that now loosens past the cap; the next label
+        // prepares one against the current values (R3-C2, D-05). A config
+        // that cannot be resolved again writes nothing and names the read's
+        // own warning (DR-3, #428).
+        let (_, now) = in_force_now_explained(project_root, &proposal.model).map_err(|reason| {
             std::io::Error::other(format!(
                 "the thresholds in force could not be resolved again under the calibration \
-                 lock ({reason})"
+                 lock ({reason}); nothing was written"
             ))
         })?;
-        if exceeds_cap(proposal, &now).is_some() {
-            return Ok(false);
+        if proposal.explicit_threshold != now.explicit_threshold
+            || proposal.explicit_pre_check_threshold != now.explicit_pre_check_threshold
+        {
+            return Err(std::io::Error::other(
+                "the devflow.toml thresholds changed after this proposal was measured; nothing \
+                 was written. The next label measures a proposal with the current ones",
+            ));
+        }
+        if let Some(key) = exceeds_cap(proposal, &now) {
+            return Err(std::io::Error::other(format!(
+                "the proposal would loosen the {key} threshold by more than \
+                 {MAX_LOOSENING_STEP} from the value in force now; nothing was written. The \
+                 next label measures from it"
+            )));
         }
         append(project_root, proposal)?;
         Ok(true)
     })?;
     committed.unwrap_or_else(|| {
-        tracing::warn!("calibration lock busy; the next label retries it");
-        Ok(false)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!(
+                "the calibration lock .devflow/.calibration.lock stayed busy for {} s; the \
+                 proposal was not written",
+                CALIBRATION_LOCK_WAIT.as_secs()
+            ),
+        ))
     })
 }
 
@@ -1244,6 +1327,47 @@ pub fn in_force_now(project_root: &Path, model: &str) -> Result<InForce, &'stati
     Ok(InForce::of(&now))
 }
 
+/// [`in_force_now`] with the configuration it read, for the checks under the
+/// calibration lock that print their refusal. The read's warnings are
+/// captured instead of sent to a sink, so a refusal names that read's own
+/// diagnostic (D-05, #428): every refusal, a [`skip_reason`] one included,
+/// is its reason followed by the warnings (a `devflow.toml` that does not
+/// parse is named beside `auto-answer is off`, and a warning that does not
+/// explain the skip never hides the reason).
+pub fn in_force_now_explained(
+    project_root: &Path,
+    model: &str,
+) -> Result<(AutoAnswerConfig, InForce), String> {
+    let mut captured = Vec::new();
+    let now = crate::config::auto_answer_config_to(project_root, &mut captured);
+    let warnings = String::from_utf8_lossy(&captured)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let followed = |reason: &str| {
+        if warnings.is_empty() {
+            reason.to_string()
+        } else {
+            format!("{reason}; {warnings}")
+        }
+    };
+    if let Some(reason) = skip_reason(&now) {
+        return Err(followed(reason));
+    }
+    if now.model != model {
+        return Err(followed("devflow.toml now configures another model"));
+    }
+    for source in [&now.threshold_source, &now.pre_check_source] {
+        if let ThresholdSource::Unavailable { reason } = source {
+            return Err(followed(reason));
+        }
+    }
+    let in_force = InForce::of(&now);
+    Ok((now, in_force))
+}
+
 /// Why calibration does not run under `config`, or `None` when it runs:
 /// auto-answer is off, or a `devflow.toml` value forced escalate-all
 /// (R1-C7). The one place that decides whether calibration runs.
@@ -1261,7 +1385,8 @@ pub fn skip_reason(config: &AutoAnswerConfig) -> Option<&'static str> {
 /// only when this call appended it. Due-ness is checked before any write
 /// and the lock is taken only when there is a proposal to write, so a
 /// project below [`TRIGGER_LABELS`] labels gets no `.devflow/` entry. An
-/// unreadable event log or history is returned as an error. Under a
+/// unreadable event log or history, or a history with an unreadable line, is
+/// returned as an error. Under a
 /// [`skip_reason`] it returns `Ok(None)` before reading any file.
 pub fn record_if_due(
     project_root: &Path,
@@ -1271,7 +1396,9 @@ pub fn record_if_due(
         return Ok(None);
     }
     let window = window(project_root, config)?;
-    if !due(&window, &read_history(project_root)?) {
+    let history = read_history(project_root)?;
+    refuse_damage(&history)?;
+    if !due(&window, &history) {
         return Ok(None);
     }
     let Some(proposal) = propose(&window, &InForce::of(config)) else {
@@ -1475,17 +1602,41 @@ mod tests {
         assert_eq!(history_lines(&root).len(), 2);
     }
 
-    #[test]
-    fn a_busy_calibration_lock_is_given_up_within_its_wait() {
-        let (_dir, root) = project();
-        write_events(&root, &agreeing_labels(0, 20));
+    /// Take `root`'s calibration lock; dropping the file releases it.
+    fn hold_calibration_lock(root: &Path) -> std::fs::File {
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(calibration_lock_path(&root))
+            .open(calibration_lock_path(root))
             .unwrap();
         lock.lock().unwrap();
+        lock
+    }
+
+    /// Wait until a writer has found `root`'s calibration lock busy and is
+    /// waiting for it.
+    fn wait_until_a_writer_waits_on(root: &Path) {
+        let lock_path = calibration_lock_path(root);
+        let started = Instant::now();
+        while started.elapsed() < CALIBRATION_LOCK_WAIT {
+            let waiting = CALIBRATION_LOCK_WAITERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&lock_path);
+            if waiting {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the writer never reached the busy calibration lock");
+    }
+
+    #[test]
+    fn a_busy_calibration_lock_is_given_up_within_its_wait() {
+        let (_dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 20));
+        let lock = hold_calibration_lock(&root);
 
         let (sender, receiver) = mpsc::channel();
         let root_writer = root.clone();
@@ -1500,12 +1651,68 @@ mod tests {
             )
         });
         writer.join().unwrap();
-        assert_eq!(result.unwrap(), None);
+        let error = result.expect_err("a busy calibration lock must be an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let text = error.to_string();
+        assert!(text.contains(".devflow/.calibration.lock"), "{text}");
+        assert!(text.contains("was not written"), "{text}");
         assert!(!calibration_path(&root).exists());
 
         drop(lock);
         assert!(record_if_due(&root, &config()).unwrap().is_some());
         assert_eq!(history_lines(&root).len(), 1);
+    }
+
+    /// A project with a due window, both thresholds pinned in devflow.toml
+    /// (so resolving them under the lock never reads the history), and a
+    /// calibration history holding one torn line.
+    fn pinned_project_with_damaged_history() -> (TempDir, PathBuf, AutoAnswerConfig) {
+        let (dir, root) = project();
+        write_events(&root, &agreeing_labels(0, 20));
+        std::fs::write(
+            root.join("devflow.toml"),
+            "[auto_answer]\nenabled = true\nthreshold = 0.92\npre_check_threshold = 0.80\n",
+        )
+        .unwrap();
+        std::fs::write(calibration_path(&root), "{\"record\": \"propos\n").unwrap();
+        let config = crate::config::auto_answer_config_to(&root, &mut std::io::sink());
+        (dir, root, config)
+    }
+
+    fn assert_damage_refusal(error: &std::io::Error) {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let text = error.to_string();
+        assert!(
+            text.contains("the calibration history is damaged"),
+            "{text}"
+        );
+        assert!(text.contains("1 unreadable line(s)"), "{text}");
+    }
+
+    #[test]
+    fn a_damaged_history_refuses_a_due_proposal() {
+        let (_dir, root, config) = pinned_project_with_damaged_history();
+        let before = std::fs::read(calibration_path(&root)).unwrap();
+
+        let error = record_if_due(&root, &config)
+            .expect_err("a proposal was recorded over a damaged history");
+
+        assert_damage_refusal(&error);
+        assert_eq!(std::fs::read(calibration_path(&root)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_damaged_history_refuses_a_committed_proposal() {
+        let (_dir, root, config) = pinned_project_with_damaged_history();
+        let proposal = propose(&window(&root, &config).unwrap(), &InForce::of(&config))
+            .expect("20 agreeing labels must prepare a proposal");
+        let before = std::fs::read(calibration_path(&root)).unwrap();
+
+        let error = commit_proposal(&root, &proposal)
+            .expect_err("a proposal was committed over a damaged history");
+
+        assert_damage_refusal(&error);
+        assert_eq!(std::fs::read(calibration_path(&root)).unwrap(), before);
     }
 
     fn overridden(qid: &str, ts: u64, answer: Value, by: &str) -> Value {
@@ -1729,7 +1936,7 @@ mod tests {
         let (_empty_dir, empty_root) = project();
         let (events, unreadable) = corpus::read_events_strict(&empty_root).unwrap();
         assert!(events.is_empty());
-        assert_eq!(unreadable, 0);
+        assert!(unreadable.is_empty());
     }
 
     const FIRST_ID: &str = "00000000000000a1";
@@ -2508,10 +2715,12 @@ mod tests {
         assert_eq!(p2.proposed(), thresholds(0.40, 0.99), "{p2:?}");
 
         approve(&root, FIRST_ID);
-        assert!(!commit_proposal(&root, &p2).unwrap(), "P2 was written");
+        let refusal = commit_proposal(&root, &p2)
+            .expect_err("P2 was written past the cap")
+            .to_string();
+        assert!(refusal.contains("by more than 0.05"), "{refusal}");
+        assert!(refusal.contains("nothing was written"), "{refusal}");
         assert!(!holds_proposal(&root, &p2.proposal_id));
-        assert_eq!(record_if_due(&root, &resolve(&root)).unwrap(), None);
-        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
 
         let (_control_dir, control) = a_project_with_pending_p1();
         let p2 = prepare_proposal(&control, &resolve(&control))
@@ -2519,6 +2728,124 @@ mod tests {
             .unwrap();
         assert!(commit_proposal(&control, &p2).unwrap(), "P2 was refused");
         assert!(holds_proposal(&control, &p2.proposal_id));
+    }
+
+    /// Run `record_if_due` with the configuration resolved before any
+    /// approval while the test holds the lock; once the writer is known to
+    /// be waiting, `during_wait` runs, then the lock is released.
+    fn record_if_due_while_the_lock_is_held(
+        root: &Path,
+        during_wait: impl FnOnce(&Path),
+    ) -> std::io::Result<Option<Proposal>> {
+        let stale = crate::config::auto_answer_config_to(root, &mut std::io::sink());
+        let lock = hold_calibration_lock(root);
+        let root_writer = root.to_path_buf();
+        let writer = std::thread::spawn(move || record_if_due(&root_writer, &stale));
+        wait_until_a_writer_waits_on(root);
+        during_wait(root);
+        drop(lock);
+        writer.join().unwrap()
+    }
+
+    /// An approval appended while `record_if_due` waits on the lock moves the
+    /// reference its cap counts from; the proposal measured before it now
+    /// loosens past the cap and is refused, so a threshold read taken before
+    /// the lock would miss it (D-05).
+    #[test]
+    fn record_if_due_with_a_pre_approval_config_refuses_past_the_cap() {
+        let (_dir, root) = a_project_with_pending_p1();
+        let refusal = record_if_due_while_the_lock_is_held(&root, |root| approve(root, FIRST_ID))
+            .expect_err("a proposal past the cap was written")
+            .to_string();
+        assert!(refusal.contains("by more than 0.05"), "{refusal}");
+        assert!(refusal.contains("nothing was written"), "{refusal}");
+        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
+    }
+
+    /// With nothing changed during the wait, the same sequence appends the
+    /// proposal.
+    #[test]
+    fn record_if_due_with_a_pre_approval_config_appends_when_nothing_changes() {
+        let (_dir, root) = a_project_with_pending_p1();
+        let appended = record_if_due_while_the_lock_is_held(&root, |_| {}).unwrap();
+        assert!(appended.is_some(), "the proposal was not appended");
+        assert_eq!(history_lines(&root).len(), 2, "{:?}", history_lines(&root));
+    }
+
+    /// A `devflow.toml` pin added after a proposal was measured refuses the
+    /// write under the lock, and the refusal says so (#428). The pin changes
+    /// after the writer is known to be waiting on the lock, so a threshold
+    /// read taken before the lock would miss it (D-05).
+    #[test]
+    fn a_pin_changed_while_the_writer_waits_on_the_lock_refuses_the_proposal() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        let lock = hold_calibration_lock(&root);
+        let root_writer = root.clone();
+        let writer = std::thread::spawn(move || commit_proposal(&root_writer, &proposal));
+        wait_until_a_writer_waits_on(&root);
+        write_toml(&root, "[auto_answer]\nenabled = true\nthreshold = 0.95\n");
+        drop(lock);
+        let refusal = writer
+            .join()
+            .unwrap()
+            .expect_err("a proposal measured without the pin was written")
+            .to_string();
+        assert!(
+            refusal.contains("the devflow.toml thresholds changed"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("nothing was written"), "{refusal}");
+        assert!(!calibration_path(&root).exists(), "a history was written");
+    }
+
+    /// With the pins as they were when the proposal was measured, the write
+    /// goes ahead.
+    #[test]
+    fn a_proposal_whose_pins_are_unchanged_is_appended() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        assert!(commit_proposal(&root, &proposal).unwrap(), "refused");
+        let lines = history_lines(&root);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["proposal_id"], proposal.proposal_id.as_str());
+    }
+
+    /// A refusal caused by the read under the lock names that read's own
+    /// warning, not the bare skip reason of the default config it fell back
+    /// to (#428).
+    #[test]
+    fn a_refusal_names_the_locked_reads_parse_error() {
+        let (_dir, root, proposal) = a_project_with_a_prepared_proposal();
+        write_toml(&root, "[auto_answer\n");
+        let refusal = commit_proposal(&root, &proposal)
+            .expect_err("a proposal was written over an unparsable devflow.toml")
+            .to_string();
+        assert!(
+            refusal.contains("lock (auto-answer is off; "),
+            "the skip reason leads: {refusal}"
+        );
+        assert!(refusal.contains("devflow.toml does not parse"), "{refusal}");
+        assert!(!calibration_path(&root).exists(), "a history was written");
+    }
+
+    /// A warning that does not explain the skip is appended to the skip
+    /// reason, never put in its place.
+    #[test]
+    fn a_skip_refusal_keeps_its_reason_beside_an_unrelated_warning() {
+        let (_dir, root) = project();
+        write_toml(
+            &root,
+            "[triage]\nenabled = true\n[auto_answer]\nenabled = false\n",
+        );
+        let refusal = in_force_now_explained(&root, MODEL)
+            .expect_err("auto-answer is off, so nothing is in force");
+        assert!(
+            refusal.starts_with("auto-answer is off; "),
+            "the skip reason was dropped: {refusal}"
+        );
+        assert!(
+            refusal.contains("the [triage] table is ignored"),
+            "the warning was dropped: {refusal}"
+        );
     }
 
     /// A project with 20 agreeing labels under an enabled `[auto_answer]`
@@ -2895,7 +3222,7 @@ mod tests {
         write_events(&root, &agreeing_labels(0, 20));
         append_raw(&root, r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#);
 
-        let expected = "1 unreadable line(s) in .devflow/events.jsonl";
+        let expected = "1 unreadable line(s) in .devflow/events.jsonl (line 41)";
         let epoch = current_epoch(&root, MODEL);
         assert_eq!(
             epoch.as_ref().map_err(ToString::to_string).err().as_deref(),
@@ -2913,6 +3240,44 @@ mod tests {
         write_events(&intact, &agreeing_labels(0, 20));
         assert!(current_epoch(&intact, MODEL).is_ok());
         assert!(window(&intact, &config()).is_ok());
+    }
+
+    #[test]
+    fn an_unreadable_event_line_is_named_by_its_line_number() {
+        let torn = r#"{"v":1,"ts":5,"phase":54,"event":"question_ask"#;
+        // Ten questions are twenty event lines: a scored ask and its answer.
+        let events = agreeing_labels(0, 10);
+        let lines = |events: &[Value]| -> String {
+            events.iter().map(|event| format!("{event}\n")).collect()
+        };
+
+        let (_dir, root) = project();
+        write_events(&root, &events);
+        let after = agreeing_labels(10, 1)[0].to_string();
+        append_raw(&root, &format!("{torn}\n{after}\n"));
+        let one = current_epoch(&root, MODEL);
+        assert_eq!(
+            one.as_ref().map_err(ToString::to_string).err().as_deref(),
+            Some("1 unreadable line(s) in .devflow/events.jsonl (line 21)"),
+            "{one:?}"
+        );
+
+        let (_two_dir, two) = project();
+        write_events(&two, &events[..2]);
+        append_raw(&two, &format!("{torn}\n{}", lines(&events[2..19])));
+        append_raw(&two, &format!("{torn}\n{}", lines(&events[19..])));
+        let both = current_epoch(&two, MODEL);
+        assert_eq!(
+            both.as_ref().map_err(ToString::to_string).err().as_deref(),
+            Some("2 unreadable line(s) in .devflow/events.jsonl (lines 3, 21)"),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_line_numbers_past_five_are_elided() {
+        assert_eq!(named_lines(&[1, 2, 3, 4, 5]), "lines 1, 2, 3, 4, 5");
+        assert_eq!(named_lines(&[1, 2, 3, 4, 5, 6]), "lines 1, 2, 3, 4, 5, …");
     }
 
     /// A project whose approved proposal P (no epoch) sets pre-check 0.40

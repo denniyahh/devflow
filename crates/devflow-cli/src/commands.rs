@@ -13,6 +13,7 @@
 use crate::CliError;
 use crate::config_parse;
 use crate::config_parse::GATE_ESCALATION_THRESHOLD_SECS;
+use crate::log_collapse::{Collapsing, HeartbeatCollapse, WaitEnd};
 use crate::phase_worktree::{ensure_phase_worktree, leftover_refusal, unmerged_commits};
 use crate::pipeline_gate::print_dry_run;
 use crate::pipeline_launch::single_active_phase;
@@ -3783,6 +3784,20 @@ fn status_auto_answer_config_to(
     }
 }
 
+/// The devflow.toml reads `status` makes, writing their warning lines to `err`:
+/// the standing answers, read only so an invalid or duplicated rule's warning
+/// reaches the operator's terminal with or without a run (D-10; the ask server
+/// is the only reader that applies them), then the auto-answer config. Only
+/// the auto-answer read warns about a file that cannot be read or does not
+/// parse, so status says it once.
+fn status_project_config_to(
+    project_root: &Path,
+    err: &mut dyn std::io::Write,
+) -> Option<StatusAutoAnswer> {
+    let _ = config::standing_answer_rules_to(project_root, err);
+    status_auto_answer_config_to(project_root, err)
+}
+
 /// The host `base_url` names; `None` when it does not parse as a URL.
 fn url_host(base_url: &str) -> Option<String> {
     let uri = base_url.parse::<ureq::http::Uri>().ok()?;
@@ -4112,10 +4127,8 @@ fn file_names(dir: &Path) -> Result<Vec<String>, CliError> {
 }
 
 pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
-    // Read the standing answers once, before any phase row, only so an invalid
-    // or duplicated rule's warning reaches the operator's terminal with or
-    // without a run (D-10); the ask server is the only reader that applies them.
-    let _ = config::standing_answers(project_root);
+    // devflow.toml is read for its warnings before any phase row (D-10).
+    let auto_answer = status_project_config_to(project_root, &mut std::io::stderr());
     // D-09: every phase found from its files, each with its liveness row. A phase found
     // only through a free runner lock is history and has no row.
     let rows: Vec<(PhaseId, workflow::Existing, RunStatus)> = status_phases(project_root)?
@@ -4128,7 +4141,6 @@ pub(crate) fn status(project_root: &Path) -> Result<(), CliError> {
     let mut current_worktree: Option<PathBuf> = None;
     // devflow.toml is read once per call, not per phase; the project-level
     // auto-answer line is printed once, right after `project_root:`.
-    let auto_answer = status_auto_answer_config_to(project_root, &mut std::io::stderr());
     let base_url = std::env::var("TYPESAFE_BASE_URL").ok();
     let project_line = project_auto_answer_line(auto_answer.as_ref(), base_url.as_deref());
     // The calibration lines belong to the project: computed and printed once
@@ -6111,11 +6123,14 @@ pub(crate) fn logs(
         )));
     }
     eprintln!("== phase {phase}: {} ==", path.display());
-    let offset = print_capture_from(&path, 0)?;
+    let mut collapse = HeartbeatCollapse::default();
+    let mut cursor = CaptureCursor::default();
+    print_capture_from(&path, &mut cursor, &mut collapse)?;
     if !follow {
+        finish_capture(&mut collapse, WaitEnd::OutputEnded);
         return Ok(());
     }
-    follow_capture(project_root, phase, &path, offset)
+    follow_capture(project_root, phase, &path, cursor, &mut collapse)
 }
 
 /// The stage the phase's state names, `None` when it does not load.
@@ -6130,12 +6145,14 @@ fn state_stage(project_root: &Path, phase: PhaseId) -> Option<Stage> {
 /// runner has left the stage, [`post_exit_line`]); when the state is gone; or when a
 /// quiescent poll finds the runner NotLive, which is how a hard-killed runner that
 /// wrote no exit file looks (review codex-9). A liveness read error ends it with that
-/// error. An operator can always Ctrl-C sooner.
+/// error. Each end first closes `collapse`'s open `devflow_ask` waits (D-15). An
+/// operator can always Ctrl-C sooner.
 fn follow_capture(
     project_root: &Path,
     phase: PhaseId,
     path: &Path,
-    mut offset: u64,
+    mut cursor: CaptureCursor,
+    collapse: &mut HeartbeatCollapse,
 ) -> Result<(), CliError> {
     let exit_path = agent_result::exit_code_path(project_root, phase);
     let state_path = workflow::state_path(project_root, phase);
@@ -6143,19 +6160,21 @@ fn follow_capture(
     loop {
         std::thread::sleep(FOLLOW_POLL);
         let state_exists = state_path.exists();
-        // 14-CR-03: a stage transition archives and recreates the capture
-        // file (launch_stage → archive_phase_files), so a shrunken file
-        // means the next stage started — reset to the top instead of
-        // seeking past EOF forever and silently skipping its output.
-        let base = rollover_offset(path, offset);
-        if base != offset {
-            eprintln!("== capture restarted (next stage) — following from the top ==");
+        let offset = cursor.offset;
+        let restarted = follow_poll(
+            path,
+            &mut cursor,
+            collapse,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )?;
+        if restarted {
             followed_stage = state_stage(project_root, phase);
         }
-        let new_offset = print_capture_from(path, base)?;
         // Quiescent only if no rollover happened AND no new bytes appeared.
-        let quiescent = base == offset && new_offset == offset;
+        let quiescent = !restarted && cursor.offset == offset;
         if exit_path.exists() && quiescent {
+            finish_capture(collapse, WaitEnd::OutputEnded);
             if let Ok(code) = std::fs::read_to_string(&exit_path) {
                 eprintln!("== agent exited with code {} ==", code.trim());
             }
@@ -6170,22 +6189,54 @@ fn follow_capture(
         // case: every launch saves its state before it spawns (D-01), so there is no run
         // still to start here.
         if !state_exists && quiescent {
+            finish_capture(collapse, WaitEnd::OutputEnded);
             eprintln!("== phase {phase}'s state is gone and no exit code was recorded ==");
             return Ok(());
         }
         if quiescent {
             let liveness = runner_liveness(project_root, phase).map_err(|why| {
+                finish_capture(collapse, WaitEnd::OutputEnded);
                 CliError::Message(format!(
                     "phase {phase}: whether its run is live could not be read: {why}"
                 ))
             })?;
             if liveness == RunnerLiveness::NotLive {
+                finish_capture(collapse, WaitEnd::OutputEnded);
                 eprintln!("== phase {phase}: {} ==", run_line(project_root, phase)?);
                 return Ok(());
             }
         }
-        offset = new_offset;
     }
+}
+
+/// One `logs -f` poll: read the capture from `cursor` and write its bytes through
+/// `collapse` to `out` and `notes`. At a restarted capture (14-CR-03: the next
+/// stage started) the old capture's held fragment is written and its open waits are
+/// closed (D-15: `finish` resets the filter), then the restart line, then the new
+/// capture's bytes from its top. Returns whether the capture restarted. A failed write to the terminal is
+/// ignored.
+///
+/// # Errors
+/// [`read_capture_from`] failed.
+fn follow_poll(
+    path: &Path,
+    cursor: &mut CaptureCursor,
+    collapse: &mut HeartbeatCollapse,
+    out: &mut impl std::io::Write,
+    notes: &mut impl std::io::Write,
+) -> Result<bool, CliError> {
+    let read = read_capture_from(path, cursor)?;
+    if read.restarted {
+        let _ = collapse.finish(WaitEnd::CaptureRestarted, out, notes);
+        let _ = writeln!(
+            notes,
+            "== capture restarted (next stage) — following from the top =="
+        );
+    }
+    let _ = collapse.feed(&read.bytes, out, notes);
+    let _ = out.flush();
+    let _ = notes.flush();
+    Ok(read.restarted)
 }
 
 /// The state line for a phase with nothing left on disk: no state, no gate file, the
@@ -6430,6 +6481,19 @@ fn calibration_approve_report_by(
     answerer: Result<String, CliError>,
     append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
 ) -> Result<String, CliError> {
+    calibration_approve_report_with(project_root, proposal_id, answerer, || {}, append)
+}
+
+/// [`calibration_approve_report_by`], calling `after_config_read` right after
+/// the `[auto_answer]` table is read before the lock, so a test can change
+/// the files between that read and the one under the lock (#429).
+fn calibration_approve_report_with(
+    project_root: &Path,
+    proposal_id: &str,
+    answerer: Result<String, CliError>,
+    after_config_read: impl FnOnce(),
+    append: impl FnOnce(&Path, &str, &str) -> std::io::Result<()>,
+) -> Result<String, CliError> {
     let approved_by = answerer?;
     if approved_by.starts_with("agent:") {
         return Err(CliError::Message(format!(
@@ -6444,6 +6508,7 @@ fn calibration_approve_report_by(
         )));
     }
     let config = config::auto_answer_config(project_root);
+    after_config_read();
     if let Some(reason) = calibration::skip_reason(&config) {
         return Err(CliError::Message(format!(
             "calibration approve needs an enabled [auto_answer] table in devflow.toml with no \
@@ -6451,7 +6516,7 @@ fn calibration_approve_report_by(
         )));
     }
     calibration::with_calibration_lock(project_root, || {
-        let proposal = approvable_proposal(project_root, proposal_id, &config)?;
+        let (proposal, locked) = approvable_proposal(project_root, proposal_id, &config)?;
         append(project_root, proposal_id, &approved_by).map_err(|error| {
             CliError::Message(format!(
                 "the approval of proposal {proposal_id} was not recorded ({error}); nothing is \
@@ -6459,7 +6524,7 @@ fn calibration_approve_report_by(
             ))
         })?;
         match calibration::current_epoch(project_root, &config.model) {
-            Ok(epoch) if epoch == proposal.epoch => Ok(approval_text(&proposal, &config)),
+            Ok(epoch) if epoch == proposal.epoch => Ok(approval_text(&proposal, &locked)),
             Ok(_) => Err(CliError::Message(format!(
                 "the approval of proposal {proposal_id} was recorded, but a question scored by \
                  another model reached .devflow/events.jsonl while it was written: a new \
@@ -6481,17 +6546,18 @@ fn calibration_approve_report_by(
 }
 
 /// The proposal `proposal_id` names, when an approval of it may be written
-/// now: it is the pending proposal for the configured model in its current
-/// calibration epoch (read under the lock, R2-C2, so no proposal or approval
-/// lands between the check and the append), measured with
-/// the devflow.toml thresholds set now (R2-C3), inside the floors (DR-9),
-/// and within the move cap of the thresholds in force now, resolved again
-/// under the lock (R3-C2, DR-3). Runs under the calibration lock.
+/// now, with the `[auto_answer]` table read under the lock: it is the
+/// pending proposal for the configured model in its current calibration
+/// epoch (read under the lock, R2-C2, so no proposal or approval lands
+/// between the check and the append), and against the thresholds resolved
+/// again under the lock (R3-C2, DR-3, #428) it was measured with the
+/// devflow.toml thresholds set now (R2-C3), lies inside the floors (DR-9),
+/// and within the move cap. Runs under the calibration lock.
 fn approvable_proposal(
     project_root: &Path,
     proposal_id: &str,
     config: &AutoAnswerConfig,
-) -> Result<Proposal, CliError> {
+) -> Result<(Proposal, AutoAnswerConfig), CliError> {
     let refused = |text: String| Err(CliError::Message(text));
     let history = calibration::read_history(project_root).map_err(|error| {
         CliError::Message(format!(
@@ -6564,25 +6630,26 @@ fn approvable_proposal(
             ));
         }
     }
-    let set_now = InForce::of(config);
-    if proposal.explicit_threshold != set_now.explicit_threshold
-        || proposal.explicit_pre_check_threshold != set_now.explicit_pre_check_threshold
+    // A pin added, or an approval landed, after the read before the lock
+    // changes what is in force: resolve the thresholds again under the lock
+    // and judge the pins, floors and cap by that read. A config that cannot
+    // be resolved again records nothing and names the read's own warning
+    // (DR-3, #428).
+    let (locked, now) =
+        calibration::in_force_now_explained(project_root, &config.model).map_err(|reason| {
+            CliError::Message(format!(
+                "the thresholds in force could not be resolved again under the calibration lock \
+                 ({reason}); nothing was written"
+            ))
+        })?;
+    if proposal.explicit_threshold != now.explicit_threshold
+        || proposal.explicit_pre_check_threshold != now.explicit_pre_check_threshold
     {
         return refused(format!(
             "proposal {proposal_id} was measured with other devflow.toml thresholds than those \
              set now; nothing was written. The next proposal is measured with the current ones"
         ));
     }
-    // An approval that landed after this proposal was measured moves the
-    // reference its cap counts from: resolve the thresholds in force again
-    // under the lock (the read above already printed the warnings). A
-    // config that cannot be resolved again records nothing (DR-3).
-    let now = calibration::in_force_now(project_root, &config.model).map_err(|reason| {
-        CliError::Message(format!(
-            "the thresholds in force could not be resolved again under the calibration lock \
-             ({reason}); nothing was written"
-        ))
-    })?;
     // Only a hand-edited history holds one; config would ignore it (DR-9).
     if let Some(key) = calibration::outside_floors(proposal, &now) {
         return refused(format!(
@@ -6596,7 +6663,7 @@ fn approvable_proposal(
              value in force now; nothing was written. A later proposal is measured from it"
         ));
     }
-    Ok(proposal.clone())
+    Ok((proposal.clone(), locked))
 }
 
 /// What an approval of `proposal` puts in force, and which devflow.toml
@@ -6754,44 +6821,90 @@ fn choice_text(answer: &serde_json::Value) -> String {
     answer.to_string()
 }
 
-/// Detect capture-file rollover for `logs --follow` (14-CR-03): a file
-/// shorter than the follower's offset was deleted and recreated by the next
-/// stage's monitor, so following must restart from 0. A missing file (the
-/// mid-rollover gap) keeps the current offset — the recreated file's shorter
-/// length triggers the reset on a later poll if output restarted.
-fn rollover_offset(path: &Path, offset: u64) -> u64 {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() < offset => 0,
-        _ => offset,
-    }
-}
-
-/// Print the capture file's contents from `offset`, returning the new offset.
-/// A missing file is treated as empty (it may not exist yet under --follow).
-fn print_capture_from(path: &Path, offset: u64) -> Result<u64, CliError> {
-    let stdout = std::io::stdout();
-    write_capture_from(path, offset, &mut stdout.lock())
-}
-
-fn write_capture_from(
-    path: &Path,
+/// How far `logs` has read a capture: the byte offset, and the identity (device,
+/// inode) of the file that offset belongs to, once one has been opened.
+#[derive(Default)]
+struct CaptureCursor {
     offset: u64,
-    output: &mut impl std::io::Write,
-) -> Result<u64, CliError> {
+    id: Option<(u64, u64)>,
+}
+
+/// One [`read_capture_from`]: whether the capture restarted from its top, and the
+/// bytes read.
+struct CaptureRead {
+    restarted: bool,
+    bytes: Vec<u8>,
+}
+
+/// Read the capture from `cursor` to its end and advance `cursor`. A stage
+/// transition archives the capture by rename and recreates it (14-CR-03:
+/// `launch_stage` → `archive_phase_files`), so a file that is not the one `cursor`
+/// read (another device and inode, #458), or is shorter than the offset, is a new
+/// capture, read from its top. The identity comes from the open handle the bytes
+/// are read from, so a capture replaced between the two cannot be read from the old
+/// offset. A missing file (it may not exist yet, or the mid-rollover
+/// gap) reads as no bytes and leaves `cursor` as it was.
+///
+/// # Errors
+/// The open capture could not be inspected, seeked or read.
+fn read_capture_from(path: &Path, cursor: &mut CaptureCursor) -> Result<CaptureRead, CliError> {
     use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt as _;
     let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(offset);
+        return Ok(CaptureRead {
+            restarted: false,
+            bytes: Vec::new(),
+        });
     };
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|err| CliError::Message(format!("could not seek capture file: {err}")))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
-        .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
-    if !buf.is_empty() {
-        let _ = output.write_all(&buf);
-        let _ = output.flush();
+    let meta = file
+        .metadata()
+        .map_err(|err| CliError::Message(format!("could not inspect capture file: {err}")))?;
+    let id = (meta.dev(), meta.ino());
+    let restarted = meta.len() < cursor.offset || cursor.id.is_some_and(|seen| seen != id);
+    if restarted {
+        cursor.offset = 0;
     }
-    Ok(offset + buf.len() as u64)
+    file.seek(SeekFrom::Start(cursor.offset))
+        .map_err(|err| CliError::Message(format!("could not seek capture file: {err}")))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|err| CliError::Message(format!("could not read capture file: {err}")))?;
+    cursor.offset += bytes.len() as u64;
+    cursor.id = Some(id);
+    Ok(CaptureRead { restarted, bytes })
+}
+
+/// Print the capture's bytes from `cursor` through `collapse` (D-15: a
+/// `devflow_ask` call's heartbeats become waiting and closing lines on stderr),
+/// returning the read. A failed write to the terminal is ignored.
+fn print_capture_from(
+    path: &Path,
+    cursor: &mut CaptureCursor,
+    collapse: &mut HeartbeatCollapse,
+) -> Result<CaptureRead, CliError> {
+    use std::io::Write as _;
+    let read = read_capture_from(path, cursor)?;
+    if !read.bytes.is_empty() {
+        let mut sink = Collapsing {
+            collapse,
+            out: std::io::stdout().lock(),
+            notes: std::io::stderr().lock(),
+        };
+        let _ = sink.write_all(&read.bytes);
+        let _ = sink.flush();
+    }
+    Ok(read)
+}
+
+/// End `collapse`'s output: print its held partial line and close its open waits
+/// with `end`. A failed write to the terminal is ignored, as [`print_capture_from`]
+/// ignores one.
+fn finish_capture(collapse: &mut HeartbeatCollapse, end: WaitEnd) {
+    let _ = collapse.finish(
+        end,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    );
 }
 
 /// Pick the phase `devflow logs` should show when none is given: the single
@@ -14316,22 +14429,200 @@ mod tests {
         stop(root, PhaseId::new(201)).expect("stop against nothing present must succeed");
     }
 
-    /// 14-CR-03: a capture file SHORTER than the follower's offset means the
-    /// next stage's monitor deleted and recreated it — the follower must
-    /// restart from 0, not seek past EOF forever.
+    /// 14-CR-03: a capture SHORTER than the follower's offset is the next stage's,
+    /// read from its top rather than seeking past its end forever.
     #[test]
-    fn rollover_offset_resets_on_shrunken_capture() {
+    fn a_shrunken_capture_restarts_from_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, "abcdefghij").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+        std::fs::write(&path, "abc").unwrap();
+
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(
+            read.restarted,
+            "a shrunken capture was not seen as restarted"
+        );
+        assert_eq!(read.bytes, b"abc");
+        assert_eq!(cursor.offset, 3);
+    }
+
+    /// #458: the next stage's capture can already be longer than the old offset by
+    /// the time a poll sees it; it is a different file, read from its top.
+    #[test]
+    fn a_replaced_capture_longer_than_the_offset_restarts_from_the_top() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture");
         std::fs::write(&path, "abc").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+        // Archived by rename, as `archive_phase_files` does, so the old inode stays
+        // linked and the new capture cannot reuse it.
+        std::fs::rename(&path, dir.path().join("capture.archived")).unwrap();
+        std::fs::write(&path, "NEXT STAGE\n").unwrap();
 
-        // File (3 bytes) shorter than offset 10 → rollover → 0.
-        assert_eq!(rollover_offset(&path, 10), 0);
-        // File longer than or equal to the offset → keep the offset.
-        assert_eq!(rollover_offset(&path, 3), 3);
-        assert_eq!(rollover_offset(&path, 2), 2);
-        // Missing file (mid-rollover gap) → keep the offset for now.
-        assert_eq!(rollover_offset(&dir.path().join("gone"), 7), 7);
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(
+            read.restarted,
+            "a replaced capture was not seen as restarted; read {:?}",
+            String::from_utf8_lossy(&read.bytes)
+        );
+        assert_eq!(read.bytes, b"NEXT STAGE\n");
+    }
+
+    /// A Claude Code heartbeat line for `devflow_ask` call `id`.
+    fn ask_heartbeat_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"tool_progress","tool_use_id":"{id}-heartbeat-1","tool_name":"mcp__devflow__devflow_ask","parent_tool_use_id":"{id}","elapsed_time_seconds":30,"heartbeat":true,"session_id":"s","uuid":"u1"}}"#
+        ) + "\n"
+    }
+
+    /// The `tool_result` line for call `id`.
+    fn ask_result_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"user","message":{{"role":"user","content":[{{"tool_use_id":"{id}","type":"tool_result","content":"approve"}}]}},"session_id":"s"}}"#
+        ) + "\n"
+    }
+
+    const RESTART_LINE: &str = "== capture restarted (next stage) — following from the top ==\n";
+    const WAITING_A: &str =
+        "== devflow_ask toolu_A: waiting for an answer (its heartbeats are not printed) ==\n";
+    const RESTARTED_A: &str = "== devflow_ask toolu_A: no answer before the capture restarted after 30 s (1 heartbeat) ==\n";
+
+    /// A sink that keeps its own bytes and appends them to a log it shares with
+    /// another sink, so a test can read the order of writes across stdout and notes.
+    struct Logged<'a> {
+        own: Vec<u8>,
+        log: &'a std::cell::RefCell<Vec<u8>>,
+    }
+
+    impl std::io::Write for Logged<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.own.extend_from_slice(buf);
+            self.log.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Replace the capture at `path` the way a stage transition does: archive by
+    /// rename, then write the next stage's capture.
+    fn replace_capture(path: &Path, next: &str) {
+        std::fs::rename(path, path.with_extension("archived")).unwrap();
+        std::fs::write(path, next).unwrap();
+    }
+
+    /// One [`follow_poll`] into fresh sinks: (stdout, notes, both in write order).
+    fn poll_once(
+        path: &Path,
+        cursor: &mut CaptureCursor,
+        collapse: &mut HeartbeatCollapse,
+    ) -> (String, String, String) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut out = Logged {
+            own: Vec::new(),
+            log: &log,
+        };
+        let mut notes = Logged {
+            own: Vec::new(),
+            log: &log,
+        };
+        follow_poll(path, cursor, collapse, &mut out, &mut notes).unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        (text(out.own), text(notes.own), text(log.into_inner()))
+    }
+
+    /// D-15: the old capture's held fragment and open waits end before the restart
+    /// line and the next capture's bytes.
+    #[test]
+    fn a_rollover_closes_the_old_captures_wait_and_writes_its_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, ask_heartbeat_line("toolu_A") + "partial").unwrap();
+        let mut cursor = CaptureCursor::default();
+        let mut collapse = HeartbeatCollapse::default();
+        let (out, notes, _) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!((out.as_str(), notes.as_str()), ("", WAITING_A));
+
+        replace_capture(&path, "next line\n");
+        let (out, notes, order) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!(notes, format!("{RESTARTED_A}{RESTART_LINE}"));
+        assert_eq!(out, "partialnext line\n");
+        assert_eq!(
+            order,
+            format!("partial{RESTARTED_A}{RESTART_LINE}next line\n")
+        );
+    }
+
+    /// D-15: nothing of the old capture's waits reaches the next capture's output.
+    #[test]
+    fn a_rollover_carries_no_wait_into_the_next_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, ask_heartbeat_line("toolu_A")).unwrap();
+        let mut cursor = CaptureCursor::default();
+        let mut collapse = HeartbeatCollapse::default();
+        poll_once(&path, &mut cursor, &mut collapse);
+
+        let answer = ask_result_line("toolu_A");
+        replace_capture(&path, &(answer.clone() + &ask_heartbeat_line("toolu_A")));
+        let (out, notes, _) = poll_once(&path, &mut cursor, &mut collapse);
+        assert_eq!(
+            out, answer,
+            "the next capture's tool_result did not pass through"
+        );
+        assert_eq!(
+            notes,
+            format!("{RESTARTED_A}{RESTART_LINE}{WAITING_A}"),
+            "the next capture's lines were matched against the old capture's wait"
+        );
+    }
+
+    #[test]
+    fn the_same_capture_grown_keeps_its_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        std::fs::write(&path, "abc").unwrap();
+        let mut cursor = CaptureCursor::default();
+        read_capture_from(&path, &mut cursor).unwrap();
+
+        // Equal length: nothing new, not restarted.
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(!read.restarted);
+        assert!(read.bytes.is_empty());
+        assert_eq!(cursor.offset, 3);
+
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"de").unwrap();
+        drop(file);
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert!(!read.restarted, "an appended capture was seen as restarted");
+        assert_eq!(read.bytes, b"de");
+        assert_eq!(cursor.offset, 5);
+    }
+
+    /// The mid-rollover gap: no file yet, so the cursor waits where it is.
+    #[test]
+    fn a_missing_capture_keeps_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = CaptureCursor {
+            offset: 7,
+            id: Some((1, 2)),
+        };
+        let read = read_capture_from(&dir.path().join("gone"), &mut cursor).unwrap();
+        assert!(!read.restarted);
+        assert!(read.bytes.is_empty());
+        assert_eq!(cursor.offset, 7);
+        assert_eq!(cursor.id, Some((1, 2)));
     }
 
     #[test]
@@ -14339,16 +14630,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture");
         std::fs::write(&path, "hello ").unwrap();
-        let mut output = Vec::new();
+        let mut cursor = CaptureCursor::default();
 
-        let offset = write_capture_from(&path, 0, &mut output).unwrap();
-        assert_eq!(offset, 6);
-        assert_eq!(output, b"hello ");
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 6);
+        assert_eq!(read.bytes, b"hello ");
 
         // Nothing new: offset unchanged.
-        output.clear();
-        assert_eq!(write_capture_from(&path, offset, &mut output).unwrap(), 6);
-        assert!(output.is_empty());
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 6);
+        assert!(read.bytes.is_empty());
 
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -14357,16 +14648,18 @@ mod tests {
             .unwrap();
         f.write_all(b"world").unwrap();
         drop(f);
-        assert_eq!(write_capture_from(&path, offset, &mut output).unwrap(), 11);
-        assert_eq!(output, b"world");
+        let read = read_capture_from(&path, &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 11);
+        assert_eq!(read.bytes, b"world");
 
         // Missing file is treated as "no new bytes yet".
-        output.clear();
-        assert_eq!(
-            write_capture_from(Path::new("/nonexistent/x"), 4, &mut output).unwrap(),
-            4
-        );
-        assert!(output.is_empty());
+        let mut cursor = CaptureCursor {
+            offset: 4,
+            id: None,
+        };
+        let read = read_capture_from(Path::new("/nonexistent/x"), &mut cursor).unwrap();
+        assert_eq!(cursor.offset, 4);
+        assert!(read.bytes.is_empty());
     }
 
     /// 13-06 dogfood regression (Codex leg): a fresh headless Codex run can
@@ -20490,6 +20783,24 @@ mod tests {
     }
 
     #[test]
+    fn status_warns_once_for_an_unreadable_devflow_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("devflow.toml")).unwrap();
+        let mut sink = Vec::new();
+        let status = status_project_config_to(dir.path(), &mut sink);
+        let warnings = String::from_utf8(sink).expect("warnings are UTF-8");
+        assert!(
+            matches!(status, Some(StatusAutoAnswer::Unreadable)),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            warnings.matches("devflow.toml could not be read (").count(),
+            1,
+            "status warns once that devflow.toml cannot be read: {warnings:?}"
+        );
+    }
+
+    #[test]
     fn status_says_a_non_table_auto_answer_is_off() {
         let (line, warnings) = status_line_and_warnings(Some(b"auto_answer = 3\n"));
         assert_eq!(
@@ -20836,7 +21147,8 @@ mod tests {
         );
         assert_eq!(
             calibration,
-            "  calibration: event log unreadable (1 unreadable line(s) in .devflow/events.jsonl)"
+            "  calibration: event log unreadable (1 unreadable line(s) in \
+             .devflow/events.jsonl (line 41))"
         );
 
         let whole = calibration_project("");
@@ -21717,8 +22029,8 @@ mod tests {
 
     /// Approve `id` in `root` as the operator while this test holds the
     /// calibration lock: the approver reads its config before the lock and
-    /// then waits on it, `between` runs, and the lock is released. The
-    /// approval's result and how many appends it made.
+    /// signals that read, `between` runs once the signal arrives, and the
+    /// lock is released. The approval's result and how many appends it made.
     fn approve_while_locked(
         root: &Path,
         id: &str,
@@ -21726,23 +22038,32 @@ mod tests {
     ) -> (Result<String, String>, usize) {
         let appends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (sender, receiver) = std::sync::mpsc::channel();
+        let (read_sender, read_receiver) = std::sync::mpsc::channel();
         let approver = calibration::with_calibration_lock(root, || {
             let root_b = root.to_path_buf();
             let id_b = id.to_string();
             let appends_b = std::sync::Arc::clone(&appends);
             let approver = std::thread::spawn(move || {
-                let result =
-                    calibration_approve_report_by(&root_b, &id_b, Ok("op".into()), |r, i, by| {
+                let result = calibration_approve_report_with(
+                    &root_b,
+                    &id_b,
+                    Ok("op".into()),
+                    || read_sender.send(()).unwrap(),
+                    |r, i, by| {
                         appends_b.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         calibration::append_approval(r, i, by)
-                    })
-                    .map_err(|error| error.to_string());
+                    },
+                )
+                .map_err(|error| error.to_string());
                 sender.send(result).unwrap();
             });
-            assert!(
-                receiver.recv_timeout(OVERLAP_WAIT).is_err(),
-                "the approver ran inside the test's lock"
-            );
+            // A hang guard only: the signal is sent before the lock is
+            // requested, so it arrives at once unless the approver is broken.
+            read_receiver
+                .recv_timeout(OVERLAP_WAIT)
+                .unwrap_or_else(|error| {
+                    panic!("the approver never signalled its first config read ({error})")
+                });
             between(root);
             approver
         })
@@ -21815,6 +22136,46 @@ mod tests {
         let (result, appends) = approve_while_locked(control.path(), CALIBRATION_ID, |_| {});
         result.unwrap_or_else(|error| panic!("control: refused: {error}"));
         assert_eq!(appends, 1);
+    }
+
+    /// devflow.toml gains a pin while approve waits on the lock: the proposal
+    /// was measured without it, so the read under the lock refuses it (#428).
+    #[test]
+    fn a_pin_added_while_approve_waits_is_refused() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(
+                root.join("devflow.toml"),
+                "[auto_answer]\nenabled = true\naudit_rate = 0\nthreshold = 0.95\n",
+            )
+            .unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("measured with other devflow.toml thresholds than those set now"),
+            "{error}"
+        );
+        assert_eq!(appends, 0);
+        assert!(approval_lines(dir.path()).is_empty());
+    }
+
+    /// devflow.toml stops parsing while approve waits on the lock: the
+    /// refusal names the parse warning of the read under the lock (#428).
+    #[test]
+    fn a_locked_read_that_cannot_be_parsed_is_named_in_the_approve_refusal() {
+        let dir = calibration_project("");
+        write_calibration_history(dir.path(), &[proposal_099(CALIBRATION_ID, 20)]);
+        let (result, appends) = approve_while_locked(dir.path(), CALIBRATION_ID, |root| {
+            std::fs::write(root.join("devflow.toml"), "[auto_answer\n").unwrap();
+        });
+        let error = result.expect_err("the approval was accepted");
+        assert!(
+            error.contains("could not be resolved again under the calibration lock"),
+            "{error}"
+        );
+        assert!(error.contains("devflow.toml does not parse"), "{error}");
+        assert_eq!(appends, 0);
     }
 
     /// devflow.toml switches to another model while approve waits on the

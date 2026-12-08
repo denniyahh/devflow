@@ -155,13 +155,18 @@ FORBIDDEN_REGEX="^($(printf '%s\n' "${FORBIDDEN_PATHS[@]%/}" | sed 's/[][\.*^$()
 # line: every path outside FORBIDDEN_REGEX. A commit that touches only
 # forbidden paths prints nothing. When git cannot list the commit's files it
 # fails and names the commit, so the commit is never read as forbidden-only.
+# The list is read with core.quotePath=false so a non-ASCII name is judged as
+# it is (#473). A name git still quotes there (a backslash, a double quote, a
+# control character) fails safe: it reads as a code path, so the commit is
+# listed as skipped or replayed, and the replay's NUL-delimited removal judges
+# the real name.
 # Call it only as a standalone assignment, X="$(non_forbidden_paths "$sha")":
 # `if`, `[ ... ]` and `local X="$(...)"` each discard its status.
 non_forbidden_paths() {
     local touched
     local status=0
     local path
-    touched="$(git diff-tree --no-commit-id --name-only -r "$1")" || status=$?
+    touched="$(git -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$1")" || status=$?
     if [ "$status" -ne 0 ]; then
         echo "error: cannot list the files commit $1 touches (git diff-tree exited $status)" >&2
         return 1
@@ -280,14 +285,24 @@ for HASH in "${COMMIT_LIST[@]}"; do
     # Remove forbidden paths from the index by the same prefix rule the audit
     # below uses. (A pathspec list is not a prefix match, and one pathspec that
     # matched nothing once made git rm remove none of them, leaking
-    # mixed-commit .planning files.)
-    mapfile -t STAGED_FORBIDDEN < <(git diff --cached --name-only | grep -E "$FORBIDDEN_REGEX" || true)
+    # mixed-commit .planning files.) Names are read NUL-delimited: a plain list
+    # quotes non-ASCII and special names, and a quoted name never matches the
+    # prefix rule (#473).
+    STAGED_FORBIDDEN=()
+    mapfile -d '' -t STAGED_NAMES < <(git diff --cached --name-only -z)
+    for path in ${STAGED_NAMES[@]+"${STAGED_NAMES[@]}"}; do
+        if [[ $path =~ $FORBIDDEN_REGEX ]]; then
+            STAGED_FORBIDDEN+=("$path")
+        fi
+    done
     if [ "${#STAGED_FORBIDDEN[@]}" -gt 0 ]; then
         git rm -rf --ignore-unmatch -- "${STAGED_FORBIDDEN[@]}" >/dev/null 2>&1 || true
     fi
 
     # Check for unmerged files left behind
-    UNMERGED=$(git diff --name-only --diff-filter=U || true)
+    # Read with core.quotePath=false (#473); a name still quoted there stays
+    # in REMAINING_UNMERGED and stops the cut as an unresolved conflict.
+    UNMERGED=$(git -c core.quotePath=false diff --name-only --diff-filter=U || true)
     if [ -n "$UNMERGED" ]; then
         # Check if unmerged files are only forbidden paths
         FORBIDDEN_UNMERGED=$(echo "$UNMERGED" | grep -E "$FORBIDDEN_REGEX" || true)
@@ -296,7 +311,7 @@ for HASH in "${COMMIT_LIST[@]}"; do
                 git rm -f "$f" >/dev/null 2>&1 || true
             done
         fi
-        REMAINING_UNMERGED=$(git diff --name-only --diff-filter=U || true)
+        REMAINING_UNMERGED=$(git -c core.quotePath=false diff --name-only --diff-filter=U || true)
         if [ -n "$REMAINING_UNMERGED" ]; then
             echo "error: unresolved code conflict in commit $HASH on:" >&2
             # shellcheck disable=SC2001 # sed indents every line of the list.
@@ -330,10 +345,19 @@ if [ "$INCLUDED_COUNT" -eq 0 ]; then
 fi
 
 echo "==> Verifying zero forbidden files on $PR_BRANCH (pre-push policy audit)..."
-LEAKED="$(git log --name-only --format='' "$BASE_REF..$PR_BRANCH" | grep -E "$FORBIDDEN_REGEX" || true)"
-if [ -n "$LEAKED" ]; then
+# Names are read NUL-delimited and matched raw, like the removal above (#473).
+LEAKED=()
+while IFS= read -r LEAK_COMMIT; do
+    mapfile -d '' -t LEAK_NAMES < <(git diff-tree -z -r --no-commit-id --name-only "$LEAK_COMMIT")
+    for path in ${LEAK_NAMES[@]+"${LEAK_NAMES[@]}"}; do
+        if [[ $path =~ $FORBIDDEN_REGEX ]]; then
+            LEAKED+=("$path")
+        fi
+    done
+done < <(git rev-list "$BASE_REF..$PR_BRANCH")
+if [ "${#LEAKED[@]}" -gt 0 ]; then
     echo "error: forbidden files detected on clean PR branch '$PR_BRANCH':" >&2
-    echo "$LEAKED" | head -10 | sed 's/^/  /' >&2
+    printf '%s\n' "${LEAKED[@]}" | head -10 | sed 's/^/  /' >&2
     git checkout "$ORIG_BRANCH" --quiet
     exit 1
 fi
@@ -343,8 +367,78 @@ echo "==> Audit passed: '$PR_BRANCH' carries ZERO personal/agent artifacts."
 # Fidelity report: every path the cut changes must come from a replayed commit,
 # and should read exactly as it does on the source branch. A difference means
 # the base diverges there, or a commit that was not replayed also touched it.
-TOUCHED_SET="$(for HASH in "${INCLUDED_HASHES[@]}"; do git diff-tree --no-commit-id --name-only -r "$HASH"; done | grep -v -E "$FORBIDDEN_REGEX" | sort -u || true)"
-CHANGED_SET="$(git diff --name-only "$BASE_REF" "$PR_BRANCH" | sort -u)"
+#
+# A path that differs is judged by its changed lines (D-08): the lines the PR
+# changes against its base must equal the lines the phase changed, from the
+# parent of the first replayed commit touching the path to the phase head.
+# Equal lines mean the difference comes only from the base (1: a declared
+# workspace divergence, 2: develop moving after the fork, 3: phase work
+# committed on the workspace branch before the fork) and the path is listed as
+# benign. A dropped phase hunk (4) or a changed one, whitespace included (6),
+# keeps the warning. The phase side starts at the first replayed commit's
+# parent, not the fork point: from the fork point, pre-fork phase work (3)
+# would read as missing. A mode or binary difference is invisible to the line
+# comparison and always warns: a mode that differs between the PR and the
+# source branch, or a path that shows as binary on the base-to-PR, PR-to-source
+# or phase-side range. Two empty line comparisons are benign only when neither
+# side changed content (the blobs at the base and the PR match, and so do the
+# blobs at the phase side's start and the source branch). A file changed only
+# by an unreplayed commit or a merge resolution (5) is left to wsx. Every
+# content diff here passes --no-textconv, so a repository's diff drivers cannot
+# change what is compared.
+
+# Prints the changed lines of path $3 between $1 and $2, hunk headers dropped,
+# so two diffs of the same change on different bases print the same lines.
+hunk_lines() {
+    git diff -U0 --no-color --no-ext-diff --no-textconv --no-renames "$1" "$2" -- "$3" \
+        | awk '/^@@/{h=1;next} h&&/^[-+\\]/{print}'
+}
+
+# Prints the parent of the first replayed commit touching path $1, or nothing
+# when that commit has no parent or no replayed commit touches the path.
+first_replayed_parent() {
+    local hash
+    for hash in "${INCLUDED_HASHES[@]}"; do
+        if grep -Fxq -- "$1" <<< "$(git -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$hash")"; then
+            git rev-parse --verify --quiet "$hash^" || true
+            return 0
+        fi
+    done
+}
+
+# Succeeds when path $3 shows as binary between $1 and $2.
+binary_between() {
+    grep -q $'^-\t-\t' <<< "$(git diff --numstat --no-textconv --no-renames "$1" "$2" -- "$3")"
+}
+
+# Prints the blob id of path $2 at revision $1, or nothing when it is absent.
+blob_at() {
+    git rev-parse -q --verify "$1:$2" || true
+}
+
+# Succeeds when path $1 has a different mode on the PR and source branches, or
+# shows as binary on the base-to-PR, PR-to-source or, when the phase side's
+# start $2 is set, phase-side range.
+mode_or_binary_differs() {
+    if git diff --raw --no-renames "$PR_BRANCH" "$ORIG_BRANCH" -- "$1" \
+        | awk '{ if (substr($1, 2) != $2) found = 1 } END { exit !found }'; then
+        return 0
+    fi
+    binary_between "$BASE_REF" "$PR_BRANCH" "$1" && return 0
+    binary_between "$PR_BRANCH" "$ORIG_BRANCH" "$1" && return 0
+    [ -n "$2" ] && binary_between "$2" "$ORIG_BRANCH" "$1"
+}
+
+# Succeeds when neither side of the line comparison for path $1 changed its
+# content: the blobs at the base and the PR match, and so do the blobs at the
+# phase side's start $2 and the source branch.
+no_content_change() {
+    [ "$(blob_at "$BASE_REF" "$1")" = "$(blob_at "$PR_BRANCH" "$1")" ] \
+        && [ "$(blob_at "$2" "$1")" = "$(blob_at "$ORIG_BRANCH" "$1")" ]
+}
+
+TOUCHED_SET="$(for HASH in "${INCLUDED_HASHES[@]}"; do git -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$HASH"; done | grep -v -E "$FORBIDDEN_REGEX" | sort -u || true)"
+CHANGED_SET="$(git -c core.quotePath=false diff --name-only "$BASE_REF" "$PR_BRANCH" | sort -u)"
 UNEXPLAINED="$(comm -13 <(echo "$TOUCHED_SET") <(echo "$CHANGED_SET") | grep -v '^$' || true)"
 if [ -n "$UNEXPLAINED" ]; then
     echo "error: '$PR_BRANCH' changes paths no replayed commit touched:" >&2
@@ -354,13 +448,37 @@ if [ -n "$UNEXPLAINED" ]; then
     exit 1
 fi
 DIFFERING=""
+BENIGN=""
 while IFS= read -r f; do
     [ -n "$f" ] || continue
-    if ! git diff --quiet "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
+    # Git still C-quotes a name holding a double quote, a backslash or a
+    # control character under core.quotePath=false, and the quoted string
+    # matches nothing as a pathspec, so such a path cannot be judged here.
+    if [ "${f:0:1}" = '"' ]; then
+        DIFFERING+="  $f"$'\n'
+        continue
+    fi
+    if git diff --quiet --no-textconv "$PR_BRANCH" "$ORIG_BRANCH" -- "$f"; then
+        continue
+    fi
+    PARENT="$(first_replayed_parent "$f")"
+    if [ -z "$PARENT" ] || mode_or_binary_differs "$f" "$PARENT"; then
+        DIFFERING+="  $f"$'\n'
+        continue
+    fi
+    PR_HUNKS="$(hunk_lines "$BASE_REF" "$PR_BRANCH" "$f")"
+    if [ "$PR_HUNKS" = "$(hunk_lines "$PARENT" "$ORIG_BRANCH" "$f")" ] \
+        && { [ -n "$PR_HUNKS" ] || no_content_change "$f" "$PARENT"; }; then
+        BENIGN+="  $f"$'\n'
+    else
         DIFFERING+="  $f"$'\n'
     fi
 done <<< "$CHANGED_SET"
 echo "==> Fidelity: $(echo "$CHANGED_SET" | grep -c . || true) path(s) differ from $BASE_REF, all from replayed commits."
+if [ -n "$BENIGN" ]; then
+    echo "==> Fidelity: these paths differ from $ORIG_BRANCH only by base drift or a declared divergence:"
+    printf '%s' "$BENIGN"
+fi
 if [ -n "$DIFFERING" ]; then
     echo "warning: these paths do not match $ORIG_BRANCH; review each before pushing:"
     printf '%s' "$DIFFERING"

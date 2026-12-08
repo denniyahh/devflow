@@ -16,20 +16,41 @@
 #   - Non-empty description
 #   - Does not end with a period
 #
-# Exemptions:
+# Exemptions (these skip only the local format check; every path that lets a
+# commit through still chains to the global commit-msg hook, #457):
 #   - Merge commits (e.g. "Merge branch ...", "Merge pull request ...")
 #   - Rebase / fixup commits (e.g. "fixup! ...", "squash! ...")
 #   - Automated tooling when DEVFLOW_ALLOW_ANY_COMMIT=1
 set -euo pipefail
 
+# core.hooksPath=scripts/hooks hides the global git hooks, so chain to the
+# global core.hooksPath commit-msg, else to a displaced repo-local hook.
+chain_to_global() {
+    local global_hooks repo_hook
+    global_hooks=$(git config --global --get core.hooksPath || true)
+    if [ -n "$global_hooks" ]; then
+        global_hooks="${global_hooks/#\~/$HOME}"
+        if [ -x "$global_hooks/commit-msg" ]; then
+            exec "$global_hooks/commit-msg" "$@"
+        fi
+    fi
+
+    repo_hook="$(git rev-parse --git-common-dir)/hooks/commit-msg"
+    if [ -x "$repo_hook" ]; then
+        exec "$repo_hook" "$@"
+    fi
+
+    exit 0
+}
+
 commit_msg_file="$1"
 
 if [ "${DEVFLOW_ALLOW_ANY_COMMIT:-0}" = "1" ]; then
-    exit 0
+    chain_to_global "$@"
 fi
 
 if [ ! -f "$commit_msg_file" ]; then
-    exit 0
+    chain_to_global "$@"
 fi
 
 # Read first line (subject)
@@ -37,12 +58,12 @@ subject=$(head -n 1 "$commit_msg_file" | sed 's/[[:space:]]*$//')
 
 # Skip comments or empty lines
 if [ -z "$subject" ] || [[ "$subject" =~ ^# ]]; then
-    exit 0
+    chain_to_global "$@"
 fi
 
 # Allow merge / squash / fixup commits
 if [[ "$subject" =~ ^Merge\  ]] || [[ "$subject" =~ ^Merge\ pull\ request ]] || [[ "$subject" =~ ^(fixup|squash|amend)\!\  ]]; then
-    exit 0
+    chain_to_global "$@"
 fi
 
 pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|release|merge|sync)(\([a-zA-Z0-9_.\/-]+\))?(\!)?: .+$'
@@ -85,19 +106,4 @@ if [ "${#subject}" -gt 72 ]; then
     echo "  Subject: $subject" >&2
 fi
 
-# Chain to global commit-msg hook if present
-global_hooks=$(git config --global --get core.hooksPath || true)
-if [ -n "$global_hooks" ]; then
-    global_hooks="${global_hooks/#\~/$HOME}"
-    if [ -x "$global_hooks/commit-msg" ]; then
-        exec "$global_hooks/commit-msg" "$@"
-    fi
-fi
-
-# Fall back to repo-local hook if displaced
-repo_hook="$(git rev-parse --git-common-dir)/hooks/commit-msg"
-if [ -x "$repo_hook" ]; then
-    exec "$repo_hook" "$@"
-fi
-
-exit 0
+chain_to_global "$@"
