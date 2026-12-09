@@ -50,6 +50,11 @@ impl Confirmation {
             pickup,
         }
     }
+
+    /// The gate the answer was written to.
+    pub(crate) fn gate_id(&self) -> &GateId {
+        &self.gate_id
+    }
 }
 
 /// `answer "<option id or text>"`: the answer a question gate took, with control
