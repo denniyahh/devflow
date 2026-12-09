@@ -771,6 +771,25 @@ pub(crate) fn stream_launch_enabled(agent: AgentKind, stage: Stage) -> bool {
         && STREAM_JSON_STAGES.contains(&stage)
 }
 
+/// Whether `agent`'s capture-shape launch carries an idle window
+/// ([`monitor::StageIo::CaptureIdle`], #378). Lists exactly the agents whose
+/// output verdict in `.planning/phases/54.7-unattended-dead-ends/54.7-378-TRIAL.md`
+/// is `progressive`, since a window on an agent that writes only at exit would
+/// kill its healthy long runs:
+///
+/// - Codex, listed: `codex: progressive` (growth 1 s, 0 s and 1 s after each
+///   tool call's end) and `codex-hang: hangs`; its longest in-tool silence
+///   (200 s) is under the window.
+/// - pi, unlisted: `pi: final-only` (writes only at exit) and
+///   `pi-hang: self-bounded` (it ended a never-returning tool call on its own,
+///   31 s after launch; this covers a hung tool call only).
+/// - OpenCode and Hermes, unlisted: out of scope for #378, tracked in #492
+///   (operator, 2026-12-08).
+/// - Claude and Antigravity run on the stream shape at every stream stage.
+pub(crate) fn capture_idle_enabled(agent: AgentKind) -> bool {
+    matches!(agent, AgentKind::Codex)
+}
+
 /// The stages whose launch may set GSD's `workflow._auto_chain_active` flag
 /// (D-05, `35.1-CONTEXT.md`). One element, deliberately.
 ///
@@ -1766,6 +1785,9 @@ fn runner_stage_spec(launch: StageLaunch) -> monitor::StageSpec {
     let io = match launch {
         StageShape::Stream { prompt } => monitor::StageIo::Stream {
             prompt,
+            idle_timeout: monitor::idle_timeout_setting_for(state.agent).timeout,
+        },
+        StageShape::Capture if capture_idle_enabled(state.agent) => monitor::StageIo::CaptureIdle {
             idle_timeout: monitor::idle_timeout_setting_for(state.agent).timeout,
         },
         StageShape::Capture => monitor::StageIo::Capture,
