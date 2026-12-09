@@ -8,7 +8,8 @@
 //! never parses the report, never recomputes a digest (D-45 rule 3) and never
 //! routes on GSD's runtime-projected `next_command`. It runs GSD's own readers
 //! — `query verification status`, `query frontmatter get`,
-//! `runtime-identity` — and reads their JSON (D-08).
+//! `query init.execute-phase` ([`init_execute_phase`]), `runtime-identity` —
+//! and reads their JSON (D-08).
 //!
 //! Three properties follow, and each is pinned by a stub-launcher test rather
 //! than left to inspection (CI has no `node`, so no test runs the real GSD):
@@ -596,6 +597,27 @@ pub fn verification_status(
     verification_status_within(home, evidence_root, phase_dir, GSD_READER_TIMEOUT)
 }
 
+/// GSD's `query init.execute-phase <phase>` result, read in `evidence_root`
+/// through the launcher under `home`.
+///
+/// The JSON is returned whole; [`crate::plan_snapshot::PlanProgress`] decides
+/// what in it is required. An `error` key is a failure even at exit 0.
+pub fn init_execute_phase(
+    home: &Path,
+    evidence_root: &Path,
+    phase: PhaseId,
+) -> Result<Value, ReaderFailure> {
+    let phase = phase.to_string();
+    let args = [
+        OsStr::new("query"),
+        OsStr::new("init.execute-phase"),
+        OsStr::new(&phase),
+    ];
+    let value = read_json(home, evidence_root, &args, GSD_READER_TIMEOUT)?;
+    refuse_gsd_error(&value)?;
+    Ok(value)
+}
+
 /// [`verification_status`] with the deadline as a parameter, so a test can
 /// use a short one.
 fn verification_status_within(
@@ -777,6 +799,22 @@ pub fn commit_files(
 mod tests {
     use super::*;
     use crate::git::{ALSO_REDIRECTING_GIT_VARS, REPO_LOCAL_GIT_VARS};
+
+    #[test]
+    fn init_execute_phase_reads_out_of_band_and_keeps_the_status_replies() {
+        let fixture = Fixture::new();
+        crate::test_support::plant_gsd_run_stub(&fixture.home, &[PASSED_JSON], &fixture.logs);
+        let scripted = r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":["07-02-PLAN.md"]}"#;
+        std::fs::write(fixture.logs.join("gsd-init-execute-phase"), scripted).unwrap();
+
+        let init = init_execute_phase(&fixture.home, &fixture.root, PhaseId::new(7)).unwrap();
+        assert_eq!(init["incomplete_plans"][0], "07-02-PLAN.md");
+
+        let status = verification_status(&fixture.home, &fixture.root, &fixture.phase()).unwrap();
+        assert_eq!(status.status, GsdStatus::Passed, "reply 1 is still unread");
+        let calls = crate::test_support::gsd_run_calls(&fixture.logs);
+        assert_eq!(calls[0].1, "query init.execute-phase 7");
+    }
 
     /// The recorded gsd-core 1.20.1 `passed` result (keys from
     /// `routeResult`, values from the probe table and `VERIFICATION_ROUTES`).

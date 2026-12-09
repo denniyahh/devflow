@@ -364,7 +364,10 @@ pub const GSD_STUB_VERSION: &str = "0.0.0-stub";
 /// Every call appends its working directory and argv to `logs/`[`GSD_RUN_LOG`].
 /// `runtime-identity` answers [`GSD_STUB_VERSION`] and consumes nothing.
 /// `query verification status <dir>` answers `missing` when `<dir>` is not a
-/// directory, consuming nothing. Every other call prints the next of
+/// directory, consuming nothing. `query init.execute-phase` consumes nothing
+/// either: it prints `logs/gsd-init-execute-phase` when that file exists, and
+/// otherwise a found phase with an empty incomplete set. A scripted reply for
+/// a found phase carries `"phase_found":true` and a non-empty `phase_dir`. Every other call prints the next of
 /// `responses`, in order, one per call; once they are used up the stub prints
 /// an error and exits 97, so a test that reads more often than it scripted sees
 /// a reader failure, never a repeated answer.
@@ -401,6 +404,14 @@ if [ "$1" = "runtime-identity" ]; then
 fi
 if [ "$1 $2 $3" = "query verification status" ] && [ ! -d "$4" ]; then
   printf '%s\n' '{{"status":"missing","next_action":"No verification report found.","next_command":"","route":"execute-phase"}}'
+  exit 0
+fi
+if [ "$1 $2" = "query init.execute-phase" ]; then
+  if [ -f "$logs/gsd-init-execute-phase" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$logs/gsd-init-execute-phase"
+  else
+    printf '%s\n' '{{"phase_found":true,"phase_dir":"stub-phase-dir","incomplete_plans":[],"incomplete_count":0}}'
+  fi
   exit 0
 fi
 n=1
