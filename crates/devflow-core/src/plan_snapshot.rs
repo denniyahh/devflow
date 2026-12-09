@@ -160,11 +160,52 @@ impl PhasePlans {
     }
 
     /// One line naming each orphaned plan and the refs carrying its commits
-    /// (#215), or `None` when no plan is orphaned.
+    /// (#215), or `None` when no plan is orphaned. At most
+    /// [`ORPHAN_REASON_PLANS`] plans, and as many refs per plan, are named; the
+    /// rest are counted. Control characters are removed from every name.
     #[must_use]
     pub fn orphan_reason(&self) -> Option<String> {
-        None
+        let orphaned = self.orphaned();
+        if orphaned.is_empty() {
+            return None;
+        }
+        let named = orphaned.iter().map(|plan| {
+            let refs = plan.commit_refs.as_deref().unwrap_or_default();
+            format!(
+                "{} (commits on {})",
+                without_controls(&plan.plan_file),
+                bounded_list(refs.iter().map(|name| without_controls(name)), ", ")
+            )
+        });
+        Some(format!(
+            "{} plan(s) have executor commits and no SUMMARY: {}",
+            orphaned.len(),
+            bounded_list(named, "; ")
+        ))
     }
+}
+
+/// The most plans (and refs per plan) [`PhasePlans::orphan_reason`] names.
+const ORPHAN_REASON_PLANS: usize = 10;
+
+/// `text` without control characters, so an agent-written name cannot break
+/// the line it is quoted in.
+fn without_controls(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The first [`ORPHAN_REASON_PLANS`] of `items` joined by `separator`, then
+/// `and N more` for the rest.
+fn bounded_list(items: impl ExactSizeIterator<Item = String>, separator: &str) -> String {
+    let total = items.len();
+    let mut text = items
+        .take(ORPHAN_REASON_PLANS)
+        .collect::<Vec<_>>()
+        .join(separator);
+    if total > ORPHAN_REASON_PLANS {
+        text = format!("{text} and {} more", total - ORPHAN_REASON_PLANS);
+    }
+    text
 }
 
 /// Map each of `plan_files` to the refs carrying its executor commits.

@@ -20,7 +20,6 @@
 //! cycle is NOT a wave-parallelism promise for future pipeline work.
 
 use crate::CliError;
-use crate::pipeline_gate::transition;
 use crate::pipeline_outcomes::{
     ValidateOutcome, classify_validate_outcome, gate_or_abort_infra, handle_infra_outcome,
     handle_rate_limited_outcome, handle_stage_failure, handle_validate_outcome, truncate_reason,
@@ -45,6 +44,8 @@ use devflow_core::{agent_result, agents, canary, events, gsd_config, mode, monit
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{info, warn};
+
+mod orphan_check;
 
 /// The prompt a launch with no override gives the agent, rendered by `driver`
 /// (Phase 51 D-09). At Code it replays the persisted fix pass
@@ -3380,7 +3381,7 @@ pub(crate) fn advance_with(
             // gap-closure plan before the gaps-only Code pass runs.
             // #305: only once its plan files are committed.
             Stage::Plan => crate::pipeline_outcomes::handle_plan_success(project_root, &mut state),
-            Stage::Code => transition(project_root, &mut state, Stage::Validate),
+            Stage::Code => orphan_check::after_code_success(project_root, &mut state),
             Stage::Validate => {
                 // 13b verdict-vs-ran + 18e: the Validate prompt now REQUIRES
                 // a verdict, so ONLY an explicit `verdict: pass` finishes
@@ -14285,7 +14286,8 @@ mod tests {
         state.stage = Stage::Code;
         workflow::save_state(&state).unwrap();
 
-        let Err(launch_err) = transition(root, &mut state, Stage::Validate) else {
+        let Err(launch_err) = crate::pipeline_gate::transition(root, &mut state, Stage::Validate)
+        else {
             panic!("premise: the Validate launch must fail under a PATH with no agent");
         };
         assert_eq!(
