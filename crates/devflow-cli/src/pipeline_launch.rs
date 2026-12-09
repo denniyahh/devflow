@@ -9617,6 +9617,8 @@ mod tests {
     struct CodeSuccessAdvance {
         dir: tempfile::TempDir,
         result: Result<Option<StageLaunch>, CliError>,
+        /// How many calls the GSD stub logged.
+        gsd_calls: usize,
     }
 
     impl CodeSuccessAdvance {
@@ -9679,7 +9681,12 @@ mod tests {
         );
 
         let result = advance_with(root, ORPHAN_PHASE, Some(Stage::Code));
-        CodeSuccessAdvance { dir, result }
+        let gsd_calls = gsd.calls().len();
+        CodeSuccessAdvance {
+            dir,
+            result,
+            gsd_calls,
+        }
     }
 
     /// #215: a Code success over a plan with executor commits that GSD still
@@ -9747,6 +9754,57 @@ mod tests {
         assert!(
             !context.contains("commit refs"),
             "the git read failed against the persisted base: {context}"
+        );
+    }
+
+    /// #215 control: a plan GSD lists as incomplete with no plan-scoped commit
+    /// was not started, so the Code success moves to Validate and GSD is never
+    /// asked (its `{}` reply would fail the read).
+    #[test]
+    fn a_code_success_with_an_unstarted_plan_moves_to_validate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_code_success_with_an_unstarted_plan_moves_to_validate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(orphan_repo(None, "wip"), None, "{}");
+
+        assert!(run.gates_at_code().is_empty(), "{:?}", run.gates_at_code());
+        assert!(run.moved_to_validate(), "the run did not move to Validate");
+        assert_eq!(run.gsd_calls, 0, "GSD was asked with no plan commits");
+    }
+
+    /// #215: a failed read after a Code success opens the stage-failure gate
+    /// naming the read, never "nothing orphaned". Rows: GSD's plan read
+    /// answering `{}`; and git's read in a repo with no `develop` and no
+    /// persisted base, so the base resolves to a missing ref (the control for
+    /// the persisted-base test).
+    #[test]
+    fn a_code_success_whose_plan_read_fails_opens_a_stage_failure_gate_naming_it() {
+        const NAME: &str = "pipeline_launch::tests::a_code_success_whose_plan_read_fails_opens_a_stage_failure_gate_naming_it";
+        enter_agent_free_child!(NAME, "claude");
+        let gsd_row = advance_code_success(orphan_repo(None, "feat(5490-01): x"), None, "{}");
+        let context = gsd_row.stage_failure_context();
+        assert!(
+            context.contains("init.execute-phase"),
+            "the GSD read is named: {context}"
+        );
+        assert!(
+            !gsd_row.moved_to_validate(),
+            "a failed GSD read moved to Validate"
+        );
+
+        let git_row = advance_code_success(
+            orphan_repo(Some("trunk"), "feat(5490-01): x"),
+            None,
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+        let context = git_row.stage_failure_context();
+        assert!(
+            context.contains("commit refs"),
+            "the git read is named: {context}"
+        );
+        assert!(
+            !git_row.moved_to_validate(),
+            "a failed git read moved to Validate"
         );
     }
 
