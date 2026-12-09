@@ -217,8 +217,14 @@ fn approve_one_gate(rust_log: Option<&str>, log_format: Option<&str>) -> Approve
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     // Rule case 1 (#376): the approve writes its answer, then follows; this
     // project plants a gate with no run state, so the follow reports no run.
+    // #475 (D-13): the line confirms the approve before the follow's stop.
+    let line = common::the_one_stdout_line(&output);
+    assert!(
+        line.contains(&format!("approve taken at the validate gate {gate_id}; ")),
+        "{line}\nstderr:\n{stderr}"
+    );
     assert_eq!(
-        common::the_one_stdout_line(&output),
+        common::the_stop_clause(&line, "15"),
         "phase 15: no run and no record of one",
         "stderr:\n{stderr}"
     );

@@ -23,6 +23,7 @@ use crate::preflight::{
     print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
 };
 use crate::staleness::{enforce_build_staleness, run_git_stdout};
+use crate::verb_line::{Confirmation, Pickup, answer_taken};
 use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
@@ -2885,6 +2886,11 @@ pub(crate) fn gate_answer_clause(gate: &PendingGate, phase: PhaseId) -> String {
     ) {
         answers.push(format!("`devflow gate reject {target} --note <reason>`"));
     }
+    if crate::gate_signoff::signoff_listed_for(kind) {
+        answers.push(format!(
+            "`devflow gate signoff {target} --note <sign-offs>`"
+        ));
+    }
     let end = format!("end it with `devflow gate abort {target}` or {stop}");
     if answers.is_empty() {
         end
@@ -4562,7 +4568,7 @@ const ANSWERED_BY_ENV: &str = "DEVFLOW_ANSWERED_BY";
 const AGENT_NAME_MAX: usize = 32;
 
 /// Who is answering a gate: [`answerer_from`] over this process's environment.
-fn answerer() -> Result<String, CliError> {
+pub(crate) fn answerer() -> Result<String, CliError> {
     answerer_from(
         std::env::var_os("DEVFLOW_ANSWERED_BY"),
         std::env::var("USER").ok(),
@@ -4641,6 +4647,15 @@ impl GateAnswerKind {
             GateAnswerKind::Abort => "aborted",
         }
     }
+
+    /// The word the verb's one line confirms the answer with (#475, D-13).
+    fn taken(self) -> &'static str {
+        match self {
+            GateAnswerKind::Approve => "approve",
+            GateAnswerKind::Reject => "reject",
+            GateAnswerKind::Abort => "abort",
+        }
+    }
 }
 
 /// Answer the gate the operator observed: the id they passed, or the id of the
@@ -4648,10 +4663,10 @@ impl GateAnswerKind {
 /// fixed here and only re-checked afterwards, so a decision about one gate cannot
 /// land on the next (D-04).
 ///
-/// #376 (D-09, D-04): an approval or rejection prints nothing and returns the follow of
-/// the run's launch from a cursor taken before the answer, naming the gate it answered,
-/// so that gate is never reported back as the stop. An abort prints its report and
-/// follows nothing.
+/// #376 (D-09, D-04), #475 (D-13): an approval or rejection prints nothing here and
+/// returns its confirmation and the follow of the run's launch from a cursor taken
+/// before the answer, naming the gate it answered, so that gate is never reported back
+/// as the stop. An abort prints its report and follows nothing.
 pub(crate) fn gate_respond(
     project_root: &Path,
     phase: PhaseId,
@@ -4659,9 +4674,9 @@ pub(crate) fn gate_respond(
     kind: GateAnswerKind,
     note: Option<String>,
     observed_gate_id: Option<String>,
-) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
     let (cursor, launch) = follow_start(project_root, phase);
-    let (report, answered) = gate_respond_answered_by(
+    let (report, confirmation) = gate_respond_answered_by(
         project_root,
         phase,
         stage,
@@ -4674,16 +4689,23 @@ pub(crate) fn gate_respond(
         print!("{report}");
         return Ok(None);
     }
-    Ok(Some(crate::wait::WaitFrom::After {
-        cursor,
-        launch,
-        answered: Some(answered),
-    }))
+    let answered = confirmation.gate_id().clone();
+    Ok(Some((
+        confirmation,
+        crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered: Some(answered),
+        },
+    )))
 }
 
 /// Where an answer verb's follow starts (D-05, M2): the event log's end and the run's
 /// current launch, read before the answer is written.
-fn follow_start(project_root: &Path, phase: PhaseId) -> (crate::wait::LogCursor, Option<String>) {
+pub(crate) fn follow_start(
+    project_root: &Path,
+    phase: PhaseId,
+) -> (crate::wait::LogCursor, Option<String>) {
     let cursor = crate::wait::LogCursor::at_end(project_root);
     let launch = workflow::load_state(project_root, phase)
         .ok()
@@ -4739,8 +4761,8 @@ fn gate_respond_report_by(
     .map(|(report, _)| report)
 }
 
-/// [`gate_respond`]'s work as `answerer`, returning its report and the id of the gate
-/// it answered. An answer the supervisor's own answer screen would refuse is refused
+/// [`gate_respond`]'s work as `answerer`, returning its report and the confirmation of
+/// the answer it wrote. An answer the supervisor's own answer screen would refuse is refused
 /// here, before anything is written (D-10); a refused answerer is returned before
 /// anything is written.
 fn gate_respond_answered_by(
@@ -4751,7 +4773,7 @@ fn gate_respond_answered_by(
     note: Option<String>,
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
-) -> Result<(String, GateId), CliError> {
+) -> Result<(String, Confirmation), CliError> {
     // A malformed id is refused before anything is read, so it can never name a
     // path (T-50.1-42).
     let given_gate_id = observed_gate_id.as_deref().map(GateId::parse).transpose()?;
@@ -4812,17 +4834,11 @@ fn gate_respond_answered_by(
             "via": "cli",
         }),
     );
-    let pickup = if waiter_is_live(project_root, phase, stage, &observed) {
-        response_pickup_message(WaiterStatus::Live).to_owned()
-    } else {
-        format!(
-            "response was written, but no registered waiter will act. {}",
-            no_waiter_repair(phase)
-        )
-    };
+    let pickup = written_pickup(project_root, phase, stage, &observed);
     let mut report = format!(
-        "{} gate for phase {phase} {stage} — response was written; {pickup} (response at {})\n",
+        "{} gate for phase {phase} {stage} — response was written; {} (response at {})\n",
         kind.past_tense(),
+        pickup.1,
         path.display()
     );
     for line in answer_route_lines(
@@ -4835,27 +4851,33 @@ fn gate_respond_answered_by(
         report.push_str(&line);
         report.push('\n');
     }
-    Ok((report, observed))
+    let confirmation = Confirmation::new(kind.taken().to_owned(), stage, observed, pickup.0);
+    Ok((report, confirmation))
 }
 
 /// Answer the question gate `gate_id` names with `choice`: an offered option or
-/// free text (D-10). #376 (D-09, D-04): prints nothing and returns the follow of the
-/// run's launch from a cursor taken before the answer, naming the question's gate.
+/// free text (D-10). #376 (D-09, D-04), #475 (D-13): prints nothing and returns its
+/// confirmation and the follow of the run's launch from a cursor taken before the
+/// answer, naming the question's gate.
 pub(crate) fn gate_answer(
     project_root: &Path,
     phase: PhaseId,
     stage: Option<Stage>,
     gate_id: &str,
     choice: &QuestionChoice,
-) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
     let answered = GateId::parse(gate_id)?;
     let (cursor, launch) = follow_start(project_root, phase);
-    gate_answer_report(project_root, phase, stage, gate_id, choice)?;
-    Ok(Some(crate::wait::WaitFrom::After {
-        cursor,
-        launch,
-        answered: Some(answered),
-    }))
+    let (_, confirmation) =
+        gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())?;
+    Ok(Some((
+        confirmation,
+        crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered: Some(answered),
+        },
+    )))
 }
 
 /// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
@@ -4874,6 +4896,7 @@ pub(crate) fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateI
 /// waiter, a gate that is not a question, and an option the question did not
 /// offer (exact string equality). A text answer, empty included, skips the
 /// option check.
+#[cfg(test)]
 pub(crate) fn gate_answer_report(
     project_root: &Path,
     phase: PhaseId,
@@ -4882,6 +4905,7 @@ pub(crate) fn gate_answer_report(
     choice: &QuestionChoice,
 ) -> Result<String, CliError> {
     gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())
+        .map(|(report, _)| report)
 }
 
 /// [`gate_answer_report`] answering as `answerer`, the resolver's result: a
@@ -4893,7 +4917,7 @@ fn gate_answer_report_by(
     gate_id: &str,
     choice: &QuestionChoice,
     answerer: Result<String, CliError>,
-) -> Result<String, CliError> {
+) -> Result<(String, Confirmation), CliError> {
     let observed = GateId::parse(gate_id)?;
     let open = Gates::list_open(project_root);
     let stage = match stage {
@@ -4950,19 +4974,34 @@ fn gate_answer_report_by(
     });
     written[choice_key] = serde_json::Value::from(choice_value.as_str());
     events::emit(project_root, phase, "gate_response_written", written);
-    let pickup = if waiter_is_live(project_root, phase, stage, &observed) {
-        response_pickup_message(WaiterStatus::Live).to_owned()
-    } else {
-        format!(
+    let pickup = written_pickup(project_root, phase, stage, &observed);
+    let report = format!(
+        "answered the question gate for phase {phase} {stage} with {answered_with} — {} \
+         (response at {})\n",
+        pickup.1,
+        path.display()
+    );
+    let confirmation = Confirmation::new(answer_taken(choice), stage, observed, pickup.0);
+    Ok((report, confirmation))
+}
+
+/// The post-write pickup of the answer to `stage`'s gate `observed`
+/// ([`crate::verb_line::pickup_after_write`]) and the report's wording of it.
+fn written_pickup(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+) -> (Pickup, String) {
+    let pickup = crate::verb_line::pickup_after_write(project_root, phase, stage, observed);
+    let wording = match pickup {
+        Pickup::Live => response_pickup_message(WaiterStatus::Live).to_owned(),
+        Pickup::NoWaiter => format!(
             "response was written, but no registered waiter will act. {}",
             no_waiter_repair(phase)
-        )
+        ),
     };
-    Ok(format!(
-        "answered the question gate for phase {phase} {stage} with {answered_with} — {pickup} \
-         (response at {})\n",
-        path.display()
-    ))
+    (pickup, wording)
 }
 
 /// The route a written answer runs, as `gate approve`, `gate reject` and
@@ -5089,7 +5128,7 @@ fn answer_route_lines(
 }
 
 /// The id of the open gate at `phase` + `stage`, from an already-fetched listing.
-fn open_gate_id_at_stage(
+pub(crate) fn open_gate_id_at_stage(
     open: &[OpenGate],
     phase: PhaseId,
     stage: Stage,
@@ -5125,7 +5164,7 @@ pub(crate) fn gate_file_id(
 /// (its waiter finishes it, and `close` removes only abandoned ones), so reading
 /// liveness first would report a changed gate as a missing waiter, or, while the
 /// old waiter still lives, as a live one.
-fn require_gate_file_names(
+pub(crate) fn require_gate_file_names(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
@@ -5182,7 +5221,7 @@ fn classify_listed_gate(project_root: &Path, gate: &OpenGate) -> ListedGate {
 
 /// The liveness half of [`gate_respond`] (D-04). With no registered waiter there is
 /// nothing to act on an answer, so none is written.
-fn refuse_a_gate_with_no_waiter(
+pub(crate) fn refuse_a_gate_with_no_waiter(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
@@ -5225,7 +5264,12 @@ fn gate_answer_error(error: GateError) -> CliError {
 /// A writer may read the registration the instant it sees a gate file, because
 /// every waiter registers before it publishes ([`Gates::open_registered`], which
 /// every gate wait uses from 50.1-14).
-fn waiter_is_live(project_root: &Path, phase: PhaseId, stage: Stage, observed: &GateId) -> bool {
+pub(crate) fn waiter_is_live(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+) -> bool {
     match Gates::waiter_status(project_root, phase, stage, observed) {
         Ok(status) => status == WaiterStatus::Live,
         Err(error) => {
@@ -5238,7 +5282,7 @@ fn waiter_is_live(project_root: &Path, phase: PhaseId, stage: Stage, observed: &
     }
 }
 
-fn no_waiter_repair(phase: PhaseId) -> String {
+pub(crate) fn no_waiter_repair(phase: PhaseId) -> String {
     format!(
         "run `devflow resume --phase {phase}` to continue the run, or `devflow discard --phase \
          {phase}` to remove it (its state, gate files, worktree and branch)"
@@ -8637,6 +8681,32 @@ mod tests {
                 gate_id: "g414".to_owned(),
             }
         );
+    }
+
+    /// #484 (D-15): the answer clause behind the stop-point line, `status` and the
+    /// pause refusal lists `gate signoff` for both human_needed gate kinds.
+    /// Control: a `gaps_found` gate does not list it.
+    #[test]
+    fn the_answer_clause_names_signoff_for_both_human_needed_kinds() {
+        let phase = PhaseId::new(5484);
+        let clause = |kind: GateKind| {
+            gate_answer_clause(
+                &PendingGate::Read {
+                    stage: Stage::Validate,
+                    kind: Some(kind),
+                    gate_id: "g484".to_owned(),
+                },
+                phase,
+            )
+        };
+        let signoff =
+            format!("`devflow gate signoff {phase} --stage validate --gate-id g484 --note");
+        for kind in [GateKind::HumanNeeded, GateKind::DisagreementOverHumanNeeded] {
+            let text = clause(kind);
+            assert!(text.contains(&signoff), "{kind:?}: {text}");
+        }
+        let control = clause(GateKind::GapsFound);
+        assert!(!control.contains("signoff"), "control: {control}");
     }
 
     /// 54.3 R2-C1: each `start` state is its own launch: two fresh states for one phase,
@@ -13655,11 +13725,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let Some(crate::wait::WaitFrom::After {
-            cursor,
-            launch,
-            answered,
-        }) = follow
+        let Some((
+            _,
+            crate::wait::WaitFrom::After {
+                cursor,
+                launch,
+                answered,
+            },
+        )) = follow
         else {
             panic!("an approval follows the run: {follow:?}");
         };
@@ -13819,13 +13892,10 @@ mod tests {
             match family {
                 AnswerFamily::Verification => {
                     let printed = reject(root, phase, stage, NOTE).expect(&row);
-                    let (route, runs) = if kind == Some(GateKind::HumanNeeded) {
-                        ("route: verify_work", "`/gsd-verify-work` with the note")
-                    } else {
-                        ("route: quick", "`/gsd-quick` with the note")
-                    };
                     assert!(
-                        printed.contains(route) && printed.contains(runs) && printed.contains(NOTE),
+                        printed.contains("route: quick")
+                            && printed.contains("`/gsd-quick` with the note")
+                            && printed.contains(NOTE),
                         "{row}: {printed}"
                     );
                 }

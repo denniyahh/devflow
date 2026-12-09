@@ -851,7 +851,8 @@ Plans:
 ### Phase 54.7: Unattended dead ends (INSERTED)
 
 **Goal:** An unattended run never stalls or ends without a cause where an operator would have had to step in by hand:
-every stage has a hang deadline on every agent, verification gaps have a route to the gaps plan, and a relaunch is
+every stage has a hang deadline on Claude, Antigravity, Codex and pi (#378's agents; OpenCode and Hermes are #492,
+operator 2026-12-08), verification gaps have a route to the gaps plan, and a relaunch is
 not refused for work already answered. Second priority: these block v4.0's success measure (a month of runs with
 no by-hand exception). Recast 2026-12-05.
 **Requirements**: GitHub issues, in three clusters by shared code (rescoped 2026-12-08, operator; each cluster's
@@ -872,15 +873,47 @@ plans run in sequence on its files, the clusters as parallel waves) —
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
      with a comment citing the evidence that it no longer applies. **Control:** each regression test is shown failing
-     on the parent commit.
+     on the parent commit. **#378 narrowing** (Jev, DevFlow's auto-answer model, via devflow_ask, 2026-12-08; not the
+     operator): if plan 05's trial shows Codex or pi writes only at the end and a hung tool call never ends by itself,
+     #378 stays open for that agent with the trial evidence recorded, and SC1 counts #378 as met for the other agents.
   2. The first plan checks the five issues that predate Phase 52's removals (#315, #215, #278, #306, #167) against the
-     current runner; one found not live is closed with that evidence before any fix plan is written.
+     current runner; one found not live is closed with that evidence before any fix work for it runs (operator,
+     2026-12-08, 54.7-REVIEWS.md).
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.6
-**Plans:** 0 plans
+**Plans:** 14/14 plans complete
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 54.7 to break down)
+**Wave 1**
+- [x] 54.7-01-PLAN.md — verify first: #315 and #278 reproductions, liveness verdicts for all six (SC2)
+- [x] 54.7-02-PLAN.md — D-21 plan snapshot in devflow-core (refactor, no behaviour change)
+- [x] 54.7-03-PLAN.md — #477 `wait --for <seconds>`
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 54.7-04-PLAN.md — #306 clean-tree rule ignores GSD runtime files
+- [x] 54.7-05-PLAN.md — #378 hang trials on Codex and pi
+- [x] 54.7-06-PLAN.md — #475 gate verbs confirm the answer in their one line
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 54.7-07-PLAN.md — #424/#167 re-verify over unexecuted plans runs the full execute pass
+- [x] 54.7-08-PLAN.md — #378 idle window on the capture shape for progressive agents
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 54.7-09-PLAN.md — #432 rule 6 counts only unexecuted human-only plans
+- [x] 54.7-10-PLAN.md — #460 Plan relaunch finishes an unfinished Plan
+- [x] 54.7-11-PLAN.md — #339 Code failure over gaps_found opens the gaps gate
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 54.7-13-PLAN.md — #484 `gate signoff` verb, stored decision and route
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 54.7-12-PLAN.md — #215 orphaned-plan check after a Code success
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 54.7-14-PLAN.md — #484 reject back to one route, surfaces name signoff; phase gate (SC3)
+
+**Cross-cutting constraints:** <!-- gsd:generated -->
+- D-01: unless .planning/phases/54.7-unattended-dead-ends/54.7-LIVENESS.md's #378 verdict is LIVE, or GUARDED with a Fix half naming Codex or pi, Task 1 ends the plan as a recorded no-op (no code change, no fix commit, the SUMMARY quotes the verdict) and the truths below are not claimed
 
 ### Phase 54.8: Stop, state and recovery integrity (INSERTED)
 
@@ -1144,7 +1177,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
-| 54.7. Unattended dead ends | 0/0 | Not started | - |
+| 54.7. Unattended dead ends | 14/14 | Complete    | 2026-12-09 |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 

@@ -43,6 +43,14 @@ use devflow_core::phase_id::PhaseId;
 
 mod config_parse;
 
+mod wait_for;
+
+mod verb_line;
+
+mod code_gaps;
+
+mod gate_signoff;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",
@@ -239,12 +247,15 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Wait up to 8 s for the run's next stop point; exit 0 at a stop, 1 at a failure,
-    /// 75 while still running.
+    /// Wait up to 8 s (`--for` sets 1-600 s) for the run's next stop point; exit 0 at a
+    /// stop, 1 at a failure, 75 while still running.
     Wait {
         /// Phase to wait on.
         #[arg(long)]
         phase: PhaseId,
+        /// Seconds to wait, 1-600 (default 8).
+        #[arg(long = "for", value_name = "SECONDS", value_parser = wait_for::parse_wait_for)]
+        for_: Option<std::time::Duration>,
         /// Project root.
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -414,7 +425,10 @@ enum GateCmd {
     ///
     /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
-    /// printing that one line; the gate it answered is never reported back as the stop.
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
     Approve {
         /// Phase whose gate to approve.
         phase: PhaseId,
@@ -438,7 +452,10 @@ enum GateCmd {
     ///
     /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
-    /// printing that one line; the gate it answered is never reported back as the stop.
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
     Reject {
         /// Phase whose gate to reject.
         phase: PhaseId,
@@ -453,6 +470,34 @@ enum GateCmd {
         /// gate open now; with it, a gate opened since is refused.
         #[arg(long = "gate-id")]
         gate_id: Option<String>,
+        /// Project root.
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Sign off an open Validate gate where GSD reads `human_needed` — the run takes
+    /// `/gsd-verify-work` with the note as the sign-off results, then Validate. Refused,
+    /// with nothing written, in any other state: another GSD status, a failed GSD read,
+    /// another stage, a blank note, a stale gate id, a gate that is not a verification
+    /// gate, or no registered waiter.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
+    Signoff {
+        /// Phase whose gate to sign off.
+        phase: PhaseId,
+        /// Stage of the gate: only `validate` is accepted.
+        #[arg(long = "stage")]
+        stage: Stage,
+        /// The gate id `gate list` showed; a gate opened since is refused.
+        #[arg(long = "gate-id")]
+        gate_id: String,
+        /// The sign-off results `/gsd-verify-work` records.
+        #[arg(long)]
+        note: String,
         /// Project root.
         #[arg(long, default_value = ".")]
         project: PathBuf,
@@ -482,7 +527,10 @@ enum GateCmd {
     ///
     /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
-    /// printing that one line; the gate it answered is never reported back as the stop.
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
     #[command(group(
         clap::ArgGroup::new("choice")
             .required(true)
@@ -628,22 +676,19 @@ fn main() {
 
 /// Follow `phase` from `from` with one `wait` and exit with its code, its line the last
 /// one on stdout (#376, D-09, D-03, D-04); `None` (a dry run, an abort) returns at once.
-/// The deadline is taken here, when the follow starts: [`wait::WAIT_BOUND`] covers the
-/// follow, not the launch or answer before it (CONTEXT D-09 as amended).
+/// The deadline is taken here, when the follow starts: `bound` covers the follow, not the
+/// launch or answer before it (CONTEXT D-09 as amended). Only `wait` passes its `--for`;
+/// start, resume and the gate verbs pass [`wait::WAIT_BOUND`] (D-00b).
 fn follow_and_exit(
     root: &std::path::Path,
     phase: PhaseId,
     from: Option<wait::WaitFrom>,
+    bound: std::time::Duration,
 ) -> Result<(), CliError> {
     let Some(from) = from else {
         return Ok(());
     };
-    let outcome = wait::wait(
-        root,
-        phase,
-        &from,
-        std::time::Instant::now() + wait::WAIT_BOUND,
-    );
+    let outcome = wait::wait(root, phase, &from, std::time::Instant::now() + bound);
     println!("{}", outcome.line);
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
@@ -683,7 +728,7 @@ fn run() -> Result<(), CliError> {
                 commands::FallbackSource::FlagOrConfig(fallback_agent),
                 no_auto_answer,
             )?;
-            follow_and_exit(&root, phase, follow)
+            follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
         }
         Command::Runner { project, phase } => {
             match pipeline_launch::run_runner(&project_root(project)?, phase)? {
@@ -735,7 +780,7 @@ fn run() -> Result<(), CliError> {
             let root = project_root(project)?;
             let follow =
                 resume_with_fallback(&root, phase, agent, fallback_agent, reviews, no_auto_answer)?;
-            follow_and_exit(&root, phase, follow)
+            follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
         }
         Command::Gate { action } => match action {
             GateCmd::List { all_roots, project } => gate_list(&project_root(project)?, all_roots),
@@ -747,9 +792,9 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let follow =
+                let answered =
                     gate_respond(&root, phase, stage, GateAnswerKind::Approve, note, gate_id)?;
-                follow_and_exit(&root, phase, follow)
+                verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Reject {
                 phase,
@@ -759,7 +804,7 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let follow = gate_respond(
+                let answered = gate_respond(
                     &root,
                     phase,
                     stage,
@@ -767,7 +812,18 @@ fn run() -> Result<(), CliError> {
                     Some(note),
                     gate_id,
                 )?;
-                follow_and_exit(&root, phase, follow)
+                verb_line::print_and_exit(&root, phase, answered)
+            }
+            GateCmd::Signoff {
+                phase,
+                stage,
+                gate_id,
+                note,
+                project,
+            } => {
+                let root = project_root(project)?;
+                let answered = gate_signoff::gate_signoff(&root, phase, stage, &gate_id, &note)?;
+                verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Abort {
                 phase,
@@ -793,14 +849,14 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let follow = commands::gate_answer(
+                let answered = commands::gate_answer(
                     &root,
                     phase,
                     stage,
                     &gate_id,
                     &answer_choice(option, text)?,
                 )?;
-                follow_and_exit(&root, phase, follow)
+                verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Show {
                 phase,
@@ -819,9 +875,16 @@ fn run() -> Result<(), CliError> {
             stderr,
             project,
         } => logs(&project_root(project)?, phase, follow, stderr),
-        Command::Wait { phase, project } => {
-            follow_and_exit(&project_root(project)?, phase, Some(wait::WaitFrom::Now))
-        }
+        Command::Wait {
+            phase,
+            for_,
+            project,
+        } => follow_and_exit(
+            &project_root(project)?,
+            phase,
+            Some(wait::WaitFrom::Now),
+            for_.unwrap_or(wait::WAIT_BOUND),
+        ),
         Command::History { phase, project } => history_cmd(&project_root(project)?, phase),
         Command::Ledger {
             action:

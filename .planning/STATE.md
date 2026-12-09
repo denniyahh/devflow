@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
-current_phase: "54.7"
-current_phase_name: Unattended dead ends
+current_phase: "54.8"
+current_phase_name: Stop, state and recovery integrity
 status: planning
-stopped_at: Phase 54.7 context gathered
-last_updated: "2026-12-08T19:03:38.936Z"
-last_activity: 2026-12-08
-last_activity_desc: Phase 54.6 learnings extracted; Phase 54.7 rescoped (7 issues moved to 54.8)
-state_head: f0268bf50c034e61e6e111d77684a8605ce85d45
+stopped_at: Phase 54.7 complete, ready to plan Phase 54.8
+last_updated: "2026-12-09T20:20:11.015Z"
+last_activity: 2026-12-09
+last_activity_desc: Phase 54.7 complete, transitioned to Phase 54.8
+state_head: aa166e078d5f8e7079d972948db72c3a36a5d891
 progress:
   total_phases: 17
   completed_phases: 1
-  total_plans: 208
-  completed_plans: 208
+  total_plans: 222
+  completed_plans: 222
   percent: 6
 ---
 
@@ -82,7 +82,7 @@ See: `.planning/PROJECT.md` (updated 2026-11-27)
 **Core value:** a coding session that outlives any one agent — the session is the repository, so another agent
 continues the same work when one runs out of quota or budget, and the run asks a human only for the decisions nothing
 else can make (restated by the operator 2026-11-08).
-**Current focus:** Phase 54.7 — Unattended dead ends
+**Current focus:** Phase 54.8 — Stop, state and recovery integrity
 
 ## Operator Next Steps
 
@@ -178,10 +178,10 @@ change earns 2.0.
 
 ## Current Position
 
-Phase: 54.7 — Unattended dead ends
+Phase: 54.8 — Stop, state and recovery integrity
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-08 — Phase 54.6 learnings extracted; Phase 54.7 rescoped (7 issues moved to 54.8)
+Last activity: 2026-12-09 — Phase 54.7 complete, transitioned to Phase 54.8
 ## Recently Shipped
 
 - **Phase 21 — Operator Legibility & Observability (Complete + Verified +
@@ -706,6 +706,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | 261203-5xx | 54.3 VERIFICATION: record D-16 sign-off and D-17 close-out decision, status passed | 2026-12-03 | ba8dd19 | [261203-5xx-54-3-verification-record-d-16-sign-off-a](./quick/261203-5xx-54-3-verification-record-d-16-sign-off-a/) |
 | 261207-pj1 | Close 54.6 D-01 gap: widen strip_recommendation markers (operator fix note) | 2026-12-07 | abcabb4 | [261207-pj1-close-54-6-d-01-gap-widen-strip-recommen](./quick/261207-pj1-close-54-6-d-01-gap-widen-strip-recommen/) |
 | 261207-rpd | Jev-only stripper: strip only (recommended...) parentheticals; revert abcabb4 widening; amend D-01 rules 1-2 | 2026-12-07 | 2f13458 | [261207-rpd-jev-only-stripper-strip-only-recommended](./quick/261207-rpd-jev-only-stripper-strip-only-recommended/) |
+| 261209-d20 | Record operator decisions of 2026-12-09 in the 54.7 verification and validation reports; re-verify (human_needed) | 2026-12-09 | ea77736 | [261209-d20-record-operator-decisions-2026-12-09-in-](./quick/261209-d20-record-operator-decisions-2026-12-09-in-/) |
 
 ## Decisions
 
@@ -1250,6 +1251,32 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-25: ends_torn opens its own read handle; an unreadable log is not torn, so a write-only log takes its event without a prefix (prefix and line stay one write_all)
 - [Phase 54.6]: 54.6-25: follow_poll keeps dropping finish's error; finish now resets before writing, which makes that harmless
 - [Phase 54.6]: 54.6-26: cut-pr-branch removal and leak audit read names NUL-delimited; classifier and unmerged lists use core.quotePath=false (a name still quoted there fails safe)
+- [Phase 54.7]: 54.7-01: #315 not live on 8cc9831 (three reproductions green, no 51-era supervisor path in production)
+- [Phase 54.7]: 54.7-01: #278 bounded on 8cc9831 (FailureCap at round 3 without progress, round 10 with progress)
+- [Phase 54.7]: 54.7-01: Open Question 4 - a failed ambiguous re-drive launch counts two infra failures
+- [Phase 54.7]: 54.7-01: liveness #306 LIVE, #167 LIVE, #378 LIVE, #215 GUARDED (fix half: post-exit orphan check)
+- [Phase 54.7]: 54.7-02: init_execute_phase refuses a GSD error key like the other gsd_reader readers
+- [Phase 54.7]: 54.7-02: read_commit_refs keys only plans with a matching commit; with_commit_refs reads a missing key as Some(empty)
+- [Phase 54.7]: 54.7-03: --for lives on Command::Wait only; start, resume and the gate verbs pass wait::WAIT_BOUND explicitly
+- [Phase 54.7]: 54.7-03: --for -1 is refused by clap before parse_wait_for; no allow_hyphen_values
+- [Phase 54.7]: 54.7-04: GSD_RUNTIME_FILES keeps all three paths; installed GSD 1.24.0 still writes the dispatch sentinel
+- [Phase 54.7]: #378 trial verdicts: codex progressive and hangs on a never-returning tool call; pi final-only and self-bounded (exited 0 at 31 s)
+- [Phase 54.7]: Longest silence is counted from launch, not first byte, because pi writes nothing before exit
+- [Phase 54.7]: 54.7-06: gate verbs' one line is built only in verb_line.rs; post-write pickup counts a live waiter, a claim file or a gate_resolved naming the gate as taken
+- [Phase 54.7]: Re-verify route reads GSD init.execute-phase: incomplete plan -> FullExecute, none -> StaleReverify, failed read -> stage-failure gate (#424)
+- [Phase 54.7]: read_plan_progress re-export carries #[expect(unused_imports)]; the first of plans 09/11/12 to call it must drop the attribute
+- [Phase 54.7]: #378: only Codex (trial verdict progressive) gets the capture idle window; pi (final-only, self-bounded) keeps plain capture with its workload B evidence recorded
+- [Phase 54.7]: Capture window is CAPTURE_IDLE_TIMEOUT_SECS = EXTENDED_BUDGET (1800 s), fixed, no new variable; Codex, pi, OpenCode and Hermes no longer read Claude's variable
+- [Phase 54.7]: An open question never shortens a single window: judge_wake kills a held silence at max(bound, window); Antigravity arithmetic unchanged
+- [Phase 54.7]: #432: rule 6 refuses only a human-only plan GSD lists in incomplete_plans; a failed plan read is Undetermined (refuses)
+- [Phase 54.7]: #460: a Plan counts as done only when every PLAN.md is committed (git status --porcelain --untracked-files=all) and STATE.md records phase N ready to execute
+- [Phase 54.7]: #339: a Code failure over Ok(gaps_found) opens the GapsFound gate at Code; approve runs the gap loop Code -> Plan; any other read keeps the stage-failure gate
+- [Phase 54.7]: #339: an approve over a fresh human_needed at any non-Validate verification gate (Code or Plan) moves to Validate instead of reopening there
+- [Phase 54.7]: #484: gate signoff is accepted only at an open Validate verification gate while a fresh GSD read returns human_needed; checks run before any write (stage, note, id, open gate, family before the GSD read, waiter, GSD status)
+- [Phase 54.7]: #484: route_answer refuses a stored SignOff on any non-verification family (SIGNOFF_OUTSIDE_VERIFICATION); a decision read failure at the pickup is an error, never a silent reject
+- [Phase 54.7]: #215: after a Code success the orphan check reads commits against the run's persisted base; an orphaned plan or any failed git/GSD read opens StageFailure at Code naming it; no plan commits moves to Validate with no GSD call
+- [Phase 54.7]: #484 (D-15): reject_route_by_kind has no kind-keyed arm; a reject with a note runs /gsd-quick at every verification gate, and the Quick arm still arms the stale re-verify mark at a human_needed Validate gate
+- [Phase 54.7]: #484 (D-15): signoff is listed by kind (human_needed, disagreement_over_human_needed) on the answer clause and the way-on sentence, and on no other kind
 
 ## Roadmap Evolution
 
@@ -1567,12 +1594,26 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P24 | 7min | 2 tasks | 1 files |
 | Phase 54.6 P25 | 15min | 3 tasks | 4 files |
 | Phase 54.6 P26 | 12min | 2 tasks | 2 files |
+| Phase 54.7 P01 | 16 min | 3 tasks | 3 files |
+| Phase 54.7 P02 | 14min | 3 tasks | 6 files |
+| Phase 54.7 P03 | 6min | 3 tasks | 8 files |
+| Phase 54.7 P04 | 20min | 2 tasks | 3 files |
+| Phase 54.7 P05 | 28min | 3 tasks | 1 files |
+| Phase 54.7 P06 | 28 min | 3 tasks | 10 files |
+| Phase 54.7 P07 | 22 min | 3 tasks | 10 files |
+| Phase 54.7 P08 | 25min | 3 tasks | 5 files |
+| Phase 54.7 P09 | 15min | 2 tasks | 2 files |
+| Phase 54.7 P10 | 16min | 2 tasks | 1 files |
+| Phase 54.7 P11 | 37min | 2 tasks | 6 files |
+| Phase 54.7 P13 | 36min | 3 tasks | 9 files |
+| Phase 54.7 P12 | 27min | 2 tasks | 3 files |
+| Phase 54.7 P14 | 52min | 3 tasks | 6 files |
 
 ## Session
 
-**Last session:** 2026-12-08T19:03:32.799Z
-**Stopped at:** Phase 54.7 context gathered
-**Resume file:** .planning/phases/54.7-unattended-dead-ends/54.7-CONTEXT.md
+**Last session:** 2026-12-09T20:21:33.243Z
+**Stopped at:** Phase 54.7 complete, ready to plan Phase 54.8
+**Resume file:** None
 
 ## Operator Next Steps
 

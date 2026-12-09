@@ -19,6 +19,7 @@ use crate::commands::phase_artifact_on_base;
 use crate::pipeline_gate::{abort, abort_recorded, run_gate};
 use crate::pipeline_launch::close_gate;
 use crate::pipeline_launch::commit;
+use crate::pipeline_outcomes::read_plan_progress;
 use crate::pipeline_outcomes::truncate_reason;
 use crate::pipeline_outcomes::{Answer, ApproveRoute, StatusLessStep};
 use devflow_core::gates::GateKind;
@@ -26,9 +27,10 @@ use devflow_core::git::git_command;
 use devflow_core::gsd_config::{self, GsdConfigError};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
+use devflow_core::plan_snapshot::PhasePlans;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::{agents, events, verify};
+use devflow_core::{agents, events};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1009,7 +1011,8 @@ pub(crate) fn print_fallback_notice_to(
 /// undetermined at Code (plans should exist by then, and their absence is an
 /// anomaly, not a pass).
 fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) -> ConditionState {
-    if verify::phase_plan_files(launch_root, state.phase).is_empty() {
+    let plans = PhasePlans::read(launch_root, state.phase);
+    if plans.is_empty() {
         let reason = "the phase has no plan files yet".to_string();
         return if state.stage == Stage::Plan {
             ConditionState::NotYetApplicable(format!("{reason} — re-evaluated at Code"))
@@ -1017,7 +1020,28 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
             ConditionState::Undetermined(format!("{reason}, but Code expects them"))
         };
     }
-    if verify::phase_has_human_only_checkpoint(launch_root, state.phase) {
+    if plans.human_only().next().is_none() {
+        return ConditionState::Holds;
+    }
+    // #432: only a human-only plan that is not executed blocks; one already
+    // executed (its checkpoint handled) does not. `executed`, not GSD's
+    // `incomplete_plans` alone: execute-phase reruns a plan whose SUMMARY is
+    // `status: blocked`, which `init.execute-phase` does not list (#506).
+    let progress = match read_plan_progress(launch_root, state.phase) {
+        Ok(progress) => progress,
+        Err(failure) => {
+            return ConditionState::Undetermined(format!(
+                "rule 6: a plan declares a human-only checkpoint and `gsd query \
+                 init.execute-phase {}` failed ({}), so whether it still runs is unknown",
+                state.phase,
+                failure.label()
+            ));
+        }
+    };
+    let still_to_run = plans
+        .human_only()
+        .any(|plan| !progress.is_executed(&plan.plan_file));
+    if still_to_run {
         return ConditionState::DoesNotHold(
             "a plan declares a `blocking-human` gate or a `human-action` checkpoint, which \
              no mode auto-approves (checkpoints.md rule 6)"
@@ -3362,8 +3386,13 @@ mod tests {
             phase,
             "---\nphase: probe\n---\n\n<task type=\"checkpoint:human-verify\" gate=\"blocking-human\">\n</task>\n",
         );
+        // GSD lists the plan as still to run, so the refusal is rule 6's
+        // DoesNotHold and not a failed plan read.
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[&plan_file_for_phase(phase)]));
 
         let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("DOES NOT HOLD"), "{err}");
         assert!(
             err.contains("no plan declares a human-only checkpoint"),
             "{err}"
@@ -3379,6 +3408,121 @@ mod tests {
             preflight_unattended_launch_check(dir.path(), &state).is_ok(),
             "the ordinary blocking gate — the ONLY change — is exactly what this \
              phase makes auto-approvable and must pass"
+        );
+    }
+
+    /// The plan file [`write_plan_for_phase`] writes for `phase`.
+    fn plan_file_for_phase(phase: PhaseId) -> String {
+        format!("{}-01-PLAN.md", phase.padded())
+    }
+
+    /// GSD's `init.execute-phase` reply for a found phase listing `incomplete`.
+    fn init_reply_listing(incomplete: &[&str]) -> String {
+        let listed = serde_json::to_string(incomplete).unwrap();
+        format!(
+            r#"{{"phase_found":true,"phase_dir":"p","plans":{listed},"summaries":[],"incomplete_plans":{listed},"incomplete_count":{}}}"#,
+            incomplete.len()
+        )
+    }
+
+    /// A phase whose fixture plan declares a `blocking-human` gate.
+    fn blocking_human_fixture(phase: PhaseId) -> (tempfile::TempDir, State) {
+        let (dir, state) = viable_unattended_fixture(phase);
+        write_plan_for_phase(
+            dir.path(),
+            phase,
+            "---\nphase: probe\n---\n\n<task type=\"checkpoint:human-verify\" gate=\"blocking-human\">\n</task>\n",
+        );
+        (dir, state)
+    }
+
+    /// #432: once GSD counts the human-only plan as executed (the operator
+    /// handled its checkpoint and it was summarized), a relaunch is not refused.
+    #[test]
+    fn a_summarized_blocking_human_plan_does_not_refuse_an_unattended_launch() {
+        let (dir, state) = blocking_human_fixture(PhaseId::new(89));
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[]));
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(
+            result.is_ok(),
+            "a human-only plan GSD counts as executed must not refuse: {result:?}"
+        );
+    }
+
+    /// Rule 6 follows what GSD's execute-phase dispatches: it reruns a plan
+    /// whose SUMMARY is `status: blocked` (phase-plan-index counts it as
+    /// incomplete, although `init.execute-phase` does not list it), so that
+    /// human-only plan still refuses an unattended launch (#506).
+    #[test]
+    fn a_blocking_human_plan_with_a_blocked_summary_still_refuses_an_unattended_launch() {
+        let phase = PhaseId::new(88);
+        let (dir, state) = blocking_human_fixture(phase);
+        let summary = format!("{}-01-SUMMARY.md", phase.padded());
+        std::fs::create_dir_all(dir.path().join("p")).unwrap();
+        std::fs::write(
+            dir.path().join("p").join(&summary),
+            "---\nstatus: blocked\n---\n",
+        )
+        .unwrap();
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(
+            &serde_json::json!({
+                "phase_found": true, "phase_dir": "p", "plans": [plan_file_for_phase(phase)],
+                "summaries": [summary], "incomplete_plans": [], "incomplete_count": 0
+            })
+            .to_string(),
+        );
+
+        let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("no mode auto-approves"), "{err}");
+        assert!(err.contains("rule 6"), "{err}");
+    }
+
+    /// #432 must-trip: the same plan still listed as incomplete refuses.
+    #[test]
+    fn an_unsummarized_blocking_human_plan_still_refuses() {
+        let phase = PhaseId::new(90);
+        let (dir, state) = blocking_human_fixture(phase);
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[&plan_file_for_phase(phase)]));
+
+        let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("no mode auto-approves"), "{err}");
+        assert!(err.contains("rule 6"), "{err}");
+    }
+
+    /// A plan read that fails (no launcher) or answers without the keys
+    /// (`{}`) over a human-only plan is undetermined, never a pass.
+    #[test]
+    fn a_failed_plan_read_over_a_blocking_human_plan_is_undetermined() {
+        let (dir, state) = blocking_human_fixture(PhaseId::new(91));
+        let no_stub = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase("{}");
+        let empty_reply = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+
+        for err in [&no_stub, &empty_reply] {
+            assert!(err.contains("COULD NOT BE DETERMINED"), "{err}");
+            assert!(err.contains("rule 6"), "{err}");
+            assert!(err.contains("init.execute-phase"), "{err}");
+        }
+    }
+
+    /// No human-only plan means no GSD plan read: the stub's `{}` reply would
+    /// fail any read that happened, so a pass proves none did.
+    #[test]
+    fn a_phase_without_human_only_plans_makes_no_gsd_plan_read() {
+        let (dir, state) = viable_unattended_fixture(PhaseId::new(92));
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase("{}");
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(
+            result.is_ok(),
+            "no human-only plan, so no plan read: {result:?}"
         );
     }
 

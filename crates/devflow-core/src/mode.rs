@@ -111,7 +111,10 @@ pub const MAX_PREFLIGHT_RETRIES: u32 = 3;
 /// hops of the same retry loop and do not reset it either; otherwise three
 /// gap rounds could never reach [`MAX_CONSECUTIVE_FAILURES`]. `gap_closure_pass`
 /// is the marker as the transition leaves it: the move from Validate to Plan
-/// sets it in the same write.
+/// sets it in the same write. A Code failure over `gaps_found` opens the gaps
+/// gate at Code, whose approve moves Code -> Plan into the same pass (#339,
+/// D-04), so that hop keeps the streak too: gap rounds that reach Validate
+/// still count toward the cap.
 ///
 /// # Changed in 4.0.0 — breaking
 ///
@@ -124,7 +127,9 @@ pub fn transition_resets_consecutive_failures(
 ) -> bool {
     match (from, to) {
         (Stage::Code, Stage::Validate) => false,
-        (Stage::Validate, Stage::Plan) | (Stage::Plan, Stage::Code) => !gap_closure_pass,
+        (Stage::Validate, Stage::Plan)
+        | (Stage::Code, Stage::Plan)
+        | (Stage::Plan, Stage::Code) => !gap_closure_pass,
         _ => true,
     }
 }
@@ -423,6 +428,21 @@ mod tests {
         assert!(
             transition_resets_consecutive_failures(Stage::Plan, Stage::Code, false),
             "control: outside a gap-closure pass Plan -> Code resets the streak"
+        );
+    }
+
+    /// #339 (D-04): the move a Code gaps gate's approve makes, Code -> Plan,
+    /// keeps the streak inside a gap-closure pass, as Validate -> Plan does.
+    /// Outside one it still resets.
+    #[test]
+    fn a_code_to_plan_move_in_a_gap_closure_pass_keeps_the_failure_count() {
+        assert!(
+            !transition_resets_consecutive_failures(Stage::Code, Stage::Plan, true),
+            "Code -> Plan inside a gap-closure pass keeps the streak"
+        );
+        assert!(
+            transition_resets_consecutive_failures(Stage::Code, Stage::Plan, false),
+            "control: outside a gap-closure pass Code -> Plan resets the streak"
         );
     }
 

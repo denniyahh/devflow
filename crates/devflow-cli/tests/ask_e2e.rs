@@ -686,8 +686,13 @@ fn answer_both_in_turn(fixture: &AskFixture, first: &str, replies: [(&AskClient,
     assert_ne!(second, first, "a reused gate id");
     // The queued question opens as soon as the first closes, so the answering
     // call's follow stops at it (exit 0) and never reports the one it answered.
-    let line = common::the_one_stdout_line(&answered);
-    assert_eq!(answered.status.code(), Some(0), "{line}");
+    let whole = common::the_one_stdout_line(&answered);
+    assert!(
+        whole.contains(&format!("taken at the code gate {first}; ")),
+        "the line confirms the answer to the first question: {whole}"
+    );
+    let line = common::the_stop_clause(&whole, "1");
+    assert_eq!(answered.status.code(), Some(0), "{whole}");
     assert!(
         line.starts_with(&format!(
             "phase 1: waiting at its code question gate {second} "

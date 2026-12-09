@@ -573,6 +573,18 @@ impl GsdStub {
         .expect("rewrite a scripted GSD reply");
     }
 
+    /// Script the stub's out-of-band `query init.execute-phase` reply. A reply
+    /// for a found phase carries `"phase_found":true` and a non-empty
+    /// `phase_dir`; unscripted, the stub answers a found phase with an empty
+    /// incomplete set.
+    pub(crate) fn script_init_execute_phase(&self, json: &str) {
+        std::fs::write(
+            self.dir.path().join("logs/gsd-init-execute-phase"),
+            format!("{json}\n"),
+        )
+        .expect("script the GSD init.execute-phase reply");
+    }
+
     /// The calls the stub logged, as `(working directory, argv)`.
     pub(crate) fn calls(&self) -> Vec<(PathBuf, String)> {
         devflow_core::test_support::gsd_run_calls(&self.dir.path().join("logs"))
@@ -810,5 +822,20 @@ mod tests {
             path_before,
             "the parent's PATH must be byte-identical across the child run"
         );
+    }
+
+    #[test]
+    fn a_scripted_init_execute_phase_reply_reaches_gsd_s_plan_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let stub = GsdStub::answering(root.path(), &[]);
+        stub.script_init_execute_phase(
+            r#"{"phase_found":true,"phase_dir":"p","plans":["07-02-PLAN.md"],"summaries":[],"incomplete_plans":["07-02-PLAN.md"]}"#,
+        );
+
+        let progress =
+            devflow_core::plan_snapshot::read_progress(&stub.home(), root.path(), PhaseId::new(7))
+                .unwrap();
+
+        assert!(progress.is_incomplete("07-02-PLAN.md"));
     }
 }

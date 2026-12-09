@@ -308,8 +308,13 @@ pub(crate) fn enter_stage(state: &mut State, from: Stage, to: Stage) {
     state.stage = to;
     // GATE-03 / D-09: the move from Validate to Plan is the gap-closure
     // route, the only way out of Validate through here, so it starts a
-    // gap-closure pass. Nothing in this function clears the marker.
-    if (from, to) == (Stage::Validate, Stage::Plan) {
+    // gap-closure pass. #339 (D-04): the move from Code to Plan is the same
+    // route taken from a Code gaps gate, and only that route makes it.
+    // Nothing in this function clears the marker.
+    if matches!(
+        (from, to),
+        (Stage::Validate, Stage::Plan) | (Stage::Code, Stage::Plan)
+    ) {
         state.gap_closure_pass = true;
     }
     if mode::transition_resets_consecutive_failures(from, to, state.gap_closure_pass) {
@@ -1330,6 +1335,21 @@ fn open_and_await(
                     event_context = refused_answer_context(&refusal, question_event);
                     continue;
                 }
+                // #484: the answer's decision (a sign-off) is read before the
+                // answer is claimed or an abort recorded, so a read failure
+                // consumes nothing and leaves the gate pending, never a silent reject.
+                let decision =
+                    match Gates::read_gate_decision(project_root, state.phase, stage, gate_id) {
+                        Ok(decision) => decision,
+                        Err(error) => {
+                            registration.finish();
+                            return Err(CliError::Message(format!(
+                                "phase {}: the decision of the answer to {stage} gate {gate_id} \
+                                 could not be read, so nothing was consumed: {error}",
+                                state.phase
+                            )));
+                        }
+                    };
                 // 54.3 M2, R2-M4: an abort is recorded before its answer is claimed; one
                 // that cannot be recorded consumes nothing, as the R-08 branch below.
                 if let GateAction::Abort(reason) =
@@ -1399,6 +1419,7 @@ fn open_and_await(
                     state,
                     &gate_file,
                     &response,
+                    decision,
                 );
                 let mut resolved = serde_json::json!({
                     "stage": stage.to_string(),
@@ -1985,6 +2006,41 @@ mod tests {
         let on_disk = workflow::load_state(root, phase).unwrap();
         assert!(on_disk.gate_pending, "the state still waits at the gate");
         assert_eq!(on_disk.stage, Stage::Code);
+    }
+
+    /// #484: an answer whose decision this build cannot read (a value from a
+    /// newer build) consumes nothing: the answer stays unclaimed in its slot
+    /// and the state still waits at the gate.
+    #[test]
+    fn an_answer_whose_decision_cannot_be_read_consumes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5443);
+        let mut state = saved_launch(root, phase, "00000000000000f4");
+        preanswer_gate(root, phase, Stage::Code, &abort_answer("placeholder"));
+        std::fs::write(
+            Gates::preanswer_path(root, phase, Stage::Code),
+            r#"{"approved":false,"abort":false,"note":"n","responded_by":"test","decision":"from_a_newer_build"}"#,
+        )
+        .unwrap();
+
+        let err = run_gate(root, &mut state, Stage::Code, GateKind::StageFailure, "c")
+            .expect_err("an answer whose decision cannot be read is not routed");
+
+        let text = err.to_string();
+        assert!(text.contains("could not be read"), "{text}");
+        let gate_id = read_gate_file(root, phase, Stage::Code)
+            .expect("the gate is still open")
+            .gate_id;
+        let gate_id = devflow_core::gates::GateId::parse(&gate_id).unwrap();
+        assert!(
+            !Gates::claim_path(root, phase, Stage::Code, &gate_id).exists(),
+            "the answer was not claimed"
+        );
+        assert!(
+            workflow::load_state(root, phase).unwrap().gate_pending,
+            "the state still waits at the gate"
+        );
     }
 
     /// 54.3 M2: an abort outside a gate (the infra and preflight ceilings, an abort
