@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Completed 54.7-05-PLAN.md
-last_updated: "2026-12-09T03:44:02.191Z"
+stopped_at: Completed 54.7-06-PLAN.md
+last_updated: "2026-12-09T04:14:48.716Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: 411802eeb9d8a845d8ab164b5abb13922a50ad70
+state_head: 87e2328488821425fb5437b511910e943c70dac4
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 213
+  completed_plans: 214
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 6 of 14
+Plan: 7 of 14
 Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
@@ -1261,6 +1261,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: 54.7-04: GSD_RUNTIME_FILES keeps all three paths; installed GSD 1.24.0 still writes the dispatch sentinel
 - [Phase 54.7]: #378 trial verdicts: codex progressive and hangs on a never-returning tool call; pi final-only and self-bounded (exited 0 at 31 s)
 - [Phase 54.7]: Longest silence is counted from launch, not first byte, because pi writes nothing before exit
+- [Phase 54.7]: 54.7-06: gate verbs' one line is built only in verb_line.rs; post-write pickup counts a live waiter, a claim file or a gate_resolved naming the gate as taken
 
 ## Roadmap Evolution
 
@@ -1583,11 +1584,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P03 | 6min | 3 tasks | 8 files |
 | Phase 54.7 P04 | 20min | 2 tasks | 3 files |
 | Phase 54.7 P05 | 28min | 3 tasks | 1 files |
+| Phase 54.7 P06 | 28 min | 3 tasks | 10 files |
 
 ## Session
 
-**Last session:** 2026-12-09T03:43:57.774Z
-**Stopped at:** Completed 54.7-05-PLAN.md
+**Last session:** 2026-12-09T04:14:44.145Z
+**Stopped at:** Completed 54.7-06-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
