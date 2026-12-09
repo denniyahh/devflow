@@ -47,6 +47,8 @@ mod wait_for;
 
 mod verb_line;
 
+mod code_gaps;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",

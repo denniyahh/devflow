@@ -2024,7 +2024,7 @@ pub(crate) fn handle_validate_outcome(
 /// its event carries, and act on its answer through [`dispatch_answer`].
 /// `ceiling_gate` is the caller's one read of whether the gate opened at the
 /// per-phase ceiling (F-6).
-fn open_verification_gate(
+pub(crate) fn open_verification_gate(
     project_root: &Path,
     state: &mut State,
     at: (Stage, GateLabel),
