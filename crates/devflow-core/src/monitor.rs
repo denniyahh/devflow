@@ -58,17 +58,45 @@ pub enum MonitorError {
     NotReady(String),
 }
 
-/// The single-window idle-timeout default in seconds for an agent without
-/// budget classes, used when its variable is unset or unparseable
+/// Antigravity's single-window idle-timeout default in seconds, used when
+/// `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` is unset or unparseable
 /// ([`idle_timeout_setting_for`]). Claude has classes and its own default,
-/// [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
+/// [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`]; every other agent gets
+/// [`CAPTURE_IDLE_TIMEOUT_SECS`].
 ///
 /// Antigravity is silent for the whole of a tool call (201s for a 200s shell
 /// command, antigravity-cli 1.5.16) and opens no task the monitor can read, so
-/// its one window must cover the longest tool call it makes (D-01). Codex and
-/// pi keep the value they had (#378). The floor is unchanged: a configured
-/// value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
+/// its one window must cover the longest tool call it makes (D-01). The floor
+/// is unchanged: a configured value may still be as low as
+/// [`IDLE_TIMEOUT_FLOOR_SECS`].
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
+
+/// The fixed idle window in seconds for every agent with no idle-timeout
+/// variable of its own (Codex, pi, OpenCode, Hermes): they never read Claude's
+/// or Antigravity's variable, and no variable sets this one (#378).
+///
+/// The capture file carries no item vocabulary DevFlow parses, so its class is
+/// the single window, as Antigravity's is; and any silence on it may be a tool
+/// call whose length nothing declares, which the stream shape budgets at its
+/// extended budget, 1800 s. Its sources: the largest declared Bash timeout
+/// measured in real stages is 1550 s, 1610 s with its margin (the
+/// `EXTENDED_BUDGET` doc, `monitor/idle_budget.rs`), and this repo's longest
+/// documented command, the cold container check, takes 2-9 minutes
+/// (CLAUDE.md). So this is the extended budget, defined from it so the two
+/// cannot drift, not Antigravity's 900 s, which 1610 s exceeds.
+///
+/// Which agents get a window on the capture shape (54.7-378-TRIAL.md):
+/// - Codex: those `pipeline_launch::capture_idle_enabled` lists. Its output
+///   verdict is `progressive` (an event at each tool call's start and end) and
+///   its hang verdict `hangs`; its longest in-tool silence, 200 s, is under the
+///   window. A tool call silent past 1800 s is ended.
+/// - pi: no window. Output verdict `final-only` (it writes only at exit, so
+///   capture growth would kill its healthy long runs), hang verdict
+///   `self-bounded`: it ended a never-returning tool call on its own, 31 s
+///   after launch. This covers a hung tool call only, not a hung model turn.
+/// - OpenCode and Hermes: no window; out of scope for #378, tracked in #492
+///   (operator, 2026-12-08).
+pub const CAPTURE_IDLE_TIMEOUT_SECS: u64 = idle_budget::EXTENDED_BUDGET.as_secs();
 
 /// Claude's short budget in seconds when `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` is
 /// unset or unparseable: the budget for a silence while nothing longer is
@@ -275,7 +303,9 @@ pub fn parse_idle_timeout_secs(raw: Option<String>) -> IdleTimeoutSetting {
 ///   while nothing longer is running. The other classes are fixed (#362, D-09).
 ///   Unset or unparseable, it gets [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
 /// - Antigravity's variable sets its one window (D-01). Unset or unparseable,
-///   it gets [`DEFAULT_IDLE_TIMEOUT_SECS`], as does every other agent.
+///   it gets [`DEFAULT_IDLE_TIMEOUT_SECS`].
+/// - Every other agent reads no variable and gets
+///   [`CAPTURE_IDLE_TIMEOUT_SECS`] (#378).
 ///
 /// Both literals are spelled out here so `doc_check` keeps every variable
 /// visible to the operator-doc parity gate (same rule as the single-variable
@@ -297,8 +327,9 @@ fn idle_timeout_setting_from(
     antigravity_raw: Option<String>,
 ) -> IdleTimeoutSetting {
     let raw = match agent {
+        AgentKind::Claude => claude_raw,
         AgentKind::Antigravity => antigravity_raw,
-        _ => claude_raw,
+        _ => None,
     };
     let mut setting = parse_idle_timeout_secs(raw);
     let unchosen = matches!(
@@ -308,7 +339,8 @@ fn idle_timeout_setting_from(
     if unchosen {
         let default = match agent {
             AgentKind::Claude => DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS,
-            _ => DEFAULT_IDLE_TIMEOUT_SECS,
+            AgentKind::Antigravity => DEFAULT_IDLE_TIMEOUT_SECS,
+            _ => CAPTURE_IDLE_TIMEOUT_SECS,
         };
         setting.timeout = Duration::from_secs(default);
     }
