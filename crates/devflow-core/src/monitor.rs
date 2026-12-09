@@ -1390,7 +1390,9 @@ const PGID_SETTLE_WAIT: Duration = Duration::from_millis(100);
 ///    (first turn, capture tee, close rule, idle timeout and its question hold), which also ends when the
 ///    agent process exits, even while a process it started still holds its stdout
 ///    (WR-03). An idle-timeout group kill is a natural outcome, `Completed(128 + n)`
-///    with the idle-timeout verdict file, never a stop.
+///    with the idle-timeout verdict file, never a stop. The capture-idle shape
+///    instead watches the capture files' growth on this thread until the agent
+///    exits or its window ends (#378), deciding before the agent is reaped.
 /// 4. Wait for the agent under `token`, then write the exit file: the agent's code
 ///    for [`AgentOutcome::Completed`], `143` for [`AgentOutcome::Stopped`]. For the
 ///    stream shape the stream threads are then waited for at most
@@ -1458,13 +1460,51 @@ pub fn run_stage(
         _ => None,
     };
 
-    let outcome = match crate::stop::wait_owned_agent(token, pid, &mut child) {
-        Ok(outcome) => outcome,
+    // The capture-idle shape (#378): the watcher runs on this thread and
+    // returns before `wait_owned_agent` reaps, so the unreaped leader keeps
+    // its process group while any signal can be sent, and an exit seen after
+    // a kill decision wins. The exit watch mirrors the stream shape's (WR-03).
+    let capture_exit_watch = match &spec.io {
+        StageIo::CaptureIdle { idle_timeout } => {
+            let (exit_tx, exit_rx) = mpsc::channel();
+            let exit_watch = std::thread::spawn(move || {
+                if let Err(err) = crate::stop::wait_for_exit_without_reaping(pid) {
+                    debug!("exit watch on agent {pid} ended with {err}; treating it as exited");
+                }
+                let _ = exit_tx.send(());
+            });
+            let stderr_file = crate::agent_result::stderr_path(&spec.project_root, spec.phase);
+            capture_idle::watch_until_exit(
+                [&stdout_file, &stderr_file],
+                *idle_timeout,
+                QuestionHold::for_spec(&spec),
+                &exit_rx,
+                || {},
+                |kill| {
+                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                },
+            );
+            Some(exit_watch)
+        }
+        _ => None,
+    };
+
+    let waited = crate::stop::wait_owned_agent(token, pid, &mut child);
+    let waited = match waited {
+        Ok(outcome) => Ok(outcome),
         Err(err) => {
             token.abandon(|| abandon_agent(&mut child));
-            return Err(err.into());
+            Err(err)
         }
     };
+    // The agent is reaped (or abandoned and reaped) here, so the exit watch
+    // has returned or returns at once with ECHILD.
+    if let Some(exit_watch) = capture_exit_watch
+        && exit_watch.join().is_err()
+    {
+        warn!("the capture exit watch for agent {pid} panicked");
+    }
+    let outcome = waited?;
     let code = match outcome {
         AgentOutcome::Completed(code) => code,
         AgentOutcome::Stopped => crate::stop::STOPPED_EXIT_CODE,
@@ -1621,8 +1661,9 @@ fn abandon_agent(child: &mut std::process::Child) {
 /// positive, and destroying real work on a false positive is unrecoverable —
 /// this repo treats irreversible operations as needing review, not tests.
 ///
-/// Scoped to the stream shape alone: the capture shape keeps today's behaviour, and
-/// Codex/OpenCode/Pi keep theirs. The 120-second floor was measured against
+/// Called by both the stream shape and the capture-idle shape, the latter for the
+/// agents `pipeline_launch::capture_idle_enabled` lists (#378); the plain capture
+/// shape has no idle timer. The 120-second floor was measured against
 /// Claude's stream cadence (a fixed 30.00s `tool_progress` keepalive). The
 /// per-agent resolution is explicit, not inherited (round-3 D-08):
 /// [`idle_timeout_setting_for`] reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` for
