@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Completed 54.7-08-PLAN.md
-last_updated: "2026-12-09T05:08:14.132Z"
+stopped_at: Completed 54.7-09-PLAN.md
+last_updated: "2026-12-09T05:31:55.362Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: 1e9b35453e07d881d2e48890a593bd44a386abe3
+state_head: 2514ffa29baa15136ee80a4e2c447a5791055677
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 216
+  completed_plans: 217
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 9 of 14
+Plan: 10 of 14
 Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
@@ -1267,6 +1267,7 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: #378: only Codex (trial verdict progressive) gets the capture idle window; pi (final-only, self-bounded) keeps plain capture with its workload B evidence recorded
 - [Phase 54.7]: Capture window is CAPTURE_IDLE_TIMEOUT_SECS = EXTENDED_BUDGET (1800 s), fixed, no new variable; Codex, pi, OpenCode and Hermes no longer read Claude's variable
 - [Phase 54.7]: An open question never shortens a single window: judge_wake kills a held silence at max(bound, window); Antigravity arithmetic unchanged
+- [Phase 54.7]: #432: rule 6 refuses only a human-only plan GSD lists in incomplete_plans; a failed plan read is Undetermined (refuses)
 
 ## Roadmap Evolution
 
@@ -1592,11 +1593,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P06 | 28 min | 3 tasks | 10 files |
 | Phase 54.7 P07 | 22 min | 3 tasks | 10 files |
 | Phase 54.7 P08 | 25min | 3 tasks | 5 files |
+| Phase 54.7 P09 | 15min | 2 tasks | 2 files |
 
 ## Session
 
-**Last session:** 2026-12-09T05:08:09.603Z
-**Stopped at:** Completed 54.7-08-PLAN.md
+**Last session:** 2026-12-09T05:31:50.759Z
+**Stopped at:** Completed 54.7-09-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
