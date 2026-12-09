@@ -4,7 +4,8 @@
 # done, and stops with a message wherever judgment is needed.
 #
 # Usage:
-#   scripts/close-phase.sh pr <N>       cut, push, open the PR, wait for checks,
+#   scripts/close-phase.sh pr <N>       cut, require a recorded external review,
+#                                       push, open the PR, wait for checks,
 #                                       print any Graphify review (optional) and the merge command
 #   scripts/close-phase.sh finish <N>   after the operator merged the PR: merge the
 #                                       phase back, sync develop, push, reinstall devflow
@@ -212,6 +213,19 @@ push_branch() {
     [ "$rc" -eq 0 ] || die "pushing $2 exited $rc; log: $STATE_DIR/$3; record it in .planning/user/CI-FAILURES.md"
 }
 
+# The org merge-guard refuses a PR in which no commit carries a recorded external
+# review, so refuse before pushing one rather than after its checks have run.
+require_review_note() {
+    local commit
+    for commit in $(git rev-list "refs/remotes/$REMOTE/$BASE_BRANCH..$PR_BRANCH"); do
+        if git notes --ref=external-review show "$commit" >/dev/null 2>&1; then
+            say "External review: recorded on $commit"
+            return
+        fi
+    done
+    die "no commit in $REMOTE/$BASE_BRANCH..$PR_BRANCH carries an external-review note, so merge-guard would refuse the PR; review $PR_BRANCH, then run record-external-review <commit> --lanes <lanes> --report <path> and re-run"
+}
+
 push_pr_branch() {
     local path="$REPO_ROOT/$PUSH_WORKTREE_REL"
     if [ "$(branch_tip "$PR_BRANCH")" = "$(remote_tip "$PR_BRANCH")" ]; then
@@ -306,6 +320,7 @@ run_pr() {
     local source
     preflight_pr
     cut_step
+    require_review_note
     push_pr_branch
     ensure_pr
     wait_for_required_checks

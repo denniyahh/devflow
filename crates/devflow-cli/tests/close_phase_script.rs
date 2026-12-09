@@ -243,6 +243,17 @@ impl Fixture {
             &worktree,
             &["commit", "-q", "-m", "feat(7.1-01): phase work"],
         );
+        self.git_in(
+            &worktree,
+            &[
+                "notes",
+                "--ref=external-review",
+                "add",
+                "-m",
+                "lanes: codex",
+                "HEAD",
+            ],
+        );
     }
 
     fn build_fakes(&self) {
@@ -525,6 +536,38 @@ fn pr_fails_when_a_required_check_is_failing() {
     let fixture = Fixture::new("passed");
     fixture.ctl("gh-checks", "ci\tfail");
     assert_refused(&fixture.run("pr"), "required checks not passing");
+}
+
+#[test]
+fn pr_refuses_before_push_when_no_commit_carries_a_review_note() {
+    let fixture = Fixture::new("passed");
+    fixture.git(&["notes", "--ref=external-review", "remove", PHASE_BRANCH]);
+    let out = fixture.run("pr");
+    assert_refused(&out, "carries an external-review note");
+    assert_refused(&out, "record-external-review");
+    assert!(
+        fixture.ctl_log("push-count").is_empty(),
+        "nothing may be pushed: {}",
+        describe(&out)
+    );
+    assert!(!fixture.ctl_log("gh.log").contains("pr create"));
+}
+
+#[test]
+fn pr_pushes_when_a_commit_in_the_cut_carries_a_review_note() {
+    let fixture = Fixture::new("passed");
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("External review: recorded on"),
+        "{}",
+        describe(&out)
+    );
+    assert!(
+        !fixture.ctl_log("push-count").is_empty(),
+        "{}",
+        describe(&out)
+    );
 }
 
 #[test]
