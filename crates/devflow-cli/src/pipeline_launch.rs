@@ -9572,6 +9572,183 @@ mod tests {
         .unwrap();
     }
 
+    // ---- #215: the orphan check after a Code success (D-10) ----
+
+    const ORPHAN_PHASE: PhaseId = PhaseId::new(5490);
+    const ORPHAN_PLAN: &str = "5490-01-PLAN.md";
+    const ORPHAN_BRANCH: &str = "feature/phase-5490";
+
+    /// GSD's `init.execute-phase` reply for [`ORPHAN_PHASE`] listing
+    /// `incomplete` as its incomplete plans.
+    fn orphan_init_reply(incomplete: &[&str]) -> String {
+        serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/5490-fixture",
+            "incomplete_plans": incomplete,
+        })
+        .to_string()
+    }
+
+    /// A repo with [`ORPHAN_PLAN`] on disk and one commit with `subject` on
+    /// [`ORPHAN_BRANCH`]. With `trunk`, `develop` is renamed to it first, so no
+    /// `develop` exists.
+    fn orphan_repo(trunk: Option<&str>, subject: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        if let Some(trunk) = trunk {
+            let renamed = devflow_core::test_support::git_command(root)
+                .args(["branch", "-m", "develop", trunk])
+                .status()
+                .unwrap();
+            assert!(renamed.success(), "rename develop to {trunk}");
+        }
+        crate::test_support::commit_on_feature_branch(root, ORPHAN_PHASE, subject);
+        std::fs::write(
+            crate::test_support::phase_dir_fixture(root, ORPHAN_PHASE).join(ORPHAN_PLAN),
+            "plan\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    /// What a Code success left after [`advance_code_success`] ran its advance.
+    struct CodeSuccessAdvance {
+        dir: tempfile::TempDir,
+        result: Result<Option<StageLaunch>, CliError>,
+    }
+
+    impl CodeSuccessAdvance {
+        /// The `gate_fired` events at Code.
+        fn gates_at_code(&self) -> Vec<serde_json::Value> {
+            events_of_kind(self.dir.path(), "gate_fired")
+                .into_iter()
+                .filter(|event| event["stage"] == Stage::Code.to_string())
+                .collect()
+        }
+
+        /// Whether the run moved to Validate: `--until code` halts that move
+        /// at its boundary, recording Validate as the halt's target.
+        fn moved_to_validate(&self) -> bool {
+            workflow::load_state(self.dir.path(), ORPHAN_PHASE)
+                .is_ok_and(|state| state.until_halt_target == Some(Stage::Validate))
+        }
+
+        /// The one gate at Code: asserts it is a stage-failure gate and
+        /// returns its context.
+        fn stage_failure_context(&self) -> String {
+            let gates = self.gates_at_code();
+            assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+            assert_eq!(gates[0]["gate_kind"], "stage_failure", "{gates:?}");
+            gates[0]["context"]
+                .as_str()
+                .expect("the gate's context")
+                .to_owned()
+        }
+    }
+
+    /// Advance a Code success in `dir` (an [`orphan_repo`]) with
+    /// `base_branch` persisted and GSD's `init.execute-phase` answering
+    /// `init_reply`. An abort is pre-answered at Code, so a gate there ends the
+    /// run instead of waiting, and `--until code` stops a move to Validate.
+    fn advance_code_success(
+        dir: tempfile::TempDir,
+        base_branch: Option<&str>,
+        init_reply: &str,
+    ) -> CodeSuccessAdvance {
+        let root = dir.path();
+        write_success_capture(root, ORPHAN_PHASE);
+        let gsd = crate::test_support::GsdStub::answering(root, &[]);
+        gsd.script_init_execute_phase(init_reply);
+        let mut state = State::new(
+            ORPHAN_PHASE,
+            AgentKind::Claude,
+            Mode::Auto,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.stop_until = Some(Stage::Code);
+        state.base_branch = base_branch.map(str::to_owned);
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(
+            root,
+            ORPHAN_PHASE,
+            Stage::Code,
+            &abort_response("test cleanup"),
+        );
+
+        let result = advance_with(root, ORPHAN_PHASE, Some(Stage::Code));
+        CodeSuccessAdvance { dir, result }
+    }
+
+    /// #215: a Code success over a plan with executor commits that GSD still
+    /// lists as incomplete opens the stage-failure gate naming the plan and
+    /// the branch carrying its commits, instead of moving to Validate.
+    #[test]
+    fn a_code_success_with_an_orphaned_plan_opens_a_stage_failure_gate() {
+        const NAME: &str = "pipeline_launch::tests::a_code_success_with_an_orphaned_plan_opens_a_stage_failure_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(
+            orphan_repo(None, "feat(5490-01): x"),
+            None,
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains(ORPHAN_PLAN),
+            "the plan is named: {context}"
+        );
+        assert!(
+            context.contains(ORPHAN_BRANCH),
+            "the branch is named: {context}"
+        );
+        assert!(!run.moved_to_validate(), "the orphan moved to Validate");
+        assert!(run.result.is_ok(), "{:?}", run.result.err());
+    }
+
+    /// #215 control: the same commit with every plan summarized (GSD lists no
+    /// incomplete plan) moves to Validate with no gate.
+    #[test]
+    fn a_code_success_whose_plans_are_summarized_moves_to_validate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_code_success_whose_plans_are_summarized_moves_to_validate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(
+            orphan_repo(None, "feat(5490-01): x"),
+            None,
+            &orphan_init_reply(&[]),
+        );
+
+        assert!(run.gates_at_code().is_empty(), "{:?}", run.gates_at_code());
+        assert!(run.moved_to_validate(), "the run did not move to Validate");
+        assert!(run.result.is_ok(), "{:?}", run.result.err());
+    }
+
+    /// #215 (CR-02): the orphan check reads commits against the run's persisted
+    /// base, not ambient configuration. A run on base `trunk` in a repo with no
+    /// `develop` names its orphaned plan, and its git read does not fail.
+    #[test]
+    fn the_orphan_check_reads_commits_against_the_runs_persisted_base() {
+        const NAME: &str = "pipeline_launch::tests::the_orphan_check_reads_commits_against_the_runs_persisted_base";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(
+            orphan_repo(Some("trunk"), "feat(5490-01): x"),
+            Some("trunk"),
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains(ORPHAN_PLAN),
+            "the plan is named: {context}"
+        );
+        assert!(
+            !context.contains("commit refs"),
+            "the git read failed against the persisted base: {context}"
+        );
+    }
+
     /// 999.138 residual (A6): `advance_with` refuses a stopped state with an
     /// `advance_failed {reason: "stopped"}` event and an error naming
     /// `devflow resume`. Control: the same state with `stopped: false`

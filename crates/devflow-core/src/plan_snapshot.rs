@@ -158,6 +158,13 @@ impl PhasePlans {
             .filter(|plan| plan.orphaned() == Some(true))
             .collect()
     }
+
+    /// One line naming each orphaned plan and the refs carrying its commits
+    /// (#215), or `None` when no plan is orphaned.
+    #[must_use]
+    pub fn orphan_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Map each of `plan_files` to the refs carrying its executor commits.
@@ -637,6 +644,58 @@ mod tests {
         };
         assert!(snapshot.plans.iter().all(|p| p.orphaned().is_none()));
         assert!(snapshot.orphaned().is_empty());
+    }
+
+    fn orphaned_plans(count: usize) -> PhasePlans {
+        PhasePlans {
+            plans: (1..=count)
+                .map(|number| PlanState {
+                    plan_file: format!("92-{number:02}-PLAN.md"),
+                    commit_refs: Some(vec![format!("worktree-agent-{number:02}")]),
+                    ..plan(None, Some(false))
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_orphan_reason_names_each_orphaned_plan_and_its_branches() {
+        let two = orphaned_plans(2)
+            .orphan_reason()
+            .expect("two orphaned plans");
+        for name in [
+            "92-01-PLAN.md",
+            "92-02-PLAN.md",
+            "worktree-agent-01",
+            "worktree-agent-02",
+        ] {
+            assert!(two.contains(name), "{name} is not named: {two}");
+        }
+        assert!(!two.contains('\n'), "the reason is one line: {two:?}");
+
+        let fifteen = orphaned_plans(15)
+            .orphan_reason()
+            .expect("fifteen orphaned plans");
+        assert!(fifteen.contains("92-10-PLAN.md"), "{fifteen}");
+        assert!(
+            !fifteen.contains("92-11-PLAN.md"),
+            "an eleventh plan is named: {fifteen}"
+        );
+        assert!(fifteen.contains("and 5 more"), "{fifteen}");
+
+        let mut hostile = orphaned_plans(1);
+        hostile.plans[0].commit_refs = Some(vec!["evil\nbranch\u{1b}[31m".to_owned()]);
+        let reason = hostile.orphan_reason().expect("one orphaned plan");
+        assert!(
+            reason.contains("evilbranch[31m"),
+            "the branch is named without its control characters: {reason:?}"
+        );
+        assert!(!reason.chars().any(char::is_control), "{reason:?}");
+
+        let mut none = orphaned_plans(2);
+        none.plans[0].executed = Some(true);
+        none.plans[1].commit_refs = Some(Vec::new());
+        assert_eq!(none.orphan_reason(), None, "no plan is orphaned");
     }
 
     #[test]
