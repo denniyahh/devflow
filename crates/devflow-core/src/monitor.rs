@@ -4606,6 +4606,43 @@ exit 0
         );
     }
 
+    /// #378: an agent with no variable of its own never reads Claude's and
+    /// gets the capture shape's fixed 1800 s window; Claude and Antigravity
+    /// still read their own.
+    #[test]
+    fn an_agent_without_its_own_variable_ignores_claudes() {
+        let timeout = |agent, claude_raw: Option<&str>, antigravity_raw: Option<&str>| {
+            idle_timeout_setting_from(
+                agent,
+                claude_raw.map(str::to_owned),
+                antigravity_raw.map(str::to_owned),
+            )
+            .timeout
+        };
+        for agent in [
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::OpenCode,
+            AgentKind::Hermes,
+        ] {
+            assert_eq!(
+                timeout(agent, Some("120"), None),
+                Duration::from_secs(1800),
+                "{agent:?} read Claude's idle-timeout variable"
+            );
+        }
+        assert_eq!(
+            timeout(AgentKind::Claude, Some("120"), None),
+            Duration::from_secs(120),
+            "Claude stopped reading its own variable"
+        );
+        assert_eq!(
+            timeout(AgentKind::Antigravity, None, Some("300")),
+            Duration::from_secs(300),
+            "Antigravity stopped reading its own variable"
+        );
+    }
+
     /// The public resolver reads each agent's own variable: run in a child
     /// whose environment gives the two variables different values, so a swap
     /// of the two literals or of the per-agent dispatch fails.
