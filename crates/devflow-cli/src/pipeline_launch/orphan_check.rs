@@ -7,7 +7,9 @@
 use super::StageLaunch;
 use crate::CliError;
 use crate::pipeline_gate::transition;
-use crate::pipeline_outcomes::{evidence_root, handle_stage_failure, read_plan_progress};
+use crate::pipeline_outcomes::{
+    evidence_root, handle_stage_failure, read_plan_progress, truncate_reason,
+};
 use devflow_core::plan_snapshot::{self, PhasePlans};
 use devflow_core::stage::Stage;
 use devflow_core::state::State;
@@ -16,7 +18,8 @@ use std::path::Path;
 /// Move a successful Code stage to Validate unless a plan is orphaned; an
 /// orphaned plan opens the stage-failure gate at Code naming it and the refs
 /// carrying its commits. Commits are read against the run's persisted base
-/// (CR-02), and GSD is asked only when a plan has commits.
+/// (CR-02), and GSD is asked only when a plan has commits. A failed read
+/// opens the same gate naming the read, never "nothing orphaned".
 pub(super) fn after_code_success(
     project_root: &Path,
     state: &mut State,
@@ -31,17 +34,35 @@ pub(super) fn after_code_success(
         .iter()
         .map(|plan| plan.plan_file.clone())
         .collect();
-    let refs = plan_snapshot::read_commit_refs(&root, &base, &plan_files)
-        .map_err(|error| CliError::Message(format!("git commit refs against {base}: {error}")))?;
+    let refs = match plan_snapshot::read_commit_refs(&root, &base, &plan_files) {
+        Ok(refs) => refs,
+        Err(error) => {
+            let first_line = error.lines().next().unwrap_or_default();
+            let reason = format!(
+                "the orphan check could not read `git commit refs against {base}`: {first_line}"
+            );
+            return handle_stage_failure(
+                project_root,
+                state,
+                Stage::Code,
+                Some(truncate_reason(&reason)),
+            );
+        }
+    };
     if refs.is_empty() {
         return transition(project_root, state, Stage::Validate);
     }
-    let progress = read_plan_progress(&root, phase).map_err(|failure| {
-        CliError::Message(format!(
-            "gsd query init.execute-phase {phase} failed ({})",
-            failure.label()
-        ))
-    })?;
+    let progress = match read_plan_progress(&root, phase) {
+        Ok(progress) => progress,
+        Err(failure) => {
+            let reason = format!(
+                "the orphan check could not read which plans remain: \
+                 `gsd query init.execute-phase {phase}` failed ({})",
+                failure.label()
+            );
+            return handle_stage_failure(project_root, state, Stage::Code, Some(reason));
+        }
+    };
     match snapshot
         .with_progress(&progress)
         .with_commit_refs(&refs)
