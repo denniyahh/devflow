@@ -709,6 +709,9 @@ and SUPV-03/04/05 moved to Validated (their footers had claimed it without writi
 `/gsd-new-milestone` v4.0.*
 
 ---
+*Last updated: 2026-12-09 after Phase 54.7 (Unattended dead ends, inserted) — 14/14 plans; verification passed after UAT (8 judgment-tier prohibitions confirmed at HEAD). Liveness verdicts recorded for the six dead ends (#315, #278 not live); fixes for #477 (`wait --for`), #306 (clean-tree rule ignores GSD runtime files), #378 (Codex capture idle window; pi self-bounded), #475, #424/#167, #432 (rule 6 counts blocked human-only plans as unexecuted), #460, #339 (Code failure over gaps_found opens the gaps gate), #484 (`gate signoff`) and #215 (orphaned-plan check after Code success). Closed by hand after the Validate loop (#517). Unreleased; #509, #510 and #519 stay open, #515 and #514 accepted for later. Next: Phase 54.8 (Stop, state and recovery integrity).*
+
+---
 *Last updated: 2026-11-27 after Phase 54 (Decision Triage) — 16/16 plans; verification passed 133/133. With `[triage]` switched on, DevFlow asks Jev to score each `devflow_ask` question against operator precedents and answers it only above the measured thresholds; a blocking-human or single-option question, a missing key, an unreachable or failing model, or `--no-triage` sends it to the operator, and `status` counts the fallbacks. Every decision is in a ledger (`devflow ledger`) the operator can override, which reaches the next launch's prompt; answers record who gave them (`answered_by`). Codex runs discuss inside Plan; antigravity still has no `devflow_ask` registration. Unreleased; the re-review left three warnings and one info finding open (recommendation prose shapes and precedent question text still reach Jev; a re-asked question counts twice in the corpus). Next: Phase 54.1 (Pause at the stage boundary).*
 
 ---
