@@ -1399,12 +1399,22 @@ fn open_and_await(
                 // The rate-limit gate's own mapping (52-31): its approve or reject
                 // is a relaunch, which `gate_resolved` names as one.
                 let action = GateAction::from_gate_answer(gate_file.gate_kind, &response);
+                // #484: the answer's decision (a sign-off) is read from the
+                // claimed body; a read failure stops here, never a silent reject.
+                let decision = Gates::read_gate_decision(project_root, state.phase, stage, gate_id)
+                    .map_err(|error| {
+                        CliError::Message(format!(
+                            "phase {}: the decision of the answer to {stage} gate {gate_id} could \
+                             not be read: {error}",
+                            state.phase
+                        ))
+                    })?;
                 let answer = crate::pipeline_outcomes::route_answer(
                     project_root,
                     state,
                     &gate_file,
                     &response,
-                    None,
+                    decision,
                 );
                 let mut resolved = serde_json::json!({
                     "stage": stage.to_string(),
