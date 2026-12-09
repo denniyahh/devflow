@@ -2886,6 +2886,11 @@ pub(crate) fn gate_answer_clause(gate: &PendingGate, phase: PhaseId) -> String {
     ) {
         answers.push(format!("`devflow gate reject {target} --note <reason>`"));
     }
+    if crate::gate_signoff::signoff_listed_for(kind) {
+        answers.push(format!(
+            "`devflow gate signoff {target} --note <sign-offs>`"
+        ));
+    }
     let end = format!("end it with `devflow gate abort {target}` or {stop}");
     if answers.is_empty() {
         end

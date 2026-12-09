@@ -505,7 +505,7 @@ applies (`phase N: <word> — …`):
 
 | Answer | Meaning | Verb |
 |---|---|---|
-| `live` | The runner lock is held. The line gives the runner's pid when its record reads, and the stage; a run waiting at a gate says so | At a gate, `devflow gate approve N` or `devflow gate reject N --note <reason>`; at a question gate, `devflow gate answer N --gate-id <id> (--option <id> \| --text <answer>)`, with the ids `devflow status` prints; otherwise watch it with `devflow logs --phase N -f`. End it with `devflow stop --phase N` |
+| `live` | The runner lock is held. The line gives the runner's pid when its record reads, and the stage; a run waiting at a gate says so | At a gate, `devflow gate approve N` or `devflow gate reject N --note <reason>`, and at a `human_needed` or `disagreement_over_human_needed` gate also `devflow gate signoff N --stage validate --gate-id <id> --note <sign-offs>`; at a question gate, `devflow gate answer N --gate-id <id> (--option <id> \| --text <answer>)`, with the ids `devflow status` prints; otherwise watch it with `devflow logs --phase N -f`. End it with `devflow stop --phase N` |
 | `live (stopping)` | The lock is free and the unit is not yet inactive: the runner is exiting | Wait for it to stop, or `devflow stop --phase N` |
 | `finished` | The run finished (its Validate passed) | Close the phase out, then remove the run with `devflow discard --phase N` |
 | `stopped` | The run recorded a stop | `devflow resume --phase N` (`--agent <other>` while its recorded delivery canary refuses the agent), or `devflow discard --phase N` |
@@ -588,7 +588,9 @@ There are three answers. `gate approve` advances. `gate reject` always means
 fix and relaunch: the run stays alive. `gate abort` is the only answer that
 ends the run. A note's wording never changes which one it is, so a rejection
 that reads "do not abort, fix the test" relaunches the stage. An answer that
-both approves and aborts is refused when it is written.
+both approves and aborts is refused when it is written. A Validate gate where
+GSD reads `human_needed` also takes `gate signoff`, which records the
+operator's sign-offs (below).
 
 ### What each answer runs
 
@@ -661,10 +663,12 @@ held no such write at start, needs the one manual commit. DevFlow makes no
 other write for it and exempts no path.
 
 Reject with a note runs `/gsd-quick` with the note, then Validate, on every
-verification gate but `human_needed`. There it runs `/gsd-verify-work`, GSD's
-own route for that status, with the note as the sign-off results, then
-Validate (#409). A reject whose note is empty or only whitespace is refused.
-Abort ends the run.
+verification gate, `human_needed` included (#484). A reject whose note is empty
+or only whitespace is refused. At either `human_needed` gate (`human_needed`
+or `disagreement_over_human_needed`) the sign-off answer is `gate signoff`: it
+runs `/gsd-verify-work`, GSD's own route for that status, with the note as the
+sign-off results, then Validate (#409), and is refused with nothing written
+unless a fresh GSD read returns `human_needed`. Abort ends the run.
 
 Accepted limits, fixed upstream: a `gaps_found` report gone stale runs the
 gap-closure loop, whose execute-phase re-verifies (open-gsd/gsd-core#6078); and
@@ -954,9 +958,12 @@ over a fresh `human_needed`, name the route: install the phase head to a
 separate root while the gate waits, `cargo install --path crates/devflow-cli
 --locked --root <scratch>`, and run `<scratch>/bin/devflow` for the proofs,
 while the parked run keeps the installed binary. Then answer with
-`devflow gate reject N --stage validate --gate-id <id> --note "<sign-offs done
+`devflow gate signoff N --stage validate --gate-id <id> --note "<sign-offs done
 and results>"` (`devflow status` prints it with the gate's id filled in), which
-runs `/gsd-verify-work` with the note and Validate again. The pass records each
+runs `/gsd-verify-work` with the note and Validate again. `gate signoff` is
+refused with nothing written unless a fresh GSD read returns `human_needed`.
+A `gate reject` here runs the quick pass, `/gsd-quick` with the note, like a
+reject at any other verification gate, and records no sign-off. The pass records each
 sign-off in the phase's UAT file. A check that can only run after the run ends
 is recorded as a skip whose reason starts `Deferred follow-up:`, the one form
 GSD's UAT predicate accepts as deferred, and GSD then sets the report to
@@ -965,11 +972,12 @@ GSD's UAT predicate accepts as deferred, and GSD then sets the report to
 that Validate outcome goes straight to the re-verify pass with no gate and
 counts no Validate failure, even over an ambiguous verdict or a failure counter
 at its cap, and the re-verify pass's own Validate gates as usual. It applies
-only to a reject at a `human_needed` Validate gate, the gate that offers this
-route, whose sign-off pass completed; a reject at any other Validate gate or at a
-gaps Plan gate does not take it. Name `gate reject`: `gate
-approve` also takes `--note`, and an approve reads GSD again and reopens the
-gate without it. DevFlow does not judge the sign-offs itself (Phase 52
+only after a `gate signoff` at either `human_needed` Validate gate whose
+sign-off pass completed, or a reject at the `human_needed` Validate gate whose
+quick pass completed; a reject at any other Validate gate or at a gaps Plan
+gate does not take it. Name `gate signoff`: a reject records no sign-off, and
+`gate approve` also takes `--note`, but an approve reads GSD again and reopens
+the gate without it. DevFlow does not judge the sign-offs itself (Phase 52
 D-45/D-46): GSD's next read decides.
 
 What a run records:

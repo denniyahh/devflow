@@ -806,7 +806,7 @@ pub(crate) enum Step {
     /// `/gsd-quick` with the operator's note, then Validate (D-10).
     Quick(String),
     /// `/gsd-verify-work` with the operator's note as the sign-off results,
-    /// then Validate: a reject at a `human_needed` gate (#409).
+    /// then Validate: a `gate signoff` at a `human_needed` gate (#409, #484).
     VerifyWork(String),
     /// End the run (D-13).
     End,
@@ -1236,6 +1236,8 @@ const RENDERED_NOTE: &str = "the operator's note";
 /// recorded delivery canary refusal, except that a verification gate's approve
 /// clause states the finish rule (U10). Approve and reject on a stage-failure
 /// gate under a refusing canary are the same route, so they share one clause.
+/// The kinds [`crate::gate_signoff::signoff_listed_for`] names also carry the
+/// sign-off answer's verify-work route (#484).
 pub(crate) fn way_on_sentence(
     kind: GateKind,
     phase: PhaseId,
@@ -1274,8 +1276,17 @@ pub(crate) fn way_on_sentence(
         (None, Some(reject)) => format!("approve: not offered; reject with a note: {reject}"),
         (None, None) => "approve: not offered; reject: not offered".to_string(),
     };
+    // #484 (D-15): the sign-off answer, on the kinds the answer surfaces list it for.
+    let signoff = if crate::gate_signoff::signoff_listed_for(Some(kind)) {
+        format!(
+            "; signoff with a note: {}",
+            step_phrase(&Step::VerifyWork(String::new()))
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "Answers — {answers}; abort: {}.",
+        "Answers — {answers}{signoff}; abort: {}.",
         step_phrase(&next_step(Trigger::Abort))
     )
 }
@@ -10051,8 +10062,8 @@ mod tests {
             }
         };
         // D-06: on a `human_needed` gate, whose reject route is offered, the
-        // one answer word admitted after the way-on is the `reject` of the
-        // post-run sign-off route.
+        // one text admitted after the way-on is the post-run sign-off route,
+        // which names `gate signoff`.
         let check_human_needed = |row: &str, context: &str, phase: PhaseId| {
             assert!(
                 !matches!(
@@ -10189,6 +10200,15 @@ mod tests {
             let context = gate["context"].as_str().unwrap().to_string();
             if kind == "human_needed" {
                 check_human_needed(&row, &context, phase);
+            } else if kind == "disagreement_over_human_needed" {
+                // #484: this kind's sentence carries the signoff clause.
+                let sentence = way_on_sentence(
+                    GateKind::DisagreementOverHumanNeeded,
+                    phase,
+                    Stage::Validate,
+                    None,
+                );
+                check(&row, &context, &sentence);
             } else {
                 check(&row, &context, &verification_sentence(phase));
             }
@@ -10280,8 +10300,8 @@ mod tests {
                     .contains("`passed` with a Validate pass on this commit over a clean tree"),
             "the approve clause states the finish rule: {sentence}"
         );
-        // The reject clause differs by kind (#409), so only the approve clause
-        // is compared.
+        // The clauses after approve differ by kind (#484: the signoff clause),
+        // so only the approve clause is compared.
         let (approve_clause, _) = sentence
             .split_once("; reject")
             .expect("the sentence names reject after approve");
