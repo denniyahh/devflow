@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Completed 54.7-10-PLAN.md
-last_updated: "2026-12-09T05:49:41.315Z"
+stopped_at: Completed 54.7-11-PLAN.md
+last_updated: "2026-12-09T06:29:03.602Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: 916ac5fd110609412bda4cd09103f0faa40adbd2
+state_head: 35a4302ce7eec2e7698288d5381e1afec456fc4e
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 218
+  completed_plans: 219
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 11 of 14
+Plan: 12 of 14
 Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
@@ -1269,6 +1269,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: An open question never shortens a single window: judge_wake kills a held silence at max(bound, window); Antigravity arithmetic unchanged
 - [Phase 54.7]: #432: rule 6 refuses only a human-only plan GSD lists in incomplete_plans; a failed plan read is Undetermined (refuses)
 - [Phase 54.7]: #460: a Plan counts as done only when every PLAN.md is committed (git status --porcelain --untracked-files=all) and STATE.md records phase N ready to execute
+- [Phase 54.7]: #339: a Code failure over Ok(gaps_found) opens the GapsFound gate at Code; approve runs the gap loop Code -> Plan; any other read keeps the stage-failure gate
+- [Phase 54.7]: #339: an approve over a fresh human_needed at any non-Validate verification gate (Code or Plan) moves to Validate instead of reopening there
 
 ## Roadmap Evolution
 
@@ -1596,11 +1598,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P08 | 25min | 3 tasks | 5 files |
 | Phase 54.7 P09 | 15min | 2 tasks | 2 files |
 | Phase 54.7 P10 | 16min | 2 tasks | 1 files |
+| Phase 54.7 P11 | 37min | 2 tasks | 6 files |
 
 ## Session
 
-**Last session:** 2026-12-09T05:49:36.693Z
-**Stopped at:** Completed 54.7-10-PLAN.md
+**Last session:** 2026-12-09T06:28:58.957Z
+**Stopped at:** Completed 54.7-11-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
