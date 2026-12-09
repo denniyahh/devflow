@@ -1441,6 +1441,48 @@ mod tests {
         }
     }
 
+    /// #167 IN-05 (D-07): the full-execute pass runs because the phase still
+    /// has unexecuted plans, so its preamble says the phase continues and
+    /// points at GSD's own `incomplete_plans`; it does not call the pass a
+    /// validation defect. Both renderers.
+    #[test]
+    fn the_full_execute_fix_prompt_says_the_phase_continues() {
+        let phase = PhaseId::new(52);
+        let intent = StageIntent::Code {
+            phase,
+            fix: Some(FixType::FullExecute),
+            fix_note: None,
+            relaunch_note: None,
+            reverify_report: None,
+        };
+        let prompts = [
+            ("fix_prompt", fix_prompt(FixType::FullExecute, phase, None)),
+            ("workflow", render_workflow_style(&intent, "/workflows")),
+        ];
+        for (style, prompt) in prompts {
+            assert!(
+                prompt.contains("This phase still has unexecuted plans. Continue the phase:"),
+                "{style}: {prompt}"
+            );
+            assert!(prompt.contains("incomplete_plans"), "{style}: {prompt}");
+            assert!(prompt.contains("init.execute-phase"), "{style}: {prompt}");
+            assert!(
+                !prompt.contains("Validation reported issues"),
+                "{style}: {prompt}"
+            );
+        }
+    }
+
+    /// Control: the gaps-only pass keeps its validation preamble.
+    #[test]
+    fn the_gaps_only_fix_prompt_keeps_the_validation_preamble() {
+        let prompt = fix_prompt(FixType::GapsOnly, PhaseId::new(52), None);
+        assert!(
+            prompt.contains("Validation reported issues. Run the fix command for this loop:"),
+            "{prompt}"
+        );
+    }
+
     /// The flag-preserving token belongs on exactly the command strings that
     /// reach `execute-phase.md`'s sync-clear step, and nowhere else.
     ///
