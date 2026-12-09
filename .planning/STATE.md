@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Completed 54.7-04-PLAN.md
-last_updated: "2026-12-09T01:08:33.536Z"
+stopped_at: Completed 54.7-05-PLAN.md
+last_updated: "2026-12-09T03:44:02.191Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: 61e69077ea1980a26767f211f22b3bb6bd08a23e
+state_head: 411802eeb9d8a845d8ab164b5abb13922a50ad70
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 212
+  completed_plans: 213
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 5 of 14
+Plan: 6 of 14
 Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
@@ -1259,6 +1259,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: 54.7-03: --for lives on Command::Wait only; start, resume and the gate verbs pass wait::WAIT_BOUND explicitly
 - [Phase 54.7]: 54.7-03: --for -1 is refused by clap before parse_wait_for; no allow_hyphen_values
 - [Phase 54.7]: 54.7-04: GSD_RUNTIME_FILES keeps all three paths; installed GSD 1.24.0 still writes the dispatch sentinel
+- [Phase 54.7]: #378 trial verdicts: codex progressive and hangs on a never-returning tool call; pi final-only and self-bounded (exited 0 at 31 s)
+- [Phase 54.7]: Longest silence is counted from launch, not first byte, because pi writes nothing before exit
 
 ## Roadmap Evolution
 
@@ -1580,11 +1582,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P02 | 14min | 3 tasks | 6 files |
 | Phase 54.7 P03 | 6min | 3 tasks | 8 files |
 | Phase 54.7 P04 | 20min | 2 tasks | 3 files |
+| Phase 54.7 P05 | 28min | 3 tasks | 1 files |
 
 ## Session
 
-**Last session:** 2026-12-09T01:08:28.173Z
-**Stopped at:** Completed 54.7-04-PLAN.md
+**Last session:** 2026-12-09T03:43:57.774Z
+**Stopped at:** Completed 54.7-05-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
