@@ -532,6 +532,94 @@ mod tests {
         assert!(!read.any_incomplete());
     }
 
+    /// Read `phase` 92's progress through a stub whose `init.execute-phase`
+    /// reply is `reply`, in `dir`.
+    fn read_progress_answering(
+        dir: &Path,
+        reply: &serde_json::Value,
+    ) -> Result<PlanProgress, ReaderFailure> {
+        let (home, logs) = (dir.join("home"), dir.join("logs"));
+        crate::test_support::plant_gsd_run_stub(&home, &[], &logs);
+        std::fs::write(logs.join("gsd-init-execute-phase"), reply.to_string()).unwrap();
+        read_progress(&home, dir, PhaseId::new(92))
+    }
+
+    /// GSD's reply for phase 92 with both plans summarized.
+    fn both_plans_summarized() -> serde_json::Value {
+        serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-01-PLAN.md", "92-02-PLAN.md"],
+            "summaries": ["92-01-SUMMARY.md", "92-02-SUMMARY.md"],
+            "incomplete_plans": []
+        })
+    }
+
+    /// GSD's `incomplete_plans` counts any SUMMARY as done; a plan whose
+    /// SUMMARY says `status: blocked` is still not executed (#215, #424).
+    #[test]
+    fn a_plan_whose_summary_is_blocked_reads_as_not_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(dir.path(), "92-01-PLAN.md", &task("type=\"auto\""));
+        write_plan(dir.path(), "92-02-PLAN.md", &task("type=\"auto\""));
+        write_plan(
+            dir.path(),
+            "92-01-SUMMARY.md",
+            "---\nstatus: blocked\n---\n",
+        );
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+
+        let read = read_progress_answering(dir.path(), &both_plans_summarized()).unwrap();
+        let snapshot = PhasePlans::read(dir.path(), PhaseId::new(92)).with_progress(&read);
+
+        let executed: Vec<_> = snapshot.plans.iter().map(|p| p.executed).collect();
+        assert_eq!(
+            executed,
+            [Some(false), Some(true)],
+            "the blocked plan is not executed; the completed one is"
+        );
+    }
+
+    /// A SUMMARY GSD lists that cannot be read is a reader failure, never
+    /// "executed".
+    #[test]
+    fn a_listed_summary_that_cannot_be_read_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+
+        let read = read_progress_answering(dir.path(), &both_plans_summarized());
+
+        assert!(
+            matches!(read, Err(ref failure) if failure.label() == "gsd_summary_status_unknown"
+                && failure.to_string().contains("92-01-SUMMARY.md")),
+            "{read:?}"
+        );
+    }
+
+    /// A reply without `summaries` cannot say which SUMMARY is blocked, so it
+    /// is a reader failure.
+    #[test]
+    fn an_init_json_without_summaries_is_a_reader_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = both_plans_summarized();
+        reply.as_object_mut().unwrap().remove("summaries");
+
+        let read = read_progress_answering(dir.path(), &reply);
+
+        assert!(
+            matches!(read, Err(ReaderFailure::MissingField { ref key }) if key == "summaries"),
+            "{read:?}"
+        );
+    }
+
     fn git(root: &Path, args: &[&str]) {
         let output = crate::test_support::git_command(root)
             .args(args)

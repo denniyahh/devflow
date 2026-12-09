@@ -12599,6 +12599,39 @@ mod tests {
         );
     }
 
+    /// #424: a plan whose SUMMARY is `status: blocked` is not executed, even
+    /// though GSD's `incomplete_plans` counts it as done, so the re-verify
+    /// route runs the full execute pass.
+    #[test]
+    fn a_reverify_over_a_blocked_summary_runs_the_full_execute_pass() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_reverify_over_a_blocked_summary_runs_the_full_execute_pass",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5490);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        std::fs::write(
+            root.join("p/5490-01-SUMMARY.md"),
+            "---\nstatus: blocked\n---\n",
+        )
+        .unwrap();
+        let after = reverify_with_plan_read(
+            root,
+            phase,
+            r#"{"phase_found":true,"phase_dir":"p","plans":["5490-01-PLAN.md"],"summaries":["5490-01-SUMMARY.md"],"incomplete_plans":[],"incomplete_count":0}"#,
+        )
+        .expect("the run continues at Code");
+        assert_eq!(
+            after.code_fix,
+            Some(FixType::FullExecute),
+            "{after:?}: {:?}",
+            phase_events(root, phase)
+        );
+    }
+
     /// Control (D-03): a re-verify route whose GSD plan read lists no
     /// incomplete plan keeps the re-verify pass.
     #[test]
