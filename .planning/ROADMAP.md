@@ -881,7 +881,7 @@ plans run in sequence on its files, the clusters as parallel waves) —
      2026-12-08, 54.7-REVIEWS.md).
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.6
-**Plans:** 3/14 plans executed
+**Plans:** 4/14 plans executed
 
 Plans:
 **Wave 1**
@@ -890,7 +890,7 @@ Plans:
 - [x] 54.7-03-PLAN.md — #477 `wait --for <seconds>`
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 54.7-04-PLAN.md — #306 clean-tree rule ignores GSD runtime files
+- [x] 54.7-04-PLAN.md — #306 clean-tree rule ignores GSD runtime files
 - [ ] 54.7-05-PLAN.md — #378 hang trials on Codex and pi
 - [ ] 54.7-06-PLAN.md — #475 gate verbs confirm the answer in their one line
 
@@ -1167,7 +1167,7 @@ exists to fix, only the (unused-by-HYGIENE-03) plans-total figure.
 | 54.4. Continual Jev calibration | 19/19 | Complete    | 2026-12-04 |
 | 54.5. Test isolation and flaky tests | 15/15 | Complete    | 2026-12-06 |
 | 54.6. Auto-answer correctness and close-out tooling | 26/26 | Complete    | 2026-12-08 |
-| 54.7. Unattended dead ends | 3/14 | In Progress | - |
+| 54.7. Unattended dead ends | 4/14 | In Progress | - |
 | 54.8. Stop, state and recovery integrity | 0/0 | Not started | - |
 | 56. devflow init and run chaining | 0/0 | Not started | - |
 
