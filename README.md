@@ -127,7 +127,7 @@ In Claude's stream, DevFlow checks the final turn's latest top-level `rate_limit
 | `devflow gate list` | List gates awaiting a response |
 | `devflow gate approve\|reject <phase> [--stage STAGE] [--note "..."] [--gate-id ID]` | Answer a human gate — the pause points where the workflow waits for approval |
 | `devflow logs [--phase N] [--follow] [--stderr]` | Print or follow (`-f`) an agent's captured output for a phase; a `devflow_ask` call waiting for an answer prints one waiting line and one closing line on stderr instead of a heartbeat every 30 s |
-| `devflow wait --phase N [PROJECT]` | Wait up to 8 s for the run's next stop point and print it in one line: exit 0 at a stop that expects an answer or a resume, 1 at a failure, 75 while it is still running (call it again); it only reads, so an agent can loop on it |
+| `devflow wait --phase N [--for <seconds>] [PROJECT]` | Wait up to 8 s, or `--for` 1-600 s (0 or more than 600 is refused), for the run's next stop point and print it in one line: exit 0 at a stop that expects an answer or a resume, 1 at a failure, 75 while it is still running (call it again); it only reads, so an agent can loop on it. The wait inside `start`, `resume` and the gate answers stays 8 s |
 | `devflow resume --phase N` | Continue a stopped or paused run from its saved stage, as a new unit |
 | `devflow stop --phase N [PROJECT]` | Stop the phase's run by stopping its user unit; `resume` continues it |
 | `devflow history [N]` | Correlate a phase's events with retained capture and review evidence |

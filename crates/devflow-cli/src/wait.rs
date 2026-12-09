@@ -26,8 +26,10 @@ use devflow_core::workflow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// D-02: how long one `wait` may take, under the 10 s after which a harness hands a
-/// command back. Fixed: no flag or environment variable reads it.
+/// D-02: how long one `wait` may take by default, under the 10 s after which a harness
+/// hands a command back; `wait --for` replaces it for one call (D-00b, #477). The follow
+/// inside start, resume and the gate verbs always uses it: no flag or environment
+/// variable changes their bound.
 pub(crate) const WAIT_BOUND: Duration = Duration::from_secs(8);
 
 /// D-03: the exit code of a run still running at the bound (`EX_TEMPFAIL`).

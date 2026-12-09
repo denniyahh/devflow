@@ -7,7 +7,7 @@ Commands:
   resume       Resume a phase from its saved stage after a rate limit or infrastructure pause
   gate         Inspect and answer human gates (the pause points where the workflow waits for approval)
   logs         Print or follow an agent's captured output for a phase
-  wait         Wait up to 8 s for the run's next stop point; exit 0 at a stop, 1 at a failure, 75 while still running
+  wait         Wait up to 8 s (`--for` sets 1-600 s) for the run's next stop point; exit 0 at a stop, 1 at a failure, 75 while still running
   history      Show a phase's chronological events and retained attempt evidence
   ledger       List a phase's questions from the event log: those auto-answer decided, and those escalated to the operator with the reason, answered or not
   calibration  Approve a threshold proposal that auto-answer calibration wrote; nothing takes effect until the operator approves it
