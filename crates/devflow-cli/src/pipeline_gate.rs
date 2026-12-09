@@ -1404,6 +1404,7 @@ fn open_and_await(
                     state,
                     &gate_file,
                     &response,
+                    None,
                 );
                 let mut resolved = serde_json::json!({
                     "stage": stage.to_string(),
