@@ -8684,6 +8684,32 @@ mod tests {
         );
     }
 
+    /// #484 (D-15): the answer clause behind the stop-point line, `status` and the
+    /// pause refusal lists `gate signoff` for both human_needed gate kinds.
+    /// Control: a `gaps_found` gate does not list it.
+    #[test]
+    fn the_answer_clause_names_signoff_for_both_human_needed_kinds() {
+        let phase = PhaseId::new(5484);
+        let clause = |kind: GateKind| {
+            gate_answer_clause(
+                &PendingGate::Read {
+                    stage: Stage::Validate,
+                    kind: Some(kind),
+                    gate_id: "g484".to_owned(),
+                },
+                phase,
+            )
+        };
+        let signoff =
+            format!("`devflow gate signoff {phase} --stage validate --gate-id g484 --note");
+        for kind in [GateKind::HumanNeeded, GateKind::DisagreementOverHumanNeeded] {
+            let text = clause(kind);
+            assert!(text.contains(&signoff), "{kind:?}: {text}");
+        }
+        let control = clause(GateKind::GapsFound);
+        assert!(!control.contains("signoff"), "control: {control}");
+    }
+
     /// 54.3 R2-C1: each `start` state is its own launch: two fresh states for one phase,
     /// built back to back (whole-second `started_at` cannot tell them apart), carry
     /// different 16-hex-digit launch ids.
