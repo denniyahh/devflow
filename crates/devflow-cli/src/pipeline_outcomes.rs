@@ -985,7 +985,7 @@ const UNEXPECTED_RELAUNCH: Refusal = Refusal {
 
 /// A stored sign-off on a gate outside the verification family (#484, review
 /// round 1, critical 2): only a gate where GSD reads `human_needed` takes one.
-const SIGNOFF_OUTSIDE_VERIFICATION: Refusal = Refusal {
+pub(crate) const SIGNOFF_OUTSIDE_VERIFICATION: Refusal = Refusal {
     answer: "signoff",
     why: "a sign-off answers only a verification gate where GSD reads `human_needed`",
     applies: "`devflow gate approve`, `devflow gate reject --note <text>` or `devflow gate abort`",

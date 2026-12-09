@@ -4,15 +4,29 @@
 //! verification gate, and refused with nothing written in every other state.
 
 use crate::CliError;
-use crate::verb_line::Confirmation;
+use crate::commands;
+use crate::pipeline_outcomes::{
+    AnswerFamily, SIGNOFF_OUTSIDE_VERIFICATION, answer_family, evidence_root, gsd_status_name,
+    read_verification_status,
+};
+use crate::verb_line::{self, Confirmation};
 use crate::wait::WaitFrom;
+use devflow_core::events;
+use devflow_core::gates::{GateDecision, GateId, GateKind, Gates};
+use devflow_core::gsd_reader::GsdStatus;
 use devflow_core::phase_id::PhaseId;
 use devflow_core::stage::Stage;
+use devflow_core::workflow;
 use std::path::Path;
+
+/// What the confirmation line names as the answer taken.
+const TAKEN: &str = "signoff";
 
 /// Write the operator's sign-offs `note` to `phase`'s open Validate gate
 /// `gate_id`, and return the confirmation and the follow of the run from a
-/// cursor taken before the answer.
+/// cursor taken before the answer. Every check runs before anything is
+/// written: the stage, the note, the id, the open gate, its family, a live
+/// waiter, then a fresh GSD read that must return `human_needed`.
 pub(crate) fn gate_signoff(
     project_root: &Path,
     phase: PhaseId,
@@ -20,10 +34,109 @@ pub(crate) fn gate_signoff(
     gate_id: &str,
     note: &str,
 ) -> Result<Option<(Confirmation, WaitFrom)>, CliError> {
-    let _ = (project_root, phase, stage, gate_id, note);
-    Err(CliError::Message(
-        "gate signoff is not built yet".to_string(),
+    let (cursor, launch) = commands::follow_start(project_root, phase);
+    let observed = require_open_verification_gate(project_root, phase, stage, gate_id, note)?;
+    commands::refuse_a_gate_with_no_waiter(project_root, phase, stage, &observed)?;
+    require_human_needed(project_root, phase)?;
+    let responded_by = commands::answerer()?;
+    Gates::answer_signoff(project_root, phase, stage, &observed, note, &responded_by)?;
+    events::emit(
+        project_root,
+        phase,
+        "gate_response_written",
+        serde_json::json!({
+            "stage": stage.to_string(),
+            "gate_id": observed.as_str(),
+            "approved": false,
+            "abort": false,
+            "via": "cli",
+            "decision": GateDecision::SignOff,
+        }),
+    );
+    let pickup = verb_line::pickup_after_write(project_root, phase, stage, &observed);
+    let confirmation = Confirmation::new(TAKEN.to_owned(), stage, observed.clone(), pickup);
+    Ok(Some((
+        confirmation,
+        WaitFrom::After {
+            cursor,
+            launch,
+            answered: Some(observed),
+        },
+    )))
+}
+
+/// The refusal of a signoff at `phase`: why, and the answers that apply.
+fn refused(phase: PhaseId, why: &str, applies: &str) -> CliError {
+    CliError::Message(format!(
+        "phase {phase}: `gate signoff` is refused: {why}; no response was written. The answers \
+         that apply: {applies}"
     ))
+}
+
+/// The open verification gate at Validate that `gate_id` names, checked from
+/// the stage, the note and the gate file alone, before GSD is read.
+fn require_open_verification_gate(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    gate_id: &str,
+    note: &str,
+) -> Result<GateId, CliError> {
+    let applies = SIGNOFF_OUTSIDE_VERIFICATION.applies;
+    if stage != Stage::Validate {
+        let why = format!("it answers only the validate gate, not the {stage} gate");
+        return Err(refused(phase, &why, applies));
+    }
+    if note.trim().is_empty() {
+        let why = "a sign-off must carry a note, the sign-off results `/gsd-verify-work` records";
+        return Err(refused(phase, why, applies));
+    }
+    let observed = GateId::parse(gate_id)?;
+    commands::open_gate_id_at_stage(&Gates::list_open(project_root), phase, stage)?;
+    commands::require_gate_file_names(project_root, phase, stage, &observed)?;
+    let gate =
+        crate::pipeline_gate::read_gate_file(project_root, phase, stage).ok_or_else(|| {
+            CliError::Message(format!(
+                "phase {phase} {stage}'s gate file could not be read, so DevFlow cannot tell \
+                 what this answer would run; no response was written"
+            ))
+        })?;
+    if answer_family(gate.gate_kind) == AnswerFamily::Verification {
+        return Ok(observed);
+    }
+    let applies = if gate.gate_kind == Some(GateKind::Question) {
+        format!(
+            "`{}` or `devflow gate abort {phase} --stage {stage} --gate-id {observed}`",
+            commands::question_answer_line(phase, stage, &observed)
+        )
+    } else {
+        applies.to_string()
+    };
+    Err(refused(phase, SIGNOFF_OUTSIDE_VERIFICATION.why, &applies))
+}
+
+/// Refuse unless a fresh read of GSD's verification status for `phase`
+/// returns `human_needed`.
+fn require_human_needed(project_root: &Path, phase: PhaseId) -> Result<(), CliError> {
+    let state = workflow::load_state(project_root, phase)?;
+    let applies = SIGNOFF_OUTSIDE_VERIFICATION.applies;
+    match read_verification_status(&evidence_root(project_root, &state), phase) {
+        Ok(report) if report.status == GsdStatus::HumanNeeded => Ok(()),
+        Ok(report) => {
+            let why = format!(
+                "GSD reads `{}`, not `human_needed`, so it is not waiting for sign-offs",
+                gsd_status_name(report.status)
+            );
+            Err(refused(phase, &why, applies))
+        }
+        Err(failure) => {
+            let why = format!(
+                "GSD's verification status could not be read ({})",
+                failure.label()
+            );
+            Err(refused(phase, &why, applies))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -66,11 +179,11 @@ mod tests {
     /// answer slot is empty.
     fn refused(root: &Path, phase: PhaseId, stage: Stage, gate: &GateId, note: &str) -> String {
         let result = gate_signoff(root, phase, stage, gate.as_str(), note);
-        assert!(result.is_err(), "the signoff is refused: {result:?}");
         assert!(
             gate_answer_files(root, phase, stage).is_empty(),
-            "the answer slot is empty after a refusal"
+            "the answer slot is empty after a refusal: {result:?}"
         );
+        assert!(result.is_err(), "the signoff is refused: {result:?}");
         result.err().unwrap().to_string()
     }
 

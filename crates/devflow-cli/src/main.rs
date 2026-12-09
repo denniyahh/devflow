@@ -474,6 +474,34 @@ enum GateCmd {
         #[arg(long, default_value = ".")]
         project: PathBuf,
     },
+    /// Sign off an open Validate gate where GSD reads `human_needed` — the run takes
+    /// `/gsd-verify-work` with the note as the sign-off results, then Validate. Refused,
+    /// with nothing written, in any other state: another GSD status, a failed GSD read,
+    /// another stage, a blank note, a stale gate id, a gate that is not a verification
+    /// gate, or no registered waiter.
+    ///
+    /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
+    /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
+    Signoff {
+        /// Phase whose gate to sign off.
+        phase: PhaseId,
+        /// Stage of the gate: only `validate` is accepted.
+        #[arg(long = "stage")]
+        stage: Stage,
+        /// The gate id `gate list` showed; a gate opened since is refused.
+        #[arg(long = "gate-id")]
+        gate_id: String,
+        /// The sign-off results `/gsd-verify-work` records.
+        #[arg(long)]
+        note: String,
+        /// Project root.
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
     /// Abort the run at an open gate — the only answer that ends the run.
     Abort {
         /// Phase whose gate to answer with an abort.
@@ -784,6 +812,17 @@ fn run() -> Result<(), CliError> {
                     Some(note),
                     gate_id,
                 )?;
+                verb_line::print_and_exit(&root, phase, answered)
+            }
+            GateCmd::Signoff {
+                phase,
+                stage,
+                gate_id,
+                note,
+                project,
+            } => {
+                let root = project_root(project)?;
+                let answered = gate_signoff::gate_signoff(&root, phase, stage, &gate_id, &note)?;
                 verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Abort {
