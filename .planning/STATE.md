@@ -4,17 +4,17 @@ milestone: v4.0
 milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
-status: executing
-stopped_at: Completed 54.7-12-PLAN.md
-last_updated: "2026-12-09T07:47:08.419Z"
+status: verifying
+stopped_at: Completed 54.7-14-PLAN.md
+last_updated: "2026-12-09T08:48:09.454Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: 6551ced72f271e78d02f41fbc40206815e34049e
+state_head: 6e9aa4f21ecd8e7abbfc8300942b198bdb4e2c20
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 221
+  completed_plans: 222
   percent: 6
 ---
 
@@ -180,7 +180,7 @@ change earns 2.0.
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
 Plan: 14 of 14
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
 
@@ -1274,6 +1274,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: #484: gate signoff is accepted only at an open Validate verification gate while a fresh GSD read returns human_needed; checks run before any write (stage, note, id, open gate, family before the GSD read, waiter, GSD status)
 - [Phase 54.7]: #484: route_answer refuses a stored SignOff on any non-verification family (SIGNOFF_OUTSIDE_VERIFICATION); a decision read failure at the pickup is an error, never a silent reject
 - [Phase 54.7]: #215: after a Code success the orphan check reads commits against the run's persisted base; an orphaned plan or any failed git/GSD read opens StageFailure at Code naming it; no plan commits moves to Validate with no GSD call
+- [Phase 54.7]: #484 (D-15): reject_route_by_kind has no kind-keyed arm; a reject with a note runs /gsd-quick at every verification gate, and the Quick arm still arms the stale re-verify mark at a human_needed Validate gate
+- [Phase 54.7]: #484 (D-15): signoff is listed by kind (human_needed, disagreement_over_human_needed) on the answer clause and the way-on sentence, and on no other kind
 
 ## Roadmap Evolution
 
@@ -1604,11 +1606,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P11 | 37min | 2 tasks | 6 files |
 | Phase 54.7 P13 | 36min | 3 tasks | 9 files |
 | Phase 54.7 P12 | 27min | 2 tasks | 3 files |
+| Phase 54.7 P14 | 52min | 3 tasks | 6 files |
 
 ## Session
 
-**Last session:** 2026-12-09T07:47:03.767Z
-**Stopped at:** Completed 54.7-12-PLAN.md
+**Last session:** 2026-12-09T08:48:04.659Z
+**Stopped at:** Completed 54.7-14-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
