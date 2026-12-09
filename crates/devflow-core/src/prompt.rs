@@ -859,9 +859,14 @@ fn reverify_lead(report: Option<&ReverifyReport>) -> String {
         This is the re-verify pass. The phase's plans are already executed: resume at the \
         phase gates, where execute-phase verifies the phase, and re-run the verifier so it \
         writes the phase's verification report again against the current code. Do not end \
-        this pass before the verifier has run (gsd-core#4682)."
+        this pass before the verifier has run (gsd-core#4682). {STOP_AT_VERDICT}"
     )
 }
+
+/// Where both passes a re-verify route runs stop (D-03), appended to each
+/// one's shared lead so the two renderers cannot drift.
+const STOP_AT_VERDICT: &str = "Stop at the verdict; do not run `phase.complete`, \
+`update_roadmap` or `transition`: DevFlow completes the phase.";
 
 /// The full-execute pass's lead (#167 IN-05, D-07), shared by both renderers:
 /// the pass runs because GSD still lists plans with no summary, so the phase
@@ -870,7 +875,7 @@ fn full_execute_lead(phase: PhaseId) -> String {
     format!(
         "This phase still has unexecuted plans. Continue the phase: GSD still lists plans with \
         no summary (`incomplete_plans` in `gsd query init.execute-phase {phase}`), and \
-        execute-phase runs them first and then verifies the phase."
+        execute-phase runs them first and then verifies the phase. {STOP_AT_VERDICT}"
     )
 }
 
