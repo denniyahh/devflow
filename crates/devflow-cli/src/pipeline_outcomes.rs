@@ -7691,16 +7691,34 @@ mod tests {
         no_full_execute(root, phase, "auto passed");
     }
 
+    /// #484 (D-15): a reject with a note at a `human_needed` gate runs the
+    /// operator's small fix, `/gsd-quick` with the note, like a reject at any
+    /// other verification gate; the sign-off answer is `gate signoff`.
+    #[test]
+    fn a_reject_at_a_human_needed_gate_runs_quick() {
+        let route = reject_route_by_kind(Some(GateKind::HumanNeeded), None, "fix the label");
+        assert!(
+            matches!(
+                &route,
+                RejectRoute::Verification {
+                    step: Step::Quick(note),
+                    kind: Some(GateKind::HumanNeeded),
+                } if note == "fix the label"
+            ),
+            "{route:?}"
+        );
+    }
+
     /// `human_needed` after an agent pass gates in auto mode too (D-08), and the
     /// gate names the status.
-    /// D-06 (999.254): the `human_needed` gate and its reopen both name the
-    /// route for sign-offs that can only run after the run ends: `gate reject
-    /// --note`, which `/gsd-quick` records. Control: a `gaps_found` gate does
-    /// not carry it.
+    /// D-06 (999.254), #484 (D-15): the `human_needed` gate and its reopen both
+    /// name the route for sign-offs that can only run after the run ends:
+    /// `gate signoff --note`, which `/gsd-verify-work` records, and never
+    /// `gate reject`. Control: a `gaps_found` gate does not carry it.
     #[test]
-    fn a_human_needed_gate_names_the_reject_note_route_for_post_run_sign_offs() {
+    fn the_post_run_sign_off_route_names_gate_signoff() {
         if !in_bounded_child(
-            "pipeline_outcomes::tests::a_human_needed_gate_names_the_reject_note_route_for_post_run_sign_offs",
+            "pipeline_outcomes::tests::the_post_run_sign_off_route_names_gate_signoff",
         ) {
             return;
         }
@@ -7719,7 +7737,7 @@ mod tests {
             },
         );
         let answer = format!(
-            "answer with `devflow gate reject {phase} --stage validate --gate-id <this gate's id> \
+            "answer with `devflow gate signoff {phase} --stage validate --gate-id <this gate's id> \
              --note"
         );
         for (which, gate) in [("first", &gates[0]), ("reopened", &gates[1])] {
@@ -7733,6 +7751,10 @@ mod tests {
             ] {
                 assert!(context.contains(needle), "{which}: `{needle}`: {context}");
             }
+            assert!(
+                !context.contains("devflow gate reject"),
+                "{which}: the sign-off route never names reject: {context}"
+            );
         }
 
         // Control: a `gaps_found` gate does not carry the route (Supervise,
