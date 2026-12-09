@@ -69,6 +69,7 @@ pub mod gates;
 pub mod git;
 pub mod gsd_config;
 pub mod gsd_reader;
+pub mod gsd_runtime_files;
 pub mod history;
 pub mod liveness;
 pub mod mode;
