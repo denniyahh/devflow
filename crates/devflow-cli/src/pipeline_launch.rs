@@ -3418,6 +3418,12 @@ pub(crate) fn advance_with(
                 Stage::Validate if !declared_checkpoint => {
                     handle_validate_outcome(project_root, &mut state, ValidateOutcome::Failed)
                 }
+                // #339 (D-04): a Code failure over GSD's `gaps_found` opens
+                // the GapsFound gate, whose approve takes the gap loop; a
+                // declared checkpoint keeps the failure gate naming it.
+                Stage::Code if !declared_checkpoint => {
+                    crate::code_gaps::after_code_failure(project_root, &mut state, reason)
+                }
                 // Every other failure (incl. Unknown, D-06) is never silent
                 // (WR-11): it always fires a gate + notify instead of
                 // returning a bare error or silently advancing.
