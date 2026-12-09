@@ -8352,6 +8352,71 @@ mod tests {
         );
     }
 
+    /// #339 (review round 1, major 5): approving the Code gaps gate over a
+    /// fresh `human_needed` moves the run to Validate, whose own end opens the
+    /// HumanNeeded gate `gate signoff --stage validate` answers, instead of
+    /// reopening a HumanNeeded gate at Code that no verb answers.
+    #[test]
+    fn approving_a_code_gaps_gate_over_a_fresh_human_needed_moves_to_validate() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::approving_a_code_gaps_gate_over_a_fresh_human_needed_moves_to_validate",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(3394);
+        let replies = [
+            gsd_says(GsdStatus::GapsFound),
+            gsd_says(GsdStatus::HumanNeeded),
+        ];
+        let (mut state, _gsd) = code_failure_state(root, phase, &replies);
+        let (gates, after) = approve_then_abort_reopens(root, phase, Stage::Code, || {
+            let _ = crate::code_gaps::after_code_failure(root, &mut state, Some("failed".into()));
+        });
+        assert_eq!(gates[0].0["gate_kind"], "gaps_found", "{:?}", gates[0].0);
+        let stage_after_answer = match gates.get(1) {
+            Some((_, at_reopen)) => at_reopen.stage,
+            None => after.expect("the run is still on record").stage,
+        };
+        assert_eq!(
+            stage_after_answer.to_string(),
+            "validate",
+            "the approve over human_needed moves to Validate"
+        );
+        assert_eq!(
+            gates.len(),
+            1,
+            "no gate fired at Code after the answer: {gates:?}"
+        );
+    }
+
+    /// Control: the same approve whose fresh read fails still reopens a
+    /// `reader_failure` gate at Code.
+    #[test]
+    fn approving_a_code_gaps_gate_over_a_failed_read_reopens_it_at_code() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::approving_a_code_gaps_gate_over_a_failed_read_reopens_it_at_code",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(3395);
+        let replies = [gsd_says(GsdStatus::GapsFound), "!exit 1\ngsd failed"];
+        let (mut state, _gsd) = code_failure_state(root, phase, &replies);
+        let (gates, _) = approve_then_abort_reopens(root, phase, Stage::Code, || {
+            let _ = crate::code_gaps::after_code_failure(root, &mut state, Some("failed".into()));
+        });
+        assert_eq!(gates.len(), 2, "one gate reopened at Code: {gates:?}");
+        assert_eq!(
+            gates[1].0["gate_kind"], "reader_failure",
+            "{:?}",
+            gates[1].0
+        );
+        assert_eq!(gates[1].1.stage, Stage::Code, "the reopen stays at Code");
+    }
+
     /// Run `handler` on another thread; answer each gate it opens at `stage`,
     /// in order, with `answers` (each new gate is told apart by its id), and
     /// wait for `handler`. Returns each gate file as it was when answered.
