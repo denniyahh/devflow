@@ -1023,10 +1023,10 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
     if plans.human_only().next().is_none() {
         return ConditionState::Holds;
     }
-    // #432: only a human-only plan GSD still lists as incomplete blocks; one
-    // already executed (its checkpoint handled) does not. GSD's list, not
-    // `executed`: execute-phase does not rerun a plan whose SUMMARY is
-    // `status: blocked`, so that plan's checkpoint never stops the run.
+    // #432: only a human-only plan that is not executed blocks; one already
+    // executed (its checkpoint handled) does not. `executed`, not GSD's
+    // `incomplete_plans` alone: execute-phase reruns a plan whose SUMMARY is
+    // `status: blocked`, which `init.execute-phase` does not list (#506).
     let progress = match read_plan_progress(launch_root, state.phase) {
         Ok(progress) => progress,
         Err(failure) => {
@@ -1040,7 +1040,7 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
     };
     let still_to_run = plans
         .human_only()
-        .any(|plan| progress.is_incomplete(&plan.plan_file));
+        .any(|plan| !progress.is_executed(&plan.plan_file));
     if still_to_run {
         return ConditionState::DoesNotHold(
             "a plan declares a `blocking-human` gate or a `human-action` checkpoint, which \
