@@ -26,3 +26,41 @@ pub(crate) fn parse_wait_for(raw: &str) -> Result<Duration, String> {
     }
     Ok(Duration::from_secs(secs))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The "at least 1 second" refusal.
+    const ZERO: &str = "--for must be at least 1 second (1-600)";
+    /// The over-the-cap refusal.
+    const OVER: &str =
+        "--for is capped at 600 seconds (1-600); call devflow wait again to wait longer";
+    /// The not-a-whole-number refusal.
+    const NOT_WHOLE: &str = "--for takes whole seconds (1-600)";
+
+    /// #477 boundary and precision: one step either side of each limit, a fraction, a
+    /// negative and an empty value, each accepted as its seconds or refused with its message.
+    #[test]
+    fn whole_seconds_from_one_to_six_hundred_are_accepted_and_others_refused() {
+        let rows: [(&str, Result<u64, &str>); 7] = [
+            ("0", Err(ZERO)),
+            ("1", Ok(1)),
+            ("600", Ok(600)),
+            ("601", Err(OVER)),
+            ("1.5", Err(NOT_WHOLE)),
+            ("-1", Err(NOT_WHOLE)),
+            ("", Err(NOT_WHOLE)),
+        ];
+        for (raw, expected) in rows {
+            let parsed = parse_wait_for(raw);
+            match expected {
+                Ok(secs) => assert_eq!(parsed, Ok(Duration::from_secs(secs)), "input {raw:?}"),
+                Err(message) => {
+                    let refusal = parsed.expect_err(&format!("input {raw:?} was accepted"));
+                    assert!(refusal.contains(message), "input {raw:?}: {refusal}");
+                }
+            }
+        }
+    }
+}
