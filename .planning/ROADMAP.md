@@ -899,7 +899,7 @@ removals. Recast 2026-12-05.
   and must-pass tests, not on a commit here)
 - Added by the operator 2026-12-09 (cleanup and status misreport what they did): #497 (`cleanup` exits non-zero for a
   run confirmed live), #498 (`status` compares a PR branch with the workspace base and lists a squash-merged branch as
-  open)
+  open), #495 (`status` panics when its output pipe closes early)
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
