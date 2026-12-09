@@ -111,7 +111,10 @@ pub const MAX_PREFLIGHT_RETRIES: u32 = 3;
 /// hops of the same retry loop and do not reset it either; otherwise three
 /// gap rounds could never reach [`MAX_CONSECUTIVE_FAILURES`]. `gap_closure_pass`
 /// is the marker as the transition leaves it: the move from Validate to Plan
-/// sets it in the same write.
+/// sets it in the same write. A Code failure over `gaps_found` opens the gaps
+/// gate at Code, whose approve moves Code -> Plan into the same pass (#339,
+/// D-04), so that hop keeps the streak too: gap rounds that reach Validate
+/// still count toward the cap.
 ///
 /// # Changed in 4.0.0 — breaking
 ///
@@ -124,7 +127,9 @@ pub fn transition_resets_consecutive_failures(
 ) -> bool {
     match (from, to) {
         (Stage::Code, Stage::Validate) => false,
-        (Stage::Validate, Stage::Plan) | (Stage::Plan, Stage::Code) => !gap_closure_pass,
+        (Stage::Validate, Stage::Plan)
+        | (Stage::Code, Stage::Plan)
+        | (Stage::Plan, Stage::Code) => !gap_closure_pass,
         _ => true,
     }
 }

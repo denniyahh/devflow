@@ -308,8 +308,13 @@ pub(crate) fn enter_stage(state: &mut State, from: Stage, to: Stage) {
     state.stage = to;
     // GATE-03 / D-09: the move from Validate to Plan is the gap-closure
     // route, the only way out of Validate through here, so it starts a
-    // gap-closure pass. Nothing in this function clears the marker.
-    if (from, to) == (Stage::Validate, Stage::Plan) {
+    // gap-closure pass. #339 (D-04): the move from Code to Plan is the same
+    // route taken from a Code gaps gate, and only that route makes it.
+    // Nothing in this function clears the marker.
+    if matches!(
+        (from, to),
+        (Stage::Validate, Stage::Plan) | (Stage::Code, Stage::Plan)
+    ) {
         state.gap_closure_pass = true;
     }
     if mode::transition_resets_consecutive_failures(from, to, state.gap_closure_pass) {
