@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/close-phase.sh pr <N>       cut, push, open the PR, wait for checks,
-#                                       print the Graphify review and the merge command
+#                                       print any Graphify review (optional) and the merge command
 #   scripts/close-phase.sh finish <N>   after the operator merged the PR: merge the
 #                                       phase back, sync develop, push, reinstall devflow
 #
@@ -22,9 +22,6 @@ readonly PUSH_TIMEOUT=45m
 readonly CHECKS_TIMEOUT=90m
 readonly CHECKS_SETTLE_SECONDS=30
 readonly CHECKS_INTERVAL_SECONDS=30
-readonly GRAPHIFY_POLL_LIMIT=20
-readonly GRAPHIFY_POLL_SECONDS=30
-readonly GRAPHIFY_CHECK_NAME=Graphify
 readonly GRAPHIFY_BOT='graphify-labs[bot]'
 readonly PUSH_WORKTREE_REL=.worktrees/_close-out-push
 readonly PHASE_PATTERN='^[0-9]+(\.[0-9]+)*$'
@@ -291,28 +288,17 @@ wait_for_required_checks() {
     say "Checks: $count required check(s) passed at $PR_HEAD"
 }
 
-graphify_check_status() {
-    gh api "repos/{owner}/{repo}/commits/$PR_HEAD/check-runs" \
-        --jq ".check_runs[] | select(.name == \"$GRAPHIFY_CHECK_NAME\") | .status" | head -n 1 || true
-}
-
+# Optional (operator, 2026-12-09): print a Graphify review if one is already
+# posted; never wait for one. The free plan allows 10 reviews a month.
 report_graphify_review() {
-    local attempt status reviews
-    for ((attempt = 0; attempt < GRAPHIFY_POLL_LIMIT; attempt++)); do
-        status="$(graphify_check_status)"
-        [ "$status" = completed ] && break
-        sleep "$GRAPHIFY_POLL_SECONDS"
-    done
-    if [ "$status" != completed ]; then
-        echo "Graphify: no completed '$GRAPHIFY_CHECK_NAME' check run for $PR_HEAD after $GRAPHIFY_POLL_LIMIT polls"
-    fi
+    local reviews
     reviews="$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/reviews" --paginate \
         --jq ".[] | select(.user.login == \"$GRAPHIFY_BOT\" and .commit_id == \"$PR_HEAD\") | .body" || true)"
     if [ -n "$reviews" ]; then
         echo "Graphify review of $PR_HEAD:"
         printf '%s\n' "$reviews"
     else
-        echo "Graphify: no $GRAPHIFY_BOT review of $PR_HEAD found"
+        echo "Graphify: no $GRAPHIFY_BOT review of $PR_HEAD (optional; not waited for)"
     fi
 }
 
@@ -327,7 +313,7 @@ run_pr() {
     source="$(state_get cut.ok source)"
     printf 'number=%s\nhead=%s\nphase_tip=%s\n' "$PR_NUMBER" "$PR_HEAD" "$source" >"$STATE_DIR/pr"
     echo
-    echo "Next: triage the review above, then merge the PR yourself:"
+    echo "Next: merge the PR yourself (read any Graphify review above first; it is optional):"
     echo "  gh pr merge $PR_NUMBER --merge --match-head-commit $PR_HEAD"
     echo "  scripts/close-phase.sh finish $PHASE"
 }
