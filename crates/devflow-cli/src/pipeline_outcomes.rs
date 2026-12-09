@@ -2183,7 +2183,9 @@ fn run_step(
             }
         }
         Step::Reopen => match evidence {
-            Some(evidence) => reopen_verification_gate(project_root, state, stage, evidence),
+            Some(evidence) => {
+                crate::code_gaps::reopen_over_fresh_read(project_root, state, stage, evidence)
+            }
             None => Err(CliError::Message(format!(
                 "phase {}: a reopen at {stage} has no fresh read",
                 state.phase
@@ -2229,7 +2231,7 @@ fn run_step(
 /// D-45 rule 2: an approve over `human_needed` or a reader failure reopens the
 /// gate with the fresh facts, labelled by the fresh read and counting no
 /// failure, and the run waits again.
-fn reopen_verification_gate(
+pub(crate) fn reopen_verification_gate(
     project_root: &Path,
     state: &mut State,
     stage: Stage,
@@ -9449,9 +9451,9 @@ mod tests {
             let (mut state, _) = gaps_plan_fixture(root, phase, false);
             state.phase_validate_failures = before;
             workflow::save_state(&state).unwrap();
-            // 52-29: an approve reads GSD fresh (D-45 rule 2); `human_needed`
-            // reopens an uncounted gate, which the writer aborts.
-            let _gsd = GsdStub::answering(root, &[gsd_says(GsdStatus::HumanNeeded)]);
+            // 52-29: an approve reads GSD fresh (D-45 rule 2); a failed read
+            // reopens an uncounted gate at Plan, which the writer aborts.
+            let _gsd = GsdStub::answering(root, &["!exit 1\ngsd failed"]);
             let mut answers = vec![answer.clone()];
             if !answer.abort {
                 answers.push(abort_answer());
@@ -9486,7 +9488,7 @@ mod tests {
                  {resets:?}"
             );
             if !answer.abort {
-                assert_eq!(gates[1].0["gate_kind"], "human_needed", "{row}: reopened");
+                assert_eq!(gates[1].0["gate_kind"], "reader_failure", "{row}: reopened");
             }
             // The abort removes the state file, so the counts are read from
             // the state the call held, and the resets from the events.
@@ -11402,8 +11404,11 @@ mod tests {
         state.phase_validate_failures = 4;
         state.validate_pass_head = (fresh == Fresh::PassedOnHead).then(|| head.clone());
         workflow::save_state(&state).unwrap();
+        // #339: a reopen over `human_needed` stays at Validate only; at any
+        // other stage the run moves to Validate, whose gate `signoff` answers.
+        let reopens_here = fresh == Fresh::HumanNeeded && stage == Stage::Validate;
         let mut answers = vec![approve_answer()];
-        if fresh == Fresh::HumanNeeded {
+        if reopens_here {
             answers.push(abort_answer());
         }
         let gates = at_the_gates_with(root, phase, stage, &answers, false, || {
@@ -11461,6 +11466,14 @@ mod tests {
                 assert!(finished.is_empty(), "{row}");
                 let after = workflow::load_state(root, phase).unwrap();
                 assert_eq!(after.code_fix, Some(FixType::StaleReverify), "{row}");
+            }
+            Fresh::HumanNeeded if !reopens_here => {
+                assert_eq!(route, "reopen", "{row}");
+                assert!(finished.is_empty(), "{row}");
+                assert_eq!(gates.len(), 1, "{row}: no gate reopened at {stage}");
+                let after = workflow::load_state(root, phase).unwrap();
+                assert_eq!(after.stage, Stage::Validate, "{row}: moved to Validate");
+                assert_eq!(after.phase_validate_failures, 4, "{row}: counted nothing");
             }
             Fresh::HumanNeeded => {
                 assert_eq!(route, "reopen", "{row}");
