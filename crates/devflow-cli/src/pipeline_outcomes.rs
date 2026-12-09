@@ -38,10 +38,6 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod reverify_route;
-#[expect(
-    unused_imports,
-    reason = "the plan read other routes take (54.7 plans 09, 11 and 12); drop this once one calls it"
-)]
 pub(crate) use reverify_route::read_plan_progress;
 
 /// Route a `GateInfra` outcome (ResourceKilled/AgentUnavailable) — bumps
