@@ -45,6 +45,8 @@ mod config_parse;
 
 mod wait_for;
 
+mod verb_line;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",
@@ -795,14 +797,14 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let follow = commands::gate_answer(
+                let answered = commands::gate_answer(
                     &root,
                     phase,
                     stage,
                     &gate_id,
                     &answer_choice(option, text)?,
                 )?;
-                follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
+                verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Show {
                 phase,

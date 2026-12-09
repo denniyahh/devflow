@@ -23,6 +23,7 @@ use crate::preflight::{
     print_fallback_notice_to, validate_fallback_agent, validate_fallback_agent_from_config,
 };
 use crate::staleness::{enforce_build_staleness, run_git_stdout};
+use crate::verb_line::{Confirmation, Pickup, answer_taken};
 use devflow_core::agent;
 use devflow_core::agent_result;
 use devflow_core::agents;
@@ -4812,17 +4813,11 @@ fn gate_respond_answered_by(
             "via": "cli",
         }),
     );
-    let pickup = if waiter_is_live(project_root, phase, stage, &observed) {
-        response_pickup_message(WaiterStatus::Live).to_owned()
-    } else {
-        format!(
-            "response was written, but no registered waiter will act. {}",
-            no_waiter_repair(phase)
-        )
-    };
+    let pickup = written_pickup(project_root, phase, stage, &observed);
     let mut report = format!(
-        "{} gate for phase {phase} {stage} — response was written; {pickup} (response at {})\n",
+        "{} gate for phase {phase} {stage} — response was written; {} (response at {})\n",
         kind.past_tense(),
+        pickup.1,
         path.display()
     );
     for line in answer_route_lines(
@@ -4847,15 +4842,19 @@ pub(crate) fn gate_answer(
     stage: Option<Stage>,
     gate_id: &str,
     choice: &QuestionChoice,
-) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
     let answered = GateId::parse(gate_id)?;
     let (cursor, launch) = follow_start(project_root, phase);
-    gate_answer_report(project_root, phase, stage, gate_id, choice)?;
-    Ok(Some(crate::wait::WaitFrom::After {
-        cursor,
-        launch,
-        answered: Some(answered),
-    }))
+    let (_, confirmation) =
+        gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())?;
+    Ok(Some((
+        confirmation,
+        crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered: Some(answered),
+        },
+    )))
 }
 
 /// The command that answers the question gate `gate_id` at `phase`'s `stage`. It names
@@ -4874,6 +4873,7 @@ pub(crate) fn question_answer_line(phase: PhaseId, stage: Stage, gate_id: &GateI
 /// waiter, a gate that is not a question, and an option the question did not
 /// offer (exact string equality). A text answer, empty included, skips the
 /// option check.
+#[cfg(test)]
 pub(crate) fn gate_answer_report(
     project_root: &Path,
     phase: PhaseId,
@@ -4882,6 +4882,7 @@ pub(crate) fn gate_answer_report(
     choice: &QuestionChoice,
 ) -> Result<String, CliError> {
     gate_answer_report_by(project_root, phase, stage, gate_id, choice, answerer())
+        .map(|(report, _)| report)
 }
 
 /// [`gate_answer_report`] answering as `answerer`, the resolver's result: a
@@ -4893,7 +4894,7 @@ fn gate_answer_report_by(
     gate_id: &str,
     choice: &QuestionChoice,
     answerer: Result<String, CliError>,
-) -> Result<String, CliError> {
+) -> Result<(String, Confirmation), CliError> {
     let observed = GateId::parse(gate_id)?;
     let open = Gates::list_open(project_root);
     let stage = match stage {
@@ -4950,19 +4951,34 @@ fn gate_answer_report_by(
     });
     written[choice_key] = serde_json::Value::from(choice_value.as_str());
     events::emit(project_root, phase, "gate_response_written", written);
-    let pickup = if waiter_is_live(project_root, phase, stage, &observed) {
-        response_pickup_message(WaiterStatus::Live).to_owned()
-    } else {
-        format!(
+    let pickup = written_pickup(project_root, phase, stage, &observed);
+    let report = format!(
+        "answered the question gate for phase {phase} {stage} with {answered_with} — {} \
+         (response at {})\n",
+        pickup.1,
+        path.display()
+    );
+    let confirmation = Confirmation::new(answer_taken(choice), stage, observed, pickup.0);
+    Ok((report, confirmation))
+}
+
+/// The post-write pickup of the answer to `stage`'s gate `observed`
+/// ([`crate::verb_line::pickup_after_write`]) and the report's wording of it.
+fn written_pickup(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+) -> (Pickup, String) {
+    let pickup = crate::verb_line::pickup_after_write(project_root, phase, stage, observed);
+    let wording = match pickup {
+        Pickup::Live => response_pickup_message(WaiterStatus::Live).to_owned(),
+        Pickup::NoWaiter => format!(
             "response was written, but no registered waiter will act. {}",
             no_waiter_repair(phase)
-        )
+        ),
     };
-    Ok(format!(
-        "answered the question gate for phase {phase} {stage} with {answered_with} — {pickup} \
-         (response at {})\n",
-        path.display()
-    ))
+    (pickup, wording)
 }
 
 /// The route a written answer runs, as `gate approve`, `gate reject` and
@@ -5225,7 +5241,12 @@ fn gate_answer_error(error: GateError) -> CliError {
 /// A writer may read the registration the instant it sees a gate file, because
 /// every waiter registers before it publishes ([`Gates::open_registered`], which
 /// every gate wait uses from 50.1-14).
-fn waiter_is_live(project_root: &Path, phase: PhaseId, stage: Stage, observed: &GateId) -> bool {
+pub(crate) fn waiter_is_live(
+    project_root: &Path,
+    phase: PhaseId,
+    stage: Stage,
+    observed: &GateId,
+) -> bool {
     match Gates::waiter_status(project_root, phase, stage, observed) {
         Ok(status) => status == WaiterStatus::Live,
         Err(error) => {
@@ -5238,7 +5259,7 @@ fn waiter_is_live(project_root: &Path, phase: PhaseId, stage: Stage, observed: &
     }
 }
 
-fn no_waiter_repair(phase: PhaseId) -> String {
+pub(crate) fn no_waiter_repair(phase: PhaseId) -> String {
     format!(
         "run `devflow resume --phase {phase}` to continue the run, or `devflow discard --phase \
          {phase}` to remove it (its state, gate files, worktree and branch)"

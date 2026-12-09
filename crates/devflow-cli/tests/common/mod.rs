@@ -1064,7 +1064,16 @@ pub fn follow_to_a_stop_with(
     answered: Option<&str>,
 ) -> (i32, String) {
     let mut code = first.status.code().expect("the verb exited with a code");
-    let mut line = the_one_stdout_line(&first);
+    let first_line = the_one_stdout_line(&first);
+    if let Some(gate) = answered
+        && first_line.contains(CONFIRMATION)
+    {
+        assert!(
+            first_line.contains(gate),
+            "the confirmation does not name the gate it answered ({gate}): {first_line}"
+        );
+    }
+    let mut line = the_stop_clause(&first_line, phase);
     let mut calls = 0;
     while code == STILL_RUNNING {
         assert!(
@@ -1092,11 +1101,29 @@ pub fn follow_to_a_stop_with(
     (code, line)
 }
 
+/// What a gate verb's line says between the answer taken and its gate (#475, D-13).
+const CONFIRMATION: &str = " taken at the ";
+
+/// The run's stop as a gate verb's one line reports it (#475, D-13): the text after the
+/// first `; ` that follows the first ` taken at the `, re-prefixed `phase {phase}: `. A
+/// line with no confirmation (any verb or `devflow wait` line but an answer's) comes
+/// back unchanged.
+pub fn the_stop_clause(line: &str, phase: &str) -> String {
+    let Some(at) = line.find(CONFIRMATION) else {
+        return line.to_owned();
+    };
+    let after = &line[at + CONFIRMATION.len()..];
+    match after.find("; ") {
+        Some(join) => format!("phase {phase}: {}", &after[join + 2..]),
+        None => line.to_owned(),
+    }
+}
+
 /// Rule case 2 of the e2e adaptation (#376): a verb whose agent parks by design
 /// exits 75 with the still-running line, naming `devflow wait --phase N`, as its
 /// only stdout line; that line.
 pub fn the_still_running_line(output: &Output, phase: &str) -> String {
-    let line = the_one_stdout_line(output);
+    let line = the_stop_clause(&the_one_stdout_line(output), phase);
     assert_eq!(output.status.code(), Some(STILL_RUNNING), "{line}");
     assert!(
         line.starts_with(&format!("phase {phase}: still running")),

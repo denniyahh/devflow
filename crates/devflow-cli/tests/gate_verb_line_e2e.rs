@@ -162,3 +162,17 @@ fn gate_answer_prints_one_line_confirming_the_option() {
     );
     registration.finish();
 }
+
+/// The e2e helpers read a gate verb's run stop through `the_stop_clause`: the text after
+/// the confirmation, re-prefixed with the phase; any other line comes back unchanged.
+#[test]
+fn the_stop_clause_drops_the_confirmation() {
+    let verb = "phase 7: answer \"x\" taken at the code gate g-1; still running in code — \
+                call `devflow wait --phase 7`";
+    assert_eq!(
+        common::the_stop_clause(verb, "7"),
+        "phase 7: still running in code — call `devflow wait --phase 7`"
+    );
+    let wait = "phase 7: still running in code — call `devflow wait --phase 7` again";
+    assert_eq!(common::the_stop_clause(wait, "7"), wait);
+}
