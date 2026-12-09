@@ -13323,6 +13323,64 @@ mod tests {
         }
     }
 
+    /// The supervision label the runner gives `agent`'s Code stage launched
+    /// with `shape`.
+    fn code_launch_label(agent: AgentKind, shape: StageShape) -> &'static str {
+        let mut state = State::new(
+            PhaseId::new(7),
+            agent,
+            Mode::Auto,
+            Path::new("/work/project").to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        runner_stage_spec(StageLaunch {
+            state,
+            program: "agent".to_string(),
+            args: Vec::new(),
+            extra_env: Vec::new(),
+            archived_stage: None,
+            launch: shape,
+            relaunch: None,
+            overrides: Vec::new(),
+        })
+        .io
+        .label()
+    }
+
+    /// #378: Codex's trial verdict is `progressive` (54.7-378-TRIAL.md), so its
+    /// capture launch carries the idle window.
+    #[test]
+    fn a_codex_code_launch_gets_the_shape_its_trial_verdict_names() {
+        assert_eq!(
+            code_launch_label(AgentKind::Codex, StageShape::Capture),
+            "capture_idle"
+        );
+    }
+
+    /// #378: pi's trial verdict is `final-only` (54.7-378-TRIAL.md): capture
+    /// growth would kill its healthy long runs, so it keeps the plain capture.
+    #[test]
+    fn a_pi_code_launch_gets_the_shape_its_trial_verdict_names() {
+        assert_eq!(
+            code_launch_label(AgentKind::Pi, StageShape::Capture),
+            "capture"
+        );
+    }
+
+    /// Control: Claude keeps the stream shape.
+    #[test]
+    fn a_claude_code_launch_keeps_the_stream_shape() {
+        assert_eq!(
+            code_launch_label(
+                AgentKind::Claude,
+                StageShape::Stream {
+                    prompt: "prompt".to_string()
+                }
+            ),
+            "stream"
+        );
+    }
+
     /// Append `lines` to the event log under `root`, in order.
     fn append_events(root: &Path, lines: &[serde_json::Value]) {
         use std::io::Write as _;
