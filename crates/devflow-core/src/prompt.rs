@@ -2251,6 +2251,75 @@ mod tests {
         );
     }
 
+    /// Both renderers' Plan prompt for `phase`, labelled.
+    fn both_plan_prompts(phase: PhaseId) -> [(&'static str, String); 2] {
+        let intent = StageIntent::for_stage(Stage::Plan, phase);
+        [
+            ("claude style", render_claude_style(&intent)),
+            (
+                "workflow style",
+                render_workflow_style(&intent, "/workflows"),
+            ),
+        ]
+    }
+
+    /// D-05 (#460): a PLAN.md on disk is not a finished Plan. Both renderers
+    /// check GSD's completion signal (every plan committed, read with
+    /// untracked files shown, and STATE.md recording the phase as ready to
+    /// execute) and otherwise say planning did not finish.
+    #[test]
+    fn plan_prompt_treats_only_a_completed_plan_as_done() {
+        for (label, prompt) in both_plan_prompts(PhaseId::new(9)) {
+            assert!(
+                prompt.contains("git status --porcelain --untracked-files=all"),
+                "{label}: no `git status --porcelain --untracked-files=all` commit check: {prompt}"
+            );
+            assert!(
+                prompt.contains("READY TO EXECUTE"),
+                "{label}: no STATE.md `READY TO EXECUTE` check: {prompt}"
+            );
+            assert!(
+                prompt.contains("planning did not finish"),
+                "{label}: no `planning did not finish` arm: {prompt}"
+            );
+        }
+    }
+
+    /// D-05 control: a completed Plan still no-ops with the exact success
+    /// line, in both renderers.
+    #[test]
+    fn plan_prompt_keeps_the_idempotent_branch_for_a_completed_plan() {
+        for (label, prompt) in both_plan_prompts(PhaseId::new(9)) {
+            for fragment in [
+                "09-*PLAN.md",
+                "Do NOT run",
+                "do NOT ask for input",
+                "DEVFLOW_RESULT: {\"status\": \"success\"}",
+            ] {
+                assert!(
+                    prompt.contains(fragment),
+                    "{label}: missing `{fragment}`: {prompt}"
+                );
+            }
+        }
+    }
+
+    /// #460: after the discussion, a plan file on disk alone is not a
+    /// finished Plan, so the recheck runs the completion check instead.
+    #[test]
+    fn the_no_plan_branch_recheck_points_at_the_completion_check() {
+        for (label, prompt) in both_plan_prompts(PhaseId::new(9)) {
+            assert!(
+                !prompt.contains("If it now finds a plan, the stage's work is done"),
+                "{label}: the recheck still treats a found plan as done: {prompt}"
+            );
+            assert!(
+                prompt.contains("run the completion check above again"),
+                "{label}: the recheck does not run the completion check: {prompt}"
+            );
+        }
+    }
+
     /// D-02 control: the gaps Plan pass runs with the phase's plans already
     /// written, so neither style carries the discuss branch.
     #[test]
