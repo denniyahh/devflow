@@ -4563,7 +4563,7 @@ const ANSWERED_BY_ENV: &str = "DEVFLOW_ANSWERED_BY";
 const AGENT_NAME_MAX: usize = 32;
 
 /// Who is answering a gate: [`answerer_from`] over this process's environment.
-fn answerer() -> Result<String, CliError> {
+pub(crate) fn answerer() -> Result<String, CliError> {
     answerer_from(
         std::env::var_os("DEVFLOW_ANSWERED_BY"),
         std::env::var("USER").ok(),
@@ -4697,7 +4697,10 @@ pub(crate) fn gate_respond(
 
 /// Where an answer verb's follow starts (D-05, M2): the event log's end and the run's
 /// current launch, read before the answer is written.
-fn follow_start(project_root: &Path, phase: PhaseId) -> (crate::wait::LogCursor, Option<String>) {
+pub(crate) fn follow_start(
+    project_root: &Path,
+    phase: PhaseId,
+) -> (crate::wait::LogCursor, Option<String>) {
     let cursor = crate::wait::LogCursor::at_end(project_root);
     let launch = workflow::load_state(project_root, phase)
         .ok()
@@ -5120,7 +5123,7 @@ fn answer_route_lines(
 }
 
 /// The id of the open gate at `phase` + `stage`, from an already-fetched listing.
-fn open_gate_id_at_stage(
+pub(crate) fn open_gate_id_at_stage(
     open: &[OpenGate],
     phase: PhaseId,
     stage: Stage,
@@ -5156,7 +5159,7 @@ pub(crate) fn gate_file_id(
 /// (its waiter finishes it, and `close` removes only abandoned ones), so reading
 /// liveness first would report a changed gate as a missing waiter, or, while the
 /// old waiter still lives, as a live one.
-fn require_gate_file_names(
+pub(crate) fn require_gate_file_names(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
@@ -5213,7 +5216,7 @@ fn classify_listed_gate(project_root: &Path, gate: &OpenGate) -> ListedGate {
 
 /// The liveness half of [`gate_respond`] (D-04). With no registered waiter there is
 /// nothing to act on an answer, so none is written.
-fn refuse_a_gate_with_no_waiter(
+pub(crate) fn refuse_a_gate_with_no_waiter(
     project_root: &Path,
     phase: PhaseId,
     stage: Stage,
