@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Phase 54.7 context gathered
-last_updated: "2026-12-09T00:10:40.086Z"
+stopped_at: Completed 54.7-01-PLAN.md
+last_updated: "2026-12-09T00:29:30.471Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: baf3da7f65dde4e9350f4bb7116251be1065e86a
+state_head: a2e3ef3e0e49245be6ecaa204afb8ca7b568a956
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 208
+  completed_plans: 209
   percent: 6
 ---
 
@@ -179,8 +179,8 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 1 of 14
-Status: Executing Phase 54.7
+Plan: 2 of 14
+Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
 
@@ -1250,6 +1250,10 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.6]: 54.6-25: ends_torn opens its own read handle; an unreadable log is not torn, so a write-only log takes its event without a prefix (prefix and line stay one write_all)
 - [Phase 54.6]: 54.6-25: follow_poll keeps dropping finish's error; finish now resets before writing, which makes that harmless
 - [Phase 54.6]: 54.6-26: cut-pr-branch removal and leak audit read names NUL-delimited; classifier and unmerged lists use core.quotePath=false (a name still quoted there fails safe)
+- [Phase 54.7]: 54.7-01: #315 not live on 8cc9831 (three reproductions green, no 51-era supervisor path in production)
+- [Phase 54.7]: 54.7-01: #278 bounded on 8cc9831 (FailureCap at round 3 without progress, round 10 with progress)
+- [Phase 54.7]: 54.7-01: Open Question 4 - a failed ambiguous re-drive launch counts two infra failures
+- [Phase 54.7]: 54.7-01: liveness #306 LIVE, #167 LIVE, #378 LIVE, #215 GUARDED (fix half: post-exit orphan check)
 
 ## Roadmap Evolution
 
@@ -1567,12 +1571,13 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P24 | 7min | 2 tasks | 1 files |
 | Phase 54.6 P25 | 15min | 3 tasks | 4 files |
 | Phase 54.6 P26 | 12min | 2 tasks | 2 files |
+| Phase 54.7 P01 | 16 min | 3 tasks | 3 files |
 
 ## Session
 
-**Last session:** 2026-12-08T19:03:32.799Z
-**Stopped at:** Phase 54.7 context gathered
-**Resume file:** .planning/phases/54.7-unattended-dead-ends/54.7-CONTEXT.md
+**Last session:** 2026-12-09T00:29:24.071Z
+**Stopped at:** Completed 54.7-01-PLAN.md
+**Resume file:** None
 
 ## Operator Next Steps
 
