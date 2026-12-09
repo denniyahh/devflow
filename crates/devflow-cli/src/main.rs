@@ -49,6 +49,8 @@ mod verb_line;
 
 mod code_gaps;
 
+mod gate_signoff;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "devflow",
