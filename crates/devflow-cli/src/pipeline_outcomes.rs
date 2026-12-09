@@ -12522,4 +12522,43 @@ mod tests {
         let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
         assert_reverified_without_a_gate(root, phase, "the rerun");
     }
+
+    // ---- 54.7-04 (#306, D-11): GSD's runtime files do not dirty the tree ----
+
+    /// Write `contents` to `relative` under `root`, creating its parents.
+    fn write_file(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    /// A repo with one commit, plus `.planning/` holding GSD's runtime files.
+    #[test]
+    fn read_tree_ignores_gsd_runtime_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        repo_with_head(root);
+        write_file(root, ".planning/state.json", "{}");
+        write_file(root, ".planning/milestone.lock", "lock");
+        write_file(root, ".gsd/dispatch-isolation-sentinel.json", "{}");
+        assert_eq!(read_tree(root), TreeRead::Clean, "untracked runtime files");
+
+        git_in(root, &["add", "-f", ".planning/state.json"]);
+        git_in(
+            root,
+            &["add", "-f", ".gsd/dispatch-isolation-sentinel.json"],
+        );
+        git_in(root, &["commit", "-q", "-m", "track the runtime files"]);
+        write_file(root, ".planning/state.json", "{\"changed\":true}");
+        write_file(
+            root,
+            ".gsd/dispatch-isolation-sentinel.json",
+            "{\"changed\":true}",
+        );
+        assert_eq!(
+            read_tree(root),
+            TreeRead::Clean,
+            "tracked runtime files modified in place"
+        );
+    }
 }
