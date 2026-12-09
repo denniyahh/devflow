@@ -1202,6 +1202,32 @@ mod tests {
         );
     }
 
+    /// A window longer than the question bound (the capture shape's 1800 s)
+    /// runs its full length while a question is open, and the kill at its end
+    /// names the open gate (#378).
+    #[test]
+    fn a_single_window_longer_than_its_question_bound_is_not_cut_by_an_open_question() {
+        let window = Budget {
+            class: BudgetClass::SingleWindow,
+            limit: secs(1800),
+            item: None,
+        };
+        let hold = Some(("g-1", QUESTION_BOUND));
+        assert_eq!(
+            judge_wake(&window, hold, secs(1000), secs(1005)),
+            Wake::Wait(secs(800)),
+            "an open question cut a window longer than its bound"
+        );
+        let wake = judge_wake(&window, hold, secs(1800), secs(1805));
+        let Wake::Kill(kill) = wake else {
+            panic!("a silence of the full window with the gate open was not killed: {wake:?}");
+        };
+        assert_eq!(
+            kill.text(),
+            "single window budget 1800s, silent 1800s, open: question gate g-1, age 1800s"
+        );
+    }
+
     #[test]
     fn a_kill_text_bounds_an_agent_supplied_tool_name() {
         let name = format!("{}\u{1b}{}", "x".repeat(10), "x".repeat(189));
