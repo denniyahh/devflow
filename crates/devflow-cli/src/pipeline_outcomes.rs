@@ -8257,6 +8257,100 @@ mod tests {
         );
     }
 
+    /// A Code-stage state for `phase` whose GSD stub answers `replies` in
+    /// order: the first to `code_gaps::after_code_failure`'s read, the next
+    /// to the fresh read an approve makes.
+    fn code_failure_state(root: &Path, phase: PhaseId, replies: &[&str]) -> (State, GsdStub) {
+        init_repo(root);
+        let gsd = validate_evidence(root, phase, replies);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+        (state, gsd)
+    }
+
+    /// Run `handler` on another thread; approve the first gate it opens at
+    /// `stage`, then abort any gate it opens there after that, so a reopen
+    /// ends the test instead of hanging it. Returns each gate file as it was
+    /// when answered, with the state on disk at that moment, and the state on
+    /// disk once `handler` returned (`None` when an abort cleared it).
+    fn approve_then_abort_reopens(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        handler: impl FnOnce() + Send,
+    ) -> (Vec<(serde_json::Value, State)>, Option<State>) {
+        const SETTLES_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+        let gate_path = Gates::gate_path(root, phase, stage);
+        let started = std::time::Instant::now();
+        let seen = std::thread::scope(|scope| {
+            let waiter = scope.spawn(handler);
+            let mut seen: Vec<(serde_json::Value, State)> = Vec::new();
+            while !waiter.is_finished() {
+                assert!(
+                    started.elapsed() < SETTLES_WITHIN,
+                    "the handler did not return within {SETTLES_WITHIN:?}; events: {:?}",
+                    phase_events(root, phase)
+                );
+                let current = std::fs::read_to_string(&gate_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+                if let Some(gate) = current
+                    && seen
+                        .iter()
+                        .all(|(old, _)| old["gate_id"] != gate["gate_id"])
+                {
+                    let at_gate = workflow::load_state(root, phase).unwrap();
+                    let answer = if seen.is_empty() {
+                        approve_answer()
+                    } else {
+                        abort_answer()
+                    };
+                    answer_open_gate(root, phase, stage, &answer).unwrap();
+                    seen.push((gate, at_gate));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            waiter.join().unwrap();
+            seen
+        });
+        (seen, workflow::load_state(root, phase).ok())
+    }
+
+    /// #339 (D-04): approving the GapsFound gate a Code failure opened, over a
+    /// fresh `gaps_found`, takes the existing gap loop from Code: the run moves
+    /// to Plan with the gap-closure marker set, and Plan launches the gaps pass.
+    #[test]
+    fn approving_a_gaps_found_gate_at_code_starts_the_gaps_plan_pass() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::approving_a_gaps_found_gate_at_code_starts_the_gaps_plan_pass",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(3393);
+        let gaps = gsd_says(GsdStatus::GapsFound);
+        let (mut state, _gsd) = code_failure_state(root, phase, &[gaps, gaps]);
+        let (gates, after) = approve_then_abort_reopens(root, phase, Stage::Code, || {
+            let _ = crate::code_gaps::after_code_failure(root, &mut state, Some("failed".into()));
+        });
+        assert_eq!(gates[0].0["gate_kind"], "gaps_found", "{:?}", gates[0].0);
+        let moved = after.expect("the run is still on record after the approve");
+        assert_eq!(
+            moved.stage.to_string(),
+            "plan",
+            "approve moves Code to Plan"
+        );
+        assert!(moved.gap_closure_pass, "the gap-closure marker is set");
+        let claude = devflow_core::agents::driver_for(AgentKind::Claude);
+        let launched = crate::pipeline_launch::default_stage_prompt(&moved, claude.as_ref());
+        assert!(
+            launched.contains(&format!("/gsd-plan-phase {phase} --gaps")),
+            "Plan launches the gaps Plan pass: {launched}"
+        );
+    }
+
     /// Run `handler` on another thread; answer each gate it opens at `stage`,
     /// in order, with `answers` (each new gate is told apart by its id), and
     /// wait for `handler`. Returns each gate file as it was when answered.
