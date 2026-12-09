@@ -19,6 +19,7 @@ use crate::commands::phase_artifact_on_base;
 use crate::pipeline_gate::{abort, abort_recorded, run_gate};
 use crate::pipeline_launch::close_gate;
 use crate::pipeline_launch::commit;
+use crate::pipeline_outcomes::read_plan_progress;
 use crate::pipeline_outcomes::truncate_reason;
 use crate::pipeline_outcomes::{Answer, ApproveRoute, StatusLessStep};
 use devflow_core::gates::GateKind;
@@ -1019,7 +1020,19 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
             ConditionState::Undetermined(format!("{reason}, but Code expects them"))
         };
     }
-    if plans.human_only().next().is_some() {
+    if plans.human_only().next().is_none() {
+        return ConditionState::Holds;
+    }
+    // #432: only a human-only plan GSD still lists as incomplete blocks; one
+    // already executed (its checkpoint handled) does not.
+    let still_to_run = match read_plan_progress(launch_root, state.phase) {
+        Ok(progress) => plans
+            .with_progress(&progress)
+            .human_only()
+            .any(|plan| plan.executed == Some(false)),
+        Err(_) => true,
+    };
+    if still_to_run {
         return ConditionState::DoesNotHold(
             "a plan declares a `blocking-human` gate or a `human-action` checkpoint, which \
              no mode auto-approves (checkpoints.md rule 6)"
@@ -3364,8 +3377,13 @@ mod tests {
             phase,
             "---\nphase: probe\n---\n\n<task type=\"checkpoint:human-verify\" gate=\"blocking-human\">\n</task>\n",
         );
+        // GSD lists the plan as still to run, so the refusal is rule 6's
+        // DoesNotHold and not a failed plan read.
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[&plan_file_for_phase(phase)]));
 
         let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("DOES NOT HOLD"), "{err}");
         assert!(
             err.contains("no plan declares a human-only checkpoint"),
             "{err}"
