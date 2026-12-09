@@ -421,7 +421,10 @@ enum GateCmd {
     ///
     /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
-    /// printing that one line; the gate it answered is never reported back as the stop.
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
     Approve {
         /// Phase whose gate to approve.
         phase: PhaseId,
@@ -445,7 +448,10 @@ enum GateCmd {
     ///
     /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
-    /// printing that one line; the gate it answered is never reported back as the stop.
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
     Reject {
         /// Phase whose gate to reject.
         phase: PhaseId,
@@ -489,7 +495,10 @@ enum GateCmd {
     ///
     /// It writes the answer, then waits up to 8 s for the run's next stop (the bound
     /// covers that wait, not the answer) and exits 0, 1 or 75 like `devflow wait`,
-    /// printing that one line; the gate it answered is never reported back as the stop.
+    /// printing one line: the answer taken (`<answer> taken at the <stage> gate <id>`),
+    /// then, after `; `, the run's next stop as `devflow wait` reports it. When the answer
+    /// was written but no waiter will act, the line names the repair and it exits 1. The
+    /// gate it answered is named only as the answer taken, never reported back as the stop.
     #[command(group(
         clap::ArgGroup::new("choice")
             .required(true)
