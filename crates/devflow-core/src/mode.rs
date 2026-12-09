@@ -426,6 +426,21 @@ mod tests {
         );
     }
 
+    /// #339 (D-04): the move a Code gaps gate's approve makes, Code -> Plan,
+    /// keeps the streak inside a gap-closure pass, as Validate -> Plan does.
+    /// Outside one it still resets.
+    #[test]
+    fn a_code_to_plan_move_in_a_gap_closure_pass_keeps_the_failure_count() {
+        assert!(
+            !transition_resets_consecutive_failures(Stage::Code, Stage::Plan, true),
+            "Code -> Plan inside a gap-closure pass keeps the streak"
+        );
+        assert!(
+            transition_resets_consecutive_failures(Stage::Code, Stage::Plan, false),
+            "control: outside a gap-closure pass Code -> Plan resets the streak"
+        );
+    }
+
     #[test]
     fn made_progress_treats_no_prior_record_as_progress() {
         // No prior record with a zero current count: the state of a
