@@ -3384,6 +3384,59 @@ mod tests {
         );
     }
 
+    /// The plan file [`write_plan_for_phase`] writes for `phase`.
+    fn plan_file_for_phase(phase: PhaseId) -> String {
+        format!("{}-01-PLAN.md", phase.padded())
+    }
+
+    /// GSD's `init.execute-phase` reply for a found phase listing `incomplete`.
+    fn init_reply_listing(incomplete: &[&str]) -> String {
+        let listed = serde_json::to_string(incomplete).unwrap();
+        format!(
+            r#"{{"phase_found":true,"phase_dir":"p","incomplete_plans":{listed},"incomplete_count":{}}}"#,
+            incomplete.len()
+        )
+    }
+
+    /// A phase whose fixture plan declares a `blocking-human` gate.
+    fn blocking_human_fixture(phase: PhaseId) -> (tempfile::TempDir, State) {
+        let (dir, state) = viable_unattended_fixture(phase);
+        write_plan_for_phase(
+            dir.path(),
+            phase,
+            "---\nphase: probe\n---\n\n<task type=\"checkpoint:human-verify\" gate=\"blocking-human\">\n</task>\n",
+        );
+        (dir, state)
+    }
+
+    /// #432: once GSD counts the human-only plan as executed (the operator
+    /// handled its checkpoint and it was summarized), a relaunch is not refused.
+    #[test]
+    fn a_summarized_blocking_human_plan_does_not_refuse_an_unattended_launch() {
+        let (dir, state) = blocking_human_fixture(PhaseId::new(89));
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[]));
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(
+            result.is_ok(),
+            "a human-only plan GSD counts as executed must not refuse: {result:?}"
+        );
+    }
+
+    /// #432 must-trip: the same plan still listed as incomplete refuses.
+    #[test]
+    fn an_unsummarized_blocking_human_plan_still_refuses() {
+        let phase = PhaseId::new(90);
+        let (dir, state) = blocking_human_fixture(phase);
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(&init_reply_listing(&[&plan_file_for_phase(phase)]));
+
+        let err = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+        assert!(err.contains("no mode auto-approves"), "{err}");
+        assert!(err.contains("rule 6"), "{err}");
+    }
+
     /// Without this, "refuse on anything that is not a definite pass" would
     /// refuse every launch made before the phase was planned, and the check
     /// would be unusable at the stage where refusing is cheapest.
