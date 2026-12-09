@@ -1025,13 +1025,21 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
     }
     // #432: only a human-only plan GSD still lists as incomplete blocks; one
     // already executed (its checkpoint handled) does not.
-    let still_to_run = match read_plan_progress(launch_root, state.phase) {
-        Ok(progress) => plans
-            .with_progress(&progress)
-            .human_only()
-            .any(|plan| plan.executed == Some(false)),
-        Err(_) => true,
+    let progress = match read_plan_progress(launch_root, state.phase) {
+        Ok(progress) => progress,
+        Err(failure) => {
+            return ConditionState::Undetermined(format!(
+                "rule 6: a plan declares a human-only checkpoint and `gsd query \
+                 init.execute-phase {}` failed ({}), so whether it still runs is unknown",
+                state.phase,
+                failure.label()
+            ));
+        }
     };
+    let still_to_run = plans
+        .with_progress(&progress)
+        .human_only()
+        .any(|plan| plan.executed == Some(false));
     if still_to_run {
         return ConditionState::DoesNotHold(
             "a plan declares a `blocking-human` gate or a `human-action` checkpoint, which \
