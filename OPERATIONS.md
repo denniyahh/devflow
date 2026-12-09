@@ -1182,6 +1182,19 @@ never receives the variable.
 | `DEVFLOW_E2E_CHILD_TIMEOUT_SECS` | 90 | Test-only: bounds `gate_sweep_e2e.rs`'s patience with a spawned `devflow __runner` child so CI cannot hang indefinitely; not read by any production code path |
 | `DEVFLOW_E2E_POLL_BUDGET_SECS` | 10 (30 when CI is set) | Test-only: the polling budget of `phase7_cli.rs`'s wait helpers; a timeout names the budget used; not read by any production code path |
 
+Only Claude and Antigravity read an idle-timeout variable, each its own. Codex, pi,
+OpenCode and Hermes read none, Claude's included (#378). Codex, whose capture-shape
+output was measured to grow at each tool call's start and end, gets a fixed 1800 s
+(30 minute) idle window on the capture shape: a stage whose stdout and stderr captures
+both stop growing for that long is ended and recorded as an idle timeout, its reason naming
+`single window budget 1800s`. 1800 s is the stream shape's extended budget, above the
+longest declared Bash timeout measured in real stages (1550 s, 1610 s with its margin).
+An open question gate for the stage never shortens it. pi gets no window: it writes
+only when it exits, so capture growth cannot tell a long healthy run from a hung one,
+and in the trial it ended a never-returning tool call on its own after 31 s (a hung
+tool call only, not a hung model turn). OpenCode and Hermes are out of scope here,
+tracked in #492.
+
 ## `.devflow/` file inventory
 
 | File | What it is |
