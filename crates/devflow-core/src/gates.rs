@@ -34,6 +34,9 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
+mod decision;
+pub use decision::GateDecision;
+
 /// The gate request DevFlow writes when it pauses for a human decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFile {
@@ -846,6 +849,7 @@ impl Gates {
             observed,
             &response,
             Some(choice),
+            None,
             || {},
         )
     }
@@ -1464,12 +1468,15 @@ impl Gates {
             observed,
             response,
             None,
+            None,
             before_publish,
         )
     }
 
     /// [`answer_with_hook`](Self::answer_with_hook), with a question's `choice`
-    /// under its own top-level key of the published body when there is one.
+    /// and an answer's [`GateDecision`] each under its own top-level key of the
+    /// published body when there is one.
+    #[allow(clippy::too_many_arguments)]
     fn publish_answer_with_hook(
         project_root: &Path,
         phase: PhaseId,
@@ -1477,6 +1484,7 @@ impl Gates {
         observed: &GateId,
         response: &GateResponse,
         choice: Option<&QuestionChoice>,
+        decision: Option<GateDecision>,
         before_publish: impl FnOnce(),
     ) -> Result<PathBuf, GateError> {
         if response.approved && response.abort {
@@ -1500,6 +1508,7 @@ impl Gates {
         let body = WithChoice {
             answer: &answer,
             choice,
+            decision,
         };
         publish_response_exclusive(&path, &serde_json::to_string_pretty(&body)?, phase, stage)?;
         info!(
@@ -1800,10 +1809,11 @@ fn consume_preanswer(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let answer = GateAnswer {
-        gate_id: gate.to_string(),
-        response: serde_json::from_slice(&bytes)?,
-    };
+    // The pre-answer's other top-level keys (a `decision`) are kept, so a test
+    // can pre-answer with any body a verb publishes.
+    let mut answer: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    serde_json::from_value::<GateResponse>(serde_json::Value::Object(answer.clone()))?;
+    answer.insert("gate_id".to_string(), gate.to_string().into());
     publish_response_exclusive(
         &Gates::answer_path(project_root, phase, stage, gate),
         &serde_json::to_string_pretty(&answer)?,
@@ -2584,13 +2594,16 @@ struct QuestionKey {
 }
 
 /// An answer body as published: the [`GateAnswer`], plus a question's choice
-/// under its own key. A reader of [`GateAnswer`] ignores the extra key.
+/// and an answer's decision, each under its own key. A reader of
+/// [`GateAnswer`] ignores the extra keys.
 #[derive(Serialize)]
 struct WithChoice<'a> {
     #[serde(flatten)]
     answer: &'a GateAnswer,
     #[serde(skip_serializing_if = "Option::is_none")]
     choice: Option<&'a QuestionChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision: Option<GateDecision>,
 }
 
 /// The `choice` key of an answer body, read on its own.

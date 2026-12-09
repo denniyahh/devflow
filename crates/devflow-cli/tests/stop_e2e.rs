@@ -215,8 +215,14 @@ fn gate_approve_takes_the_id_gate_list_shows_and_refuses_a_replaced_one() {
     let answered = approve_with(g2.as_str());
     // Rule case 1 (#376): the approve writes its answer, then follows; this fixture
     // plants a gate with no run state, so the follow reports no run (exit 1).
+    // #475 (D-13): the line confirms the approve before the follow's stop.
+    let line = common::the_one_stdout_line(&answered);
+    assert!(
+        line.contains(&format!("approve taken at the validate gate {g2}; ")),
+        "{line}"
+    );
     assert_eq!(
-        common::the_one_stdout_line(&answered),
+        common::the_stop_clause(&line, &phase.to_string()),
         format!("phase {phase}: no run and no record of one"),
         "{}",
         String::from_utf8_lossy(&answered.stderr)

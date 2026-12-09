@@ -23,6 +23,9 @@ const HARNESS_WINDOW: Duration = Duration::from_secs(10);
 /// D-03: the exit code of a run still running at the bound.
 const STILL_RUNNING: i32 = 75;
 
+/// How long `wait` sleeps between polls (`wait::WAIT_POLL`).
+const WAIT_POLL: Duration = Duration::from_millis(500);
+
 /// A state for `phase` at `stage` under `root`, the baseline captured so it reads as a
 /// prepared run, adjusted by `adjust`, saved.
 fn save_run(
@@ -60,9 +63,21 @@ fn wait_noting(
     phase: PhaseId,
     note: &dyn Fn() -> String,
 ) -> (std::process::Output, Duration) {
+    wait_with_args(home, root, phase, &[], note)
+}
+
+/// [`wait_noting`] with `extra` arguments after `--phase N`.
+fn wait_with_args(
+    home: &common::HermeticHome,
+    root: &Path,
+    phase: PhaseId,
+    extra: &[&str],
+    note: &dyn Fn() -> String,
+) -> (std::process::Output, Duration) {
     let started = Instant::now();
     let mut child = common::hermetic_devflow(home)
         .args(["wait", "--phase", &phase.to_string()])
+        .args(extra)
         .arg(root)
         .current_dir(root)
         .stdout(std::process::Stdio::piped())
@@ -172,6 +187,118 @@ fn wait_on_a_run_that_never_stops_exits_75_within_the_bound() {
     assert!(
         elapsed < HARNESS_WINDOW,
         "outlived the harness window: {elapsed:?}"
+    );
+}
+
+/// #477, D-00b: `--for 2` bounds one `wait` at 2 s instead of the default 8 s; a live
+/// run that reaches no stop is reported with exit 75 and one line after at least 2 s
+/// and before two polls past it.
+#[test]
+fn wait_for_two_on_a_run_that_never_stops_exits_75_after_two_seconds() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(477);
+    save_run(&root, phase, Stage::Code, |_| {});
+    let _hold = devflow_core::liveness::claim_runner_lock(&root, phase).expect("hold the lock");
+    let bound = Duration::from_secs(2);
+
+    let (output, elapsed) = wait_with_args(&home, &root, phase, &["--for", "2"], &String::new);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(lines.len(), 1, "{}", describe(&output));
+    assert!(
+        elapsed >= bound,
+        "returned early: {elapsed:?}\n{}",
+        describe(&output)
+    );
+    assert!(
+        elapsed < bound + WAIT_POLL * 2,
+        "overran the --for bound: {elapsed:?}\n{}",
+        describe(&output)
+    );
+}
+
+/// `devflow wait --phase N --for <value>` on a project with no run, which the parser
+/// refuses before anything is waited on: its output, asserted to fail with no stdout line.
+fn refused_wait_for(value: &str) -> std::process::Output {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let (output, _) = wait_with_args(
+        &home,
+        &root,
+        PhaseId::new(478),
+        &["--for", value],
+        &String::new,
+    );
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(output.stdout.is_empty(), "{}", describe(&output));
+    output
+}
+
+/// #477, D-00b: `--for 0` is refused with the message naming the range.
+#[test]
+fn wait_for_zero_is_refused_with_its_message() {
+    let output = refused_wait_for("0");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--for must be at least 1 second (1-600)"),
+        "{}",
+        describe(&output)
+    );
+}
+
+/// #477, D-00b: `--for 601`, one over the cap, is refused with the message naming the
+/// range.
+#[test]
+fn wait_for_six_hundred_and_one_is_refused_with_its_message() {
+    let output = refused_wait_for("601");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "--for is capped at 600 seconds (1-600); call devflow wait again to wait longer"
+        ),
+        "{}",
+        describe(&output)
+    );
+}
+
+/// #477, D-00b: with `--for 600` a run already at its open Validate gate is reported at
+/// once with exit 0, not after the bound.
+#[test]
+fn wait_for_six_hundred_returns_at_once_at_a_stop() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(479);
+    save_run(&root, phase, Stage::Validate, |state| {
+        state.gate_pending = true
+    });
+    Gates::write_gate(
+        &root,
+        phase,
+        Stage::Validate,
+        GateKind::HumanNeeded,
+        "sign off",
+    )
+    .unwrap();
+    let _hold = devflow_core::liveness::claim_runner_lock(&root, phase).expect("hold the lock");
+
+    let (output, elapsed) = wait_with_args(&home, &root, phase, &["--for", "600"], &String::new);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(stdout.lines().count(), 1, "{}", describe(&output));
+    assert!(
+        elapsed < WAIT_POLL + Duration::from_secs(1),
+        "took {elapsed:?}\n{}",
+        describe(&output)
     );
 }
 
@@ -950,7 +1077,16 @@ fn gate_approve_prints_exactly_one_stdout_line() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "{}", describe(&output));
     assert!(lines[0].contains("still running"), "{}", describe(&output));
-    assert!(!lines[0].contains(&gate_id), "{}", describe(&output));
+    assert!(
+        lines[0].contains(&format!("approve taken at the validate gate {gate_id}")),
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        !common::the_stop_clause(lines[0], &phase_arg).contains(&gate_id),
+        "{}",
+        describe(&output)
+    );
     registration.finish();
 }
 

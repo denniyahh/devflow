@@ -20,7 +20,6 @@
 //! cycle is NOT a wave-parallelism promise for future pipeline work.
 
 use crate::CliError;
-use crate::pipeline_gate::transition;
 use crate::pipeline_outcomes::{
     ValidateOutcome, classify_validate_outcome, gate_or_abort_infra, handle_infra_outcome,
     handle_rate_limited_outcome, handle_stage_failure, handle_validate_outcome, truncate_reason,
@@ -45,6 +44,8 @@ use devflow_core::{agent_result, agents, canary, events, gsd_config, mode, monit
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{info, warn};
+
+mod orphan_check;
 
 /// The prompt a launch with no override gives the agent, rendered by `driver`
 /// (Phase 51 D-09). At Code it replays the persisted fix pass
@@ -769,6 +770,25 @@ const STREAM_JSON_STAGES: &[Stage] = &[Stage::Plan, Stage::Code, Stage::Validate
 pub(crate) fn stream_launch_enabled(agent: AgentKind, stage: Stage) -> bool {
     matches!(agent, AgentKind::Claude | AgentKind::Antigravity)
         && STREAM_JSON_STAGES.contains(&stage)
+}
+
+/// Whether `agent`'s capture-shape launch carries an idle window
+/// ([`monitor::StageIo::CaptureIdle`], #378). Lists exactly the agents whose
+/// output verdict in `.planning/phases/54.7-unattended-dead-ends/54.7-378-TRIAL.md`
+/// is `progressive`, since a window on an agent that writes only at exit would
+/// kill its healthy long runs:
+///
+/// - Codex, listed: `codex: progressive` (growth 1 s, 0 s and 1 s after each
+///   tool call's end) and `codex-hang: hangs`; its longest in-tool silence
+///   (200 s) is under the window.
+/// - pi, unlisted: `pi: final-only` (writes only at exit) and
+///   `pi-hang: self-bounded` (it ended a never-returning tool call on its own,
+///   31 s after launch; this covers a hung tool call only).
+/// - OpenCode and Hermes, unlisted: out of scope for #378, tracked in #492
+///   (operator, 2026-12-08).
+/// - Claude and Antigravity run on the stream shape at every stream stage.
+pub(crate) fn capture_idle_enabled(agent: AgentKind) -> bool {
+    matches!(agent, AgentKind::Codex)
 }
 
 /// The stages whose launch may set GSD's `workflow._auto_chain_active` flag
@@ -1766,6 +1786,9 @@ fn runner_stage_spec(launch: StageLaunch) -> monitor::StageSpec {
     let io = match launch {
         StageShape::Stream { prompt } => monitor::StageIo::Stream {
             prompt,
+            idle_timeout: monitor::idle_timeout_setting_for(state.agent).timeout,
+        },
+        StageShape::Capture if capture_idle_enabled(state.agent) => monitor::StageIo::CaptureIdle {
             idle_timeout: monitor::idle_timeout_setting_for(state.agent).timeout,
         },
         StageShape::Capture => monitor::StageIo::Capture,
@@ -3358,7 +3381,7 @@ pub(crate) fn advance_with(
             // gap-closure plan before the gaps-only Code pass runs.
             // #305: only once its plan files are committed.
             Stage::Plan => crate::pipeline_outcomes::handle_plan_success(project_root, &mut state),
-            Stage::Code => transition(project_root, &mut state, Stage::Validate),
+            Stage::Code => orphan_check::after_code_success(project_root, &mut state),
             Stage::Validate => {
                 // 13b verdict-vs-ran + 18e: the Validate prompt now REQUIRES
                 // a verdict, so ONLY an explicit `verdict: pass` finishes
@@ -3395,6 +3418,12 @@ pub(crate) fn advance_with(
                 // validation failure (review concern 12).
                 Stage::Validate if !declared_checkpoint => {
                     handle_validate_outcome(project_root, &mut state, ValidateOutcome::Failed)
+                }
+                // #339 (D-04): a Code failure over GSD's `gaps_found` opens
+                // the GapsFound gate, whose approve takes the gap loop; a
+                // declared checkpoint keeps the failure gate naming it.
+                Stage::Code if !declared_checkpoint => {
+                    crate::code_gaps::after_code_failure(project_root, &mut state, reason)
                 }
                 // Every other failure (incl. Unknown, D-06) is never silent
                 // (WR-11): it always fires a gate + notify instead of
@@ -7882,6 +7911,23 @@ mod tests {
         advance_stage_with_capture(agent, stage, phase, write_capture)
     }
 
+    /// [`advance_failed_stage`] with no declared checkpoint, and a GSD stub
+    /// answering `gsd_replies` to the run's status reads, in order.
+    fn advance_failed_stage_over_gsd(
+        agent: AgentKind,
+        stage: Stage,
+        phase: PhaseId,
+        gsd_replies: &[&str],
+    ) -> FailedStageAdvance {
+        advance_stage_with_capture_over_gsd(
+            agent,
+            stage,
+            phase,
+            write_unreported_failure_capture,
+            gsd_replies,
+        )
+    }
+
     /// [`advance_failed_stage`] with the capture `write_capture` writes.
     fn advance_stage_with_capture(
         agent: AgentKind,
@@ -7889,10 +7935,24 @@ mod tests {
         phase: PhaseId,
         write_capture: fn(&Path, PhaseId),
     ) -> FailedStageAdvance {
+        advance_stage_with_capture_over_gsd(agent, stage, phase, write_capture, &[])
+    }
+
+    /// [`advance_stage_with_capture`], with a GSD stub answering
+    /// `gsd_replies` installed before the advance when there are any.
+    fn advance_stage_with_capture_over_gsd(
+        agent: AgentKind,
+        stage: Stage,
+        phase: PhaseId,
+        write_capture: fn(&Path, PhaseId),
+        gsd_replies: &[&str],
+    ) -> FailedStageAdvance {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write_declared_checkpoint_plan(root, phase);
         write_capture(root, phase);
+        let _gsd = (!gsd_replies.is_empty())
+            .then(|| crate::test_support::GsdStub::answering(root, gsd_replies));
         let mut state = State::new(phase, agent, Mode::Auto, root.to_path_buf());
         state.stage = stage;
         state.session_id = Some("sess-declared-checkpoint".to_string());
@@ -8015,6 +8075,50 @@ mod tests {
             !context.contains(UNASKED_CHECKPOINT_TEXT),
             "an undeclared failure must not name a checkpoint: {context}"
         );
+        assert!(run.launch.is_none() && run.launches.is_empty());
+    }
+
+    /// #339 (D-04): a Code failure while GSD's verification reads `gaps_found`
+    /// opens the GapsFound verification gate at Code, whose approve takes the
+    /// gap loop, and counts no failure.
+    #[test]
+    fn a_code_failure_over_gaps_found_opens_the_gaps_found_gate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_code_failure_over_gaps_found_opens_the_gaps_found_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let gaps = crate::test_support::gsd_says(devflow_core::gsd_reader::GsdStatus::GapsFound);
+        let run = advance_failed_stage_over_gsd(
+            AgentKind::Claude,
+            Stage::Code,
+            PhaseId::new(3391),
+            &[gaps],
+        );
+        let gates = run.gates_at(Stage::Code);
+        assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+        assert_eq!(gates[0]["gate_kind"], "gaps_found", "{gates:?}");
+        assert_eq!(
+            run.state_at_gate.consecutive_failures, 0,
+            "a Code failure over gaps_found counts no failure"
+        );
+        assert!(run.launch.is_none() && run.launches.is_empty());
+    }
+
+    /// #339 control: a Code failure whose GSD read is anything but
+    /// `gaps_found` keeps the stage-failure gate.
+    #[test]
+    fn a_code_failure_without_gaps_found_keeps_the_stage_failure_gate() {
+        const NAME: &str = "pipeline_launch::tests::a_code_failure_without_gaps_found_keeps_the_stage_failure_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let passed = crate::test_support::gsd_says(devflow_core::gsd_reader::GsdStatus::Passed);
+        let run = advance_failed_stage_over_gsd(
+            AgentKind::Claude,
+            Stage::Code,
+            PhaseId::new(3392),
+            &[passed],
+        );
+        let gates = run.gates_at(Stage::Code);
+        assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+        assert_eq!(gates[0]["gate_kind"], "stage_failure", "{gates:?}");
         assert!(run.launch.is_none() && run.launches.is_empty());
     }
 
@@ -9467,6 +9571,243 @@ mod tests {
             "0\n",
         )
         .unwrap();
+    }
+
+    // ---- #215: the orphan check after a Code success (D-10) ----
+
+    const ORPHAN_PHASE: PhaseId = PhaseId::new(5490);
+    const ORPHAN_PLAN: &str = "5490-01-PLAN.md";
+    const ORPHAN_BRANCH: &str = "feature/phase-5490";
+
+    /// GSD's `init.execute-phase` reply for [`ORPHAN_PHASE`] listing
+    /// `incomplete` as its incomplete plans.
+    fn orphan_init_reply(incomplete: &[&str]) -> String {
+        serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/5490-fixture",
+            "plans": [ORPHAN_PLAN],
+            "summaries": [],
+            "incomplete_plans": incomplete,
+        })
+        .to_string()
+    }
+
+    /// A repo with [`ORPHAN_PLAN`] on disk and one commit with `subject` on
+    /// [`ORPHAN_BRANCH`]. With `trunk`, `develop` is renamed to it first, so no
+    /// `develop` exists.
+    fn orphan_repo(trunk: Option<&str>, subject: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        if let Some(trunk) = trunk {
+            let renamed = devflow_core::test_support::git_command(root)
+                .args(["branch", "-m", "develop", trunk])
+                .status()
+                .unwrap();
+            assert!(renamed.success(), "rename develop to {trunk}");
+        }
+        crate::test_support::commit_on_feature_branch(root, ORPHAN_PHASE, subject);
+        std::fs::write(
+            crate::test_support::phase_dir_fixture(root, ORPHAN_PHASE).join(ORPHAN_PLAN),
+            "plan\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    /// What a Code success left after [`advance_code_success`] ran its advance.
+    struct CodeSuccessAdvance {
+        dir: tempfile::TempDir,
+        result: Result<Option<StageLaunch>, CliError>,
+        /// How many calls the GSD stub logged.
+        gsd_calls: usize,
+    }
+
+    impl CodeSuccessAdvance {
+        /// The `gate_fired` events at Code.
+        fn gates_at_code(&self) -> Vec<serde_json::Value> {
+            events_of_kind(self.dir.path(), "gate_fired")
+                .into_iter()
+                .filter(|event| event["stage"] == Stage::Code.to_string())
+                .collect()
+        }
+
+        /// Whether the run moved to Validate: `--until code` halts that move
+        /// at its boundary, recording Validate as the halt's target.
+        fn moved_to_validate(&self) -> bool {
+            workflow::load_state(self.dir.path(), ORPHAN_PHASE)
+                .is_ok_and(|state| state.until_halt_target == Some(Stage::Validate))
+        }
+
+        /// The one gate at Code: asserts it is a stage-failure gate and
+        /// returns its context.
+        fn stage_failure_context(&self) -> String {
+            let gates = self.gates_at_code();
+            assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+            assert_eq!(gates[0]["gate_kind"], "stage_failure", "{gates:?}");
+            gates[0]["context"]
+                .as_str()
+                .expect("the gate's context")
+                .to_owned()
+        }
+    }
+
+    /// Advance a Code success in `dir` (an [`orphan_repo`]) with
+    /// `base_branch` persisted and GSD's `init.execute-phase` answering
+    /// `init_reply`. An abort is pre-answered at Code, so a gate there ends the
+    /// run instead of waiting, and `--until code` stops a move to Validate.
+    fn advance_code_success(
+        dir: tempfile::TempDir,
+        base_branch: Option<&str>,
+        init_reply: &str,
+    ) -> CodeSuccessAdvance {
+        let root = dir.path();
+        write_success_capture(root, ORPHAN_PHASE);
+        let gsd = crate::test_support::GsdStub::answering(root, &[]);
+        gsd.script_init_execute_phase(init_reply);
+        let mut state = State::new(
+            ORPHAN_PHASE,
+            AgentKind::Claude,
+            Mode::Auto,
+            root.to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        state.stop_until = Some(Stage::Code);
+        state.base_branch = base_branch.map(str::to_owned);
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(
+            root,
+            ORPHAN_PHASE,
+            Stage::Code,
+            &abort_response("test cleanup"),
+        );
+
+        let result = advance_with(root, ORPHAN_PHASE, Some(Stage::Code));
+        let gsd_calls = gsd.calls().len();
+        CodeSuccessAdvance {
+            dir,
+            result,
+            gsd_calls,
+        }
+    }
+
+    /// #215: a Code success over a plan with executor commits that GSD still
+    /// lists as incomplete opens the stage-failure gate naming the plan and
+    /// the branch carrying its commits, instead of moving to Validate.
+    #[test]
+    fn a_code_success_with_an_orphaned_plan_opens_a_stage_failure_gate() {
+        const NAME: &str = "pipeline_launch::tests::a_code_success_with_an_orphaned_plan_opens_a_stage_failure_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(
+            orphan_repo(None, "feat(5490-01): x"),
+            None,
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains(ORPHAN_PLAN),
+            "the plan is named: {context}"
+        );
+        assert!(
+            context.contains(ORPHAN_BRANCH),
+            "the branch is named: {context}"
+        );
+        assert!(!run.moved_to_validate(), "the orphan moved to Validate");
+        assert!(run.result.is_ok(), "{:?}", run.result.err());
+    }
+
+    /// #215 control: the same commit with every plan summarized (GSD lists no
+    /// incomplete plan) moves to Validate with no gate.
+    #[test]
+    fn a_code_success_whose_plans_are_summarized_moves_to_validate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_code_success_whose_plans_are_summarized_moves_to_validate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(
+            orphan_repo(None, "feat(5490-01): x"),
+            None,
+            &orphan_init_reply(&[]),
+        );
+
+        assert!(run.gates_at_code().is_empty(), "{:?}", run.gates_at_code());
+        assert!(run.moved_to_validate(), "the run did not move to Validate");
+        assert!(run.result.is_ok(), "{:?}", run.result.err());
+    }
+
+    /// #215 (CR-02): the orphan check reads commits against the run's persisted
+    /// base, not ambient configuration. A run on base `trunk` in a repo with no
+    /// `develop` names its orphaned plan, and its git read does not fail.
+    #[test]
+    fn the_orphan_check_reads_commits_against_the_runs_persisted_base() {
+        const NAME: &str = "pipeline_launch::tests::the_orphan_check_reads_commits_against_the_runs_persisted_base";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(
+            orphan_repo(Some("trunk"), "feat(5490-01): x"),
+            Some("trunk"),
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+
+        let context = run.stage_failure_context();
+        assert!(
+            context.contains(ORPHAN_PLAN),
+            "the plan is named: {context}"
+        );
+        assert!(
+            !context.contains("commit refs"),
+            "the git read failed against the persisted base: {context}"
+        );
+    }
+
+    /// #215 control: a plan GSD lists as incomplete with no plan-scoped commit
+    /// was not started, so the Code success moves to Validate and GSD is never
+    /// asked (its `{}` reply would fail the read).
+    #[test]
+    fn a_code_success_with_an_unstarted_plan_moves_to_validate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_code_success_with_an_unstarted_plan_moves_to_validate";
+        enter_agent_free_child!(NAME, "claude");
+        let run = advance_code_success(orphan_repo(None, "wip"), None, "{}");
+
+        assert!(run.gates_at_code().is_empty(), "{:?}", run.gates_at_code());
+        assert!(run.moved_to_validate(), "the run did not move to Validate");
+        assert_eq!(run.gsd_calls, 0, "GSD was asked with no plan commits");
+    }
+
+    /// #215: a failed read after a Code success opens the stage-failure gate
+    /// naming the read, never "nothing orphaned". Rows: GSD's plan read
+    /// answering `{}`; and git's read in a repo with no `develop` and no
+    /// persisted base, so the base resolves to a missing ref (the control for
+    /// the persisted-base test).
+    #[test]
+    fn a_code_success_whose_plan_read_fails_opens_a_stage_failure_gate_naming_it() {
+        const NAME: &str = "pipeline_launch::tests::a_code_success_whose_plan_read_fails_opens_a_stage_failure_gate_naming_it";
+        enter_agent_free_child!(NAME, "claude");
+        let gsd_row = advance_code_success(orphan_repo(None, "feat(5490-01): x"), None, "{}");
+        let context = gsd_row.stage_failure_context();
+        assert!(
+            context.contains("init.execute-phase"),
+            "the GSD read is named: {context}"
+        );
+        assert!(
+            !gsd_row.moved_to_validate(),
+            "a failed GSD read moved to Validate"
+        );
+
+        let git_row = advance_code_success(
+            orphan_repo(Some("trunk"), "feat(5490-01): x"),
+            None,
+            &orphan_init_reply(&[ORPHAN_PLAN]),
+        );
+        let context = git_row.stage_failure_context();
+        assert!(
+            context.contains("commit refs"),
+            "the git read is named: {context}"
+        );
+        assert!(
+            !git_row.moved_to_validate(),
+            "a failed git read moved to Validate"
+        );
     }
 
     /// 999.138 residual (A6): `advance_with` refuses a stopped state with an
@@ -13323,6 +13664,64 @@ mod tests {
         }
     }
 
+    /// The supervision label the runner gives `agent`'s Code stage launched
+    /// with `shape`.
+    fn code_launch_label(agent: AgentKind, shape: StageShape) -> &'static str {
+        let mut state = State::new(
+            PhaseId::new(7),
+            agent,
+            Mode::Auto,
+            Path::new("/work/project").to_path_buf(),
+        );
+        state.stage = Stage::Code;
+        runner_stage_spec(StageLaunch {
+            state,
+            program: "agent".to_string(),
+            args: Vec::new(),
+            extra_env: Vec::new(),
+            archived_stage: None,
+            launch: shape,
+            relaunch: None,
+            overrides: Vec::new(),
+        })
+        .io
+        .label()
+    }
+
+    /// #378: Codex's trial verdict is `progressive` (54.7-378-TRIAL.md), so its
+    /// capture launch carries the idle window.
+    #[test]
+    fn a_codex_code_launch_gets_the_shape_its_trial_verdict_names() {
+        assert_eq!(
+            code_launch_label(AgentKind::Codex, StageShape::Capture),
+            "capture_idle"
+        );
+    }
+
+    /// #378: pi's trial verdict is `final-only` (54.7-378-TRIAL.md): capture
+    /// growth would kill its healthy long runs, so it keeps the plain capture.
+    #[test]
+    fn a_pi_code_launch_gets_the_shape_its_trial_verdict_names() {
+        assert_eq!(
+            code_launch_label(AgentKind::Pi, StageShape::Capture),
+            "capture"
+        );
+    }
+
+    /// Control: Claude keeps the stream shape.
+    #[test]
+    fn a_claude_code_launch_keeps_the_stream_shape() {
+        assert_eq!(
+            code_launch_label(
+                AgentKind::Claude,
+                StageShape::Stream {
+                    prompt: "prompt".to_string()
+                }
+            ),
+            "stream"
+        );
+    }
+
     /// Append `lines` to the event log under `root`, in order.
     fn append_events(root: &Path, lines: &[serde_json::Value]) {
         use std::io::Write as _;
@@ -13831,6 +14230,214 @@ mod tests {
         assert!(
             took < STOP_NOTIFY_BOUND + HOOK_CANCEL_SLACK,
             "the failed launch's hook held the verb for {took:?}"
+        );
+    }
+
+    // ---- #315 (D-09): a launch that fails inside the runner ends at a gate ----
+
+    /// Run `name` in a child whose `PATH` holds only `git`, so every launch fails at
+    /// `launch_stage`'s agent binary check (`ensure_agent_binary`), the seam the #315
+    /// tests below use, and whose gate timeout is 20 s, so a gate nobody answers ends
+    /// the child. `true` means this process is the child: run the body.
+    fn in_launch_failure_child(name: &str) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return true;
+        }
+        let path_dir = agent_free_git_only_path_dir();
+        let output = crate::test_support::run_hermetic_test_in_child(
+            name,
+            path_dir.path(),
+            &[("DEVFLOW_GATE_TIMEOUT_SECS", std::ffi::OsStr::new("20"))],
+        );
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        false
+    }
+
+    /// The `gate_fired` events recorded at `stage`, in order.
+    fn gates_fired_at(root: &Path, stage: Stage) -> Vec<serde_json::Value> {
+        events_named(root, "gate_fired")
+            .into_iter()
+            .filter(|event| event["stage"] == stage.to_string())
+            .collect()
+    }
+
+    /// Settle `launch_err` as the runner's loop does, on a thread held at the gate it
+    /// opens at `stage`; the state on disk at that gate, and whether `settle_advance`
+    /// returned `Ok` once the gate was answered with an abort.
+    fn settle_failed_launch_at_gate(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        launch_err: CliError,
+    ) -> (State, bool) {
+        let mut settled_ok = false;
+        let at_gate = state_on_disk_at_gate(root, phase, stage, || {
+            let settled = settle_advance(root, phase, &StopToken::for_run(), Err(launch_err));
+            settled_ok = settled.is_ok();
+        });
+        (at_gate, settled_ok)
+    }
+
+    /// #315 reproduction 1: an ambiguous outcome re-drives Code and the re-drive's launch
+    /// fails. The runner gates it: one `stage_failure` gate at Code naming the launch
+    /// error, one `runner_advance_failed`, and `infra_failures` at 2 (the ambiguous
+    /// outcome's own bump, then the failed launch's).
+    #[test]
+    fn a_failed_ambiguous_redrive_launch_opens_a_stage_failure_gate_naming_the_error() {
+        const NAME: &str = "pipeline_launch::tests::a_failed_ambiguous_redrive_launch_opens_a_stage_failure_gate_naming_the_error";
+        if !in_launch_failure_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5470);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        let Err(launch_err) = handle_ambiguous_outcome(
+            root,
+            &mut state,
+            Stage::Code,
+            Some("context canceled".into()),
+        ) else {
+            panic!("premise: the re-drive's launch must fail under a PATH with no agent");
+        };
+        let error_text = launch_err.to_string();
+        let (at_gate, settled_ok) =
+            settle_failed_launch_at_gate(root, phase, Stage::Code, launch_err);
+
+        let fired = gates_fired_at(root, Stage::Code);
+        assert_eq!(fired.len(), 1, "one gate at Code: {fired:?}");
+        assert_eq!(fired[0]["gate_kind"], "stage_failure", "{fired:?}");
+        assert!(
+            fired[0]["context"]
+                .as_str()
+                .is_some_and(|context| context.contains(&error_text)),
+            "the gate's context names the launch error `{error_text}`: {fired:?}"
+        );
+        let failed = events_named(root, "runner_advance_failed");
+        assert_eq!(failed.len(), 1, "one runner_advance_failed: {failed:?}");
+        assert_eq!(
+            at_gate.infra_failures,
+            2,
+            "the ambiguous outcome and the failed launch are two infra failures; events: {:?}",
+            events_named(root, "ambiguous_transport_retry")
+        );
+        assert!(
+            settled_ok,
+            "settle_advance returned an error after the gate"
+        );
+    }
+
+    /// #315 reproduction 2: a transition from Code to Validate whose launch fails. The
+    /// runner gates it at the stage the transition entered: one `stage_failure` gate at
+    /// Validate naming the launch error, one `runner_advance_failed`, `infra_failures` 1.
+    #[test]
+    fn a_failed_transition_launch_opens_a_stage_failure_gate_naming_the_error() {
+        const NAME: &str = "pipeline_launch::tests::a_failed_transition_launch_opens_a_stage_failure_gate_naming_the_error";
+        if !in_launch_failure_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5471);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        let Err(launch_err) = crate::pipeline_gate::transition(root, &mut state, Stage::Validate)
+        else {
+            panic!("premise: the Validate launch must fail under a PATH with no agent");
+        };
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().stage,
+            Stage::Validate,
+            "premise: the transition entered Validate before its launch failed"
+        );
+        let error_text = launch_err.to_string();
+        let (at_gate, settled_ok) =
+            settle_failed_launch_at_gate(root, phase, Stage::Validate, launch_err);
+
+        let fired = gates_fired_at(root, Stage::Validate);
+        assert_eq!(fired.len(), 1, "one gate at Validate: {fired:?}");
+        assert_eq!(fired[0]["gate_kind"], "stage_failure", "{fired:?}");
+        assert!(
+            fired[0]["context"]
+                .as_str()
+                .is_some_and(|context| context.contains(&error_text)),
+            "the gate's context names the launch error `{error_text}`: {fired:?}"
+        );
+        let failed = events_named(root, "runner_advance_failed");
+        assert_eq!(failed.len(), 1, "one runner_advance_failed: {failed:?}");
+        assert_eq!(failed[0]["stage"], "validate", "{failed:?}");
+        assert_eq!(
+            at_gate.infra_failures, 1,
+            "the failed launch is one infra failure"
+        );
+        assert!(
+            settled_ok,
+            "settle_advance returned an error after the gate"
+        );
+    }
+
+    /// #315 reproduction 3: a `stage_failure` gate at Code answered retry, whose relaunch
+    /// fails with no canary recorded. The runner opens a second `stage_failure` gate at
+    /// Code naming the launch error (answered abort here, so the run ends), never ending
+    /// with an error and no gate open.
+    #[test]
+    fn a_failed_gate_answer_relaunch_opens_a_stage_failure_gate_naming_the_error() {
+        const NAME: &str = "pipeline_launch::tests::a_failed_gate_answer_relaunch_opens_a_stage_failure_gate_naming_the_error";
+        if !in_launch_failure_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5472);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+        let answer = |approved: bool, abort: bool| devflow_core::gates::GateResponse {
+            approved,
+            abort,
+            note: None,
+            responded_by: Some("test".to_string()),
+        };
+
+        preanswer_gate(root, phase, Stage::Code, &answer(true, false));
+        let Err(launch_err) = handle_stage_failure(
+            root,
+            &mut state,
+            Stage::Code,
+            Some("the agent failed".into()),
+        ) else {
+            panic!("premise: the retry's relaunch must fail under a PATH with no agent");
+        };
+        let error_text = launch_err.to_string();
+        preanswer_gate(root, phase, Stage::Code, &answer(false, true));
+        let settled = settle_advance(root, phase, &StopToken::for_run(), Err(launch_err));
+
+        let fired = gates_fired_at(root, Stage::Code);
+        assert_eq!(
+            fired.len(),
+            2,
+            "the retried gate, then a second one: {fired:?}"
+        );
+        assert!(
+            fired
+                .iter()
+                .all(|event| event["gate_kind"] == "stage_failure"),
+            "{fired:?}"
+        );
+        assert!(
+            fired[1]["context"]
+                .as_str()
+                .is_some_and(|context| context.contains(&error_text)),
+            "the second gate's context names the launch error `{error_text}`: {fired:?}"
+        );
+        assert!(
+            settled.is_ok(),
+            "the failed relaunch ended the runner with an error instead of gating"
         );
     }
 }

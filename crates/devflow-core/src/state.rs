@@ -433,10 +433,11 @@ pub struct State {
     /// field".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reviews_pass: bool,
-    /// Set by the loop-back that runs `/gsd-verify-work` (#409) for a reject at a
-    /// `human_needed` Validate gate, the gate that offers the post-run sign-off
-    /// route (#389; operator decision Q2 = d, 2026-12-02): the next Validate
-    /// outcome that reads GSD's `stale` goes straight to the re-verify pass,
+    /// Set by the loop-back of a reject's quick pass at a `human_needed`
+    /// Validate gate, or of a `gate signoff`'s `/gsd-verify-work` pass (#409,
+    /// #484), the gates that offer the post-run sign-off route (#389; operator
+    /// decision Q2 = d, 2026-12-02): the next Validate outcome that reads GSD's
+    /// `stale` goes straight to the re-verify pass,
     /// with no gate and no counted failure.
     ///
     /// Lifecycle: kept across the loop-back into Code, the quick pass's

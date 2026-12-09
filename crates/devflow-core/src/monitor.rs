@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+mod capture_idle;
 mod idle_budget;
 
 use idle_budget::{Budget, IdleBudgets, IdleKill, IdleTracker, Wake, judge_wake, next_wait};
@@ -57,17 +58,45 @@ pub enum MonitorError {
     NotReady(String),
 }
 
-/// The single-window idle-timeout default in seconds for an agent without
-/// budget classes, used when its variable is unset or unparseable
+/// Antigravity's single-window idle-timeout default in seconds, used when
+/// `DEVFLOW_ANTIGRAVITY_IDLE_TIMEOUT_SECS` is unset or unparseable
 /// ([`idle_timeout_setting_for`]). Claude has classes and its own default,
-/// [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
+/// [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`]; every other agent gets
+/// [`CAPTURE_IDLE_TIMEOUT_SECS`].
 ///
 /// Antigravity is silent for the whole of a tool call (201s for a 200s shell
 /// command, antigravity-cli 1.5.16) and opens no task the monitor can read, so
-/// its one window must cover the longest tool call it makes (D-01). Codex and
-/// pi keep the value they had (#378). The floor is unchanged: a configured
-/// value may still be as low as [`IDLE_TIMEOUT_FLOOR_SECS`].
+/// its one window must cover the longest tool call it makes (D-01). The floor
+/// is unchanged: a configured value may still be as low as
+/// [`IDLE_TIMEOUT_FLOOR_SECS`].
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
+
+/// The fixed idle window in seconds for every agent with no idle-timeout
+/// variable of its own (Codex, pi, OpenCode, Hermes): they never read Claude's
+/// or Antigravity's variable, and no variable sets this one (#378).
+///
+/// The capture file carries no item vocabulary DevFlow parses, so its class is
+/// the single window, as Antigravity's is; and any silence on it may be a tool
+/// call whose length nothing declares, which the stream shape budgets at its
+/// extended budget, 1800 s. Its sources: the largest declared Bash timeout
+/// measured in real stages is 1550 s, 1610 s with its margin (the
+/// `EXTENDED_BUDGET` doc, `monitor/idle_budget.rs`), and this repo's longest
+/// documented command, the cold container check, takes 2-9 minutes
+/// (CLAUDE.md). So this is the extended budget, defined from it so the two
+/// cannot drift, not Antigravity's 900 s, which 1610 s exceeds.
+///
+/// Which agents get a window on the capture shape (54.7-378-TRIAL.md):
+/// - Codex: those `pipeline_launch::capture_idle_enabled` lists. Its output
+///   verdict is `progressive` (an event at each tool call's start and end) and
+///   its hang verdict `hangs`; its longest in-tool silence, 200 s, is under the
+///   window. A tool call silent past 1800 s is ended.
+/// - pi: no window. Output verdict `final-only` (it writes only at exit, so
+///   capture growth would kill its healthy long runs), hang verdict
+///   `self-bounded`: it ended a never-returning tool call on its own, 31 s
+///   after launch. This covers a hung tool call only, not a hung model turn.
+/// - OpenCode and Hermes: no window; out of scope for #378, tracked in #492
+///   (operator, 2026-12-08).
+pub const CAPTURE_IDLE_TIMEOUT_SECS: u64 = idle_budget::EXTENDED_BUDGET.as_secs();
 
 /// Claude's short budget in seconds when `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` is
 /// unset or unparseable: the budget for a silence while nothing longer is
@@ -274,7 +303,9 @@ pub fn parse_idle_timeout_secs(raw: Option<String>) -> IdleTimeoutSetting {
 ///   while nothing longer is running. The other classes are fixed (#362, D-09).
 ///   Unset or unparseable, it gets [`DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS`].
 /// - Antigravity's variable sets its one window (D-01). Unset or unparseable,
-///   it gets [`DEFAULT_IDLE_TIMEOUT_SECS`], as does every other agent.
+///   it gets [`DEFAULT_IDLE_TIMEOUT_SECS`].
+/// - Every other agent reads no variable and gets
+///   [`CAPTURE_IDLE_TIMEOUT_SECS`] (#378).
 ///
 /// Both literals are spelled out here so `doc_check` keeps every variable
 /// visible to the operator-doc parity gate (same rule as the single-variable
@@ -296,8 +327,9 @@ fn idle_timeout_setting_from(
     antigravity_raw: Option<String>,
 ) -> IdleTimeoutSetting {
     let raw = match agent {
+        AgentKind::Claude => claude_raw,
         AgentKind::Antigravity => antigravity_raw,
-        _ => claude_raw,
+        _ => None,
     };
     let mut setting = parse_idle_timeout_secs(raw);
     let unchosen = matches!(
@@ -307,7 +339,8 @@ fn idle_timeout_setting_from(
     if unchosen {
         let default = match agent {
             AgentKind::Claude => DEFAULT_CLAUDE_IDLE_TIMEOUT_SECS,
-            _ => DEFAULT_IDLE_TIMEOUT_SECS,
+            AgentKind::Antigravity => DEFAULT_IDLE_TIMEOUT_SECS,
+            _ => CAPTURE_IDLE_TIMEOUT_SECS,
         };
         setting.timeout = Duration::from_secs(default);
     }
@@ -1262,15 +1295,25 @@ pub enum StageIo {
         /// How long the stream may be silent before the idle timeout fires.
         idle_timeout: Duration,
     },
+    /// The capture shape with an idle window: stdin is `/dev/null`, stdout and
+    /// stderr go to the capture and stderr files as [`StageIo::Capture`] does,
+    /// and the idle timeout fires after `idle_timeout` with no growth of
+    /// either file (#378).
+    CaptureIdle {
+        /// How long both capture files may go without growing before the idle
+        /// timeout fires.
+        idle_timeout: Duration,
+    },
 }
 
 impl StageIo {
-    /// The launch label `stage_launched` and the log carry: `capture` or
-    /// `stream`.
+    /// The launch label `stage_launched` and the log carry: `capture`,
+    /// `stream` or `capture_idle`.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Capture => "capture",
             Self::Stream { .. } => "stream",
+            Self::CaptureIdle { .. } => "capture_idle",
         }
     }
 }
@@ -1379,7 +1422,9 @@ const PGID_SETTLE_WAIT: Duration = Duration::from_millis(100);
 ///    (first turn, capture tee, close rule, idle timeout and its question hold), which also ends when the
 ///    agent process exits, even while a process it started still holds its stdout
 ///    (WR-03). An idle-timeout group kill is a natural outcome, `Completed(128 + n)`
-///    with the idle-timeout verdict file, never a stop.
+///    with the idle-timeout verdict file, never a stop. The capture-idle shape
+///    instead watches the capture files' growth on this thread until the agent
+///    exits or its window ends (#378), deciding before the agent is reaped.
 /// 4. Wait for the agent under `token`, then write the exit file: the agent's code
 ///    for [`AgentOutcome::Completed`], `143` for [`AgentOutcome::Stopped`]. For the
 ///    stream shape the stream threads are then waited for at most
@@ -1447,13 +1492,51 @@ pub fn run_stage(
         _ => None,
     };
 
-    let outcome = match crate::stop::wait_owned_agent(token, pid, &mut child) {
-        Ok(outcome) => outcome,
+    // The capture-idle shape (#378): the watcher runs on this thread and
+    // returns before `wait_owned_agent` reaps, so the unreaped leader keeps
+    // its process group while any signal can be sent, and an exit seen after
+    // a kill decision wins. The exit watch mirrors the stream shape's (WR-03).
+    let capture_exit_watch = match &spec.io {
+        StageIo::CaptureIdle { idle_timeout } => {
+            let (exit_tx, exit_rx) = mpsc::channel();
+            let exit_watch = std::thread::spawn(move || {
+                if let Err(err) = crate::stop::wait_for_exit_without_reaping(pid) {
+                    debug!("exit watch on agent {pid} ended with {err}; treating it as exited");
+                }
+                let _ = exit_tx.send(());
+            });
+            let stderr_file = crate::agent_result::stderr_path(&spec.project_root, spec.phase);
+            capture_idle::watch_until_exit(
+                [&stdout_file, &stderr_file],
+                *idle_timeout,
+                QuestionHold::for_spec(&spec),
+                &exit_rx,
+                || {},
+                |kill| {
+                    fire_idle_timeout(&spec.project_root, spec.phase, &spec.workdir, pid, kill);
+                },
+            );
+            Some(exit_watch)
+        }
+        _ => None,
+    };
+
+    let waited = crate::stop::wait_owned_agent(token, pid, &mut child);
+    let waited = match waited {
+        Ok(outcome) => Ok(outcome),
         Err(err) => {
             token.abandon(|| abandon_agent(&mut child));
-            return Err(err.into());
+            Err(err)
         }
     };
+    // The agent is reaped (or abandoned and reaped) here, so the exit watch
+    // has returned or returns at once with ECHILD.
+    if let Some(exit_watch) = capture_exit_watch
+        && exit_watch.join().is_err()
+    {
+        warn!("the capture exit watch for agent {pid} panicked");
+    }
+    let outcome = waited?;
     let code = match outcome {
         AgentOutcome::Completed(code) => code,
         AgentOutcome::Stopped => crate::stop::STOPPED_EXIT_CODE,
@@ -1528,7 +1611,7 @@ fn spawn_stage_agent(
         .stderr(Stdio::from(stderr))
         .process_group(0);
     let stream_capture = match spec.io {
-        StageIo::Capture => {
+        StageIo::Capture | StageIo::CaptureIdle { .. } => {
             agent_cmd.stdin(Stdio::null()).stdout(Stdio::from(capture));
             None
         }
@@ -1610,8 +1693,9 @@ fn abandon_agent(child: &mut std::process::Child) {
 /// positive, and destroying real work on a false positive is unrecoverable —
 /// this repo treats irreversible operations as needing review, not tests.
 ///
-/// Scoped to the stream shape alone: the capture shape keeps today's behaviour, and
-/// Codex/OpenCode/Pi keep theirs. The 120-second floor was measured against
+/// Called by both the stream shape and the capture-idle shape, the latter for the
+/// agents `pipeline_launch::capture_idle_enabled` lists (#378); the plain capture
+/// shape has no idle timer. The 120-second floor was measured against
 /// Claude's stream cadence (a fixed 30.00s `tool_progress` keepalive). The
 /// per-agent resolution is explicit, not inherited (round-3 D-08):
 /// [`idle_timeout_setting_for`] reads `DEVFLOW_CLAUDE_IDLE_TIMEOUT_SECS` for
@@ -3274,6 +3358,111 @@ exit 0
         registration.finish();
     }
 
+    /// Run `script` under `sh -c` on the capture-idle shape (#378) as the Code
+    /// stage's agent, with `question_wait` as its question bound. Returns the
+    /// code the exit file records.
+    fn supervise_capture_idle_child(
+        root: &Path,
+        phase: PhaseId,
+        idle_timeout: Duration,
+        question_wait: Option<Duration>,
+        script: &str,
+    ) -> i32 {
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Codex,
+            "sh".to_string(),
+            StageIo::CaptureIdle { idle_timeout },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.question_wait = question_wait;
+        spec.args = vec!["-c".to_string(), script.to_string()];
+        let token = crate::stop::StopToken::for_run();
+        match run_stage(spec, &token).expect("the monitor supervises the stub") {
+            AgentOutcome::Completed(code) => code,
+            AgentOutcome::Stopped => crate::stop::STOPPED_EXIT_CODE,
+        }
+    }
+
+    /// #378: a capture-shape agent that writes nothing past its window is
+    /// ended and recorded as an idle timeout, so the stage reaches the
+    /// never-silent gate instead of hanging.
+    #[test]
+    fn a_capture_idle_stage_silent_past_its_window_is_ended_as_an_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(71);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+
+        let code =
+            supervise_capture_idle_child(root, phase, Duration::from_secs(1), None, "sleep 5");
+
+        assert!(
+            crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "a capture-idle stage silent past its 1 s window was not recorded as an idle \
+             timeout (exit code {code})"
+        );
+    }
+
+    /// Control for the test above: an agent that writes within its window is
+    /// never ended.
+    #[test]
+    fn a_capture_idle_stage_that_writes_within_its_window_is_not_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(72);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+
+        let code = supervise_capture_idle_child(
+            root,
+            phase,
+            Duration::from_secs(1),
+            None,
+            "i=0; while [ $i -lt 10 ]; do echo line; sleep 0.2; i=$((i+1)); done; exit 0",
+        );
+
+        assert_eq!(
+            code, 0,
+            "a capture-idle stage writing every 200 ms was ended"
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "an idle-timeout record was written for a stage that wrote within its window"
+        );
+    }
+
+    /// An open question never shortens the capture window: a 3 s window with a
+    /// 1 s question bound and the stage's question gate open runs past the
+    /// bound (#378, review round 1).
+    #[test]
+    fn a_capture_idle_window_longer_than_its_question_bound_outlasts_an_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(73);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let (_gate_id, registration) = open_code_question_gate(root, phase);
+
+        let code = supervise_capture_idle_child(
+            root,
+            phase,
+            Duration::from_secs(3),
+            Some(Duration::from_secs(1)),
+            "sleep 2; exit 0",
+        );
+
+        assert_eq!(
+            code, 0,
+            "an open question cut a capture window longer than its bound"
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "an idle-timeout record was written inside a capture window longer than the \
+             question bound"
+        );
+        registration.finish();
+    }
+
     /// Review concern 13, second half: once the question is answered (its gate
     /// gone), the silence that follows counts toward the normal idle window.
     #[test]
@@ -4446,6 +4635,43 @@ exit 0
         assert_eq!(
             claude(some("120"), some("60O")),
             Duration::from_secs(IDLE_TIMEOUT_FLOOR_SECS)
+        );
+    }
+
+    /// #378: an agent with no variable of its own never reads Claude's and
+    /// gets the capture shape's fixed 1800 s window; Claude and Antigravity
+    /// still read their own.
+    #[test]
+    fn an_agent_without_its_own_variable_ignores_claudes() {
+        let timeout = |agent, claude_raw: Option<&str>, antigravity_raw: Option<&str>| {
+            idle_timeout_setting_from(
+                agent,
+                claude_raw.map(str::to_owned),
+                antigravity_raw.map(str::to_owned),
+            )
+            .timeout
+        };
+        for agent in [
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::OpenCode,
+            AgentKind::Hermes,
+        ] {
+            assert_eq!(
+                timeout(agent, Some("120"), None),
+                Duration::from_secs(1800),
+                "{agent:?} read Claude's idle-timeout variable"
+            );
+        }
+        assert_eq!(
+            timeout(AgentKind::Claude, Some("120"), None),
+            Duration::from_secs(120),
+            "Claude stopped reading its own variable"
+        );
+        assert_eq!(
+            timeout(AgentKind::Antigravity, None, Some("300")),
+            Duration::from_secs(300),
+            "Antigravity stopped reading its own variable"
         );
     }
 

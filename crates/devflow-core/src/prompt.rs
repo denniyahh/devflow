@@ -422,8 +422,8 @@ pub enum FixType {
     /// (GATE-02, D-10, 52-29): Code runs `/gsd-quick` with the operator's note
     /// as the task, never the whole phase, and Validate runs after it.
     Quick,
-    /// The sign-off pass an operator asked for by rejecting a `human_needed`
-    /// Validate gate (#409): Code runs `/gsd-verify-work {N}`, GSD's own route
+    /// The sign-off pass an operator asked for with `devflow gate signoff` at
+    /// a `human_needed` Validate gate (#409, #484): Code runs `/gsd-verify-work {N}`, GSD's own route
     /// for that status, with the operator's note as their answers to the UAT
     /// tests, so GSD records them and sets the report's status itself.
     VerifyWork,
@@ -502,33 +502,75 @@ fn validate_stage_prompt(phase: PhaseId, notes: &str) -> String {
 /// decision — a stage with no pre-existing artifact still runs in full.
 /// It serves Plan only.
 ///
+/// A PLAN.md on disk alone is not a completed stage (D-05, #460): a relaunch
+/// over partial, uncommitted plans would otherwise report success and start
+/// Code on half a plan. [`plan_completion_check`] decides done from GSD's
+/// own completion signal, and an unfinished Plan runs `/gsd-plan-phase N`.
+///
 /// With no PLAN.md, the prompt branches on the phase's CONTEXT.md
 /// ([`no_plan_branch`], D-02, #246): with none, the agent runs
 /// `/gsd-discuss-phase N` first, every question through `devflow_ask` as a
 /// `discuss` question, then `/gsd-plan-phase N`; with one, it runs
 /// `/gsd-plan-phase N` as before.
 fn idempotent_stage_prompt(phase: PhaseId, notes: &str) -> String {
-    let artifact = "PLAN.md";
     let command = gsd_command_for(Stage::Plan, phase);
     let padded = phase.padded();
+    let plan_step = format!("run the GSD workflow command for this stage:\n\n\x20   {command}\n\n");
+    let check = plan_completion_check(phase, &padded, "the GSD command", &plan_step);
     let branch = no_plan_branch(
         &padded,
         &format!("Run the GSD workflow command:\n\n\x20   /gsd-discuss-phase {phase}\n\n"),
-        &format!("run the GSD workflow command for this stage:\n\n\x20   {command}\n\n"),
+        &plan_step,
     );
+    format!("{check}{branch}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
+}
+
+/// The git read the Plan completion check renders before the phase
+/// pathspec. It passes `--untracked-files=all`, as #305's
+/// `uncommitted_plan_files` does, because a user, global or repo
+/// `status.showUntrackedFiles no` hides untracked files from a bare
+/// `git status --porcelain`, and an untracked plan would then read as
+/// committed.
+const PLAN_STATUS_READ: &str = "git status --porcelain --untracked-files=all --";
+
+/// The Plan prompt's opening check, shared by both renderers so they cannot
+/// drift (D-05, #460): list the phase's PLAN.md files, and count the stage
+/// done only when every one is committed AND `.planning/STATE.md` records
+/// phase `phase` as ready to execute (the lines GSD's planned-phase
+/// transition writes). Its arms: both hold gives the idempotent no-op;
+/// plans exist but a check fails runs `plan_step`; no plan falls through to
+/// the [`no_plan_branch`] the caller appends.
+///
+/// `skipped` names what the no-op arm must not run (the slash command or
+/// the workflow file); `plan_step` ends with a blank line.
+fn plan_completion_check(phase: PhaseId, padded: &str, skipped: &str, plan_step: &str) -> String {
     format!(
         "First check whether this stage's deliverable already exists:\n\
         \n\
-        ls .planning/phases/{padded}-*/{padded}-*{artifact} 2>/dev/null\n\
+        ls .planning/phases/{padded}-*/{padded}-*PLAN.md 2>/dev/null\n\
         \n\
-        - If it EXISTS: the stage's work is already done. Do NOT run the GSD \
-        command, do NOT ask for input, and do NOT modify the existing \
+        A PLAN.md on disk alone is not a finished Plan. If it EXISTS, the stage is \
+        complete only when both of these hold:\n\
+        \n\
+        1. Every PLAN.md is committed: this read lists none of them.\n\
+        \n\
+        {PLAN_STATUS_READ} .planning/phases/{padded}-*/\n\
+        \n\
+        2. `.planning/STATE.md` records phase {phase} as ready to execute: its Current \
+        Position `Phase:` line names phase {phase}, and either that line ends \
+        `READY TO EXECUTE` or the section's `Status:` reads `Ready to execute` \
+        (compare case-insensitively). Another phase recorded as ready does not count.\n\
+        \n\
+        - If it EXISTS and both hold: the stage's work is already done. Do NOT run \
+        {skipped}, do NOT ask for input, and do NOT modify the existing \
         artifacts. Your FINAL message must be exactly:\n\
         \n\
         DEVFLOW_RESULT: {{\"status\": \"success\"}}\n\
         \n\
-        {branch}\
-        {ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
+        - If it EXISTS but either check fails: planning did not finish, so {plan_step}\
+        If GSD asks whether to replan or keep the existing plans, send that question \
+        through `devflow_ask` with no option pre-chosen.\n\
+        \n"
     )
 }
 
@@ -539,8 +581,8 @@ fn idempotent_stage_prompt(phase: PhaseId, notes: &str) -> String {
 /// workflow (a slash command, or a workflow file); each ends with a blank
 /// line. The discussion is told to send every question, free text included,
 /// through `devflow_ask`, because under DevFlow's one-shot launch no next
-/// user message ever comes (RESEARCH Pitfall 1). After it, the PLAN.md probe
-/// runs again, because a project that auto-advances chains discuss into
+/// user message ever comes (RESEARCH Pitfall 1). After it,
+/// [`plan_completion_check`] runs again, because a project that auto-advances chains discuss into
 /// plan-phase itself (Pitfall 2), and a discussion that wrote no CONTEXT.md
 /// is a reported failure rather than a silent success. The text names no GSD
 /// mode flag at all, so the Plan prompt never carries
@@ -557,9 +599,9 @@ fn no_plan_branch(padded: &str, discuss_step: &str, plan_step: &str) -> String {
         free-text \"Other\" follow-up, and never end your turn to wait for a next user \
         message: none will come. When the discussion has finished, check for the \
         CONTEXT.md again. If it still does not exist, do not plan: report the stage \
-        failed, naming the missing CONTEXT.md in the reason. Otherwise run the PLAN.md \
-        check above again. If it now finds a plan, the stage's work is done; if it finds \
-        none, {plan_step}\
+        failed, naming the missing CONTEXT.md in the reason. Otherwise run the completion \
+        check above again and act on its result: a plan file on disk alone is not a \
+        finished Plan. If it still finds no PLAN.md, {plan_step}\
         - If CONTEXT.md EXISTS: {plan_step}"
     )
 }
@@ -732,35 +774,24 @@ pub fn render_workflow_style(intent: &StageIntent, workflow_root: &str) -> Strin
 
 /// The workflow-style [`idempotent_stage_prompt`]: the same PLAN.md
 /// short-circuit and the same [`no_plan_branch`], naming the discuss-phase
-/// and plan-phase workflow files instead of slash commands.
+/// and plan-phase workflow files instead of slash commands. Its opening
+/// check is the same [`plan_completion_check`].
 fn workflow_plan_prompt(phase: PhaseId, workflow_root: &str, notes: &str) -> String {
-    let artifact = "PLAN.md";
     let padded = phase.padded();
+    let plan_step = format!(
+        "read and follow the GSD workflow file at {workflow_root}/plan-phase.md \
+        for phase {phase}.\n\n"
+    );
+    let check = plan_completion_check(phase, &padded, "the workflow", &plan_step);
     let branch = no_plan_branch(
         &padded,
         &format!(
             "Read and follow the GSD workflow file at {workflow_root}/discuss-phase.md \
             for phase {phase}.\n\n"
         ),
-        &format!(
-            "read and follow the GSD workflow file at {workflow_root}/plan-phase.md \
-            for phase {phase}.\n\n"
-        ),
+        &plan_step,
     );
-    format!(
-        "First check whether this stage's deliverable already exists:\n\
-        \n\
-        ls .planning/phases/{padded}-*/{padded}-*{artifact} 2>/dev/null\n\
-        \n\
-        - If it EXISTS: the stage's work is already done. Do NOT run the \
-        workflow, do NOT ask for input, and do NOT modify the existing \
-        artifacts. Your FINAL message must be exactly:\n\
-        \n\
-        DEVFLOW_RESULT: {{\"status\": \"success\"}}\n\
-        \n\
-        {branch}\
-        {ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
-    )
+    format!("{check}{branch}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
 }
 
 /// The workflow-style [`gaps_plan_prompt`]: the same pass, naming the
@@ -810,12 +841,13 @@ fn code_policy_applies_to_fix_arm(fix: Option<FixType>) -> bool {
 const QUICK_FIX_LEAD: &str = "The operator rejected the Validate result and asked for a small \
 fix, not another pass over the whole phase.";
 
-/// The sign-off pass's lead (#409), shared by both renderers: the operator
-/// rejected a `human_needed` Validate gate with their sign-off results, which
-/// GSD's verify-work workflow records. A check that can only run after the run
-/// ends is recorded in the one form GSD's UAT predicate accepts as deferred.
-const VERIFY_WORK_LEAD: &str = "The operator rejected a Validate gate where GSD needed a human \
-sign-off, and the note below holds their sign-off results. Record them with GSD's sign-off \
+/// The sign-off pass's lead (#409, #484), shared by both renderers: the
+/// operator signed off a `human_needed` Validate gate with `devflow gate
+/// signoff` and their sign-off results, which GSD's verify-work workflow
+/// records. A check that can only run after the run ends is recorded in the one
+/// form GSD's UAT predicate accepts as deferred.
+const VERIFY_WORK_LEAD: &str = "The operator signed off a Validate gate where GSD needed a human \
+sign-off with `devflow gate signoff`, and the note below holds their sign-off results. Record them with GSD's sign-off \
 workflow, GSD's own route for `human_needed`: give each UAT test the result the note states. A \
 check the note says can only run after this run ends is recorded as skipped, with a reason that \
 starts `Deferred follow-up:`, never as a pass. A test the note does not answer goes to the \
@@ -859,7 +891,23 @@ fn reverify_lead(report: Option<&ReverifyReport>) -> String {
         This is the re-verify pass. The phase's plans are already executed: resume at the \
         phase gates, where execute-phase verifies the phase, and re-run the verifier so it \
         writes the phase's verification report again against the current code. Do not end \
-        this pass before the verifier has run (gsd-core#4682)."
+        this pass before the verifier has run (gsd-core#4682). {STOP_AT_VERDICT}"
+    )
+}
+
+/// Where both passes a re-verify route runs stop (D-03), appended to each
+/// one's shared lead so the two renderers cannot drift.
+const STOP_AT_VERDICT: &str = "Stop at the verdict; do not run `phase.complete`, \
+`update_roadmap` or `transition`: DevFlow completes the phase.";
+
+/// The full-execute pass's lead (#167 IN-05, D-07), shared by both renderers:
+/// the pass runs because GSD still lists plans with no summary, so the phase
+/// continues; it is not a validation defect.
+fn full_execute_lead(phase: PhaseId) -> String {
+    format!(
+        "This phase still has unexecuted plans. Continue the phase: GSD still lists plans with \
+        no summary (`incomplete_plans` in `gsd query init.execute-phase {phase}`), and \
+        execute-phase runs them first and then verifies the phase. {STOP_AT_VERDICT}"
     )
 }
 
@@ -891,7 +939,13 @@ fn workflow_code_prompt(
             "{VERIFY_WORK_LEAD} Read and follow the GSD workflow file at \
             {workflow_root}/verify-work.md for phase {phase}."
         ),
-        Some(FixType::FullExecute) | None => format!(
+        Some(FixType::FullExecute) => format!(
+            "{}\n\nRead and follow the GSD workflow file at {workflow_root}/execute-phase.md \
+            for phase {phase} --auto. The `--auto` flag is part of the workflow invocation and \
+            must be preserved verbatim.",
+            full_execute_lead(phase)
+        ),
+        None => format!(
             "Read and follow the GSD workflow file at {workflow_root}/execute-phase.md for \
             phase {phase} --auto. The `--auto` flag is part of the workflow invocation and \
             must be preserved verbatim."
@@ -968,9 +1022,10 @@ fn fix_prompt_with_notes(
              as the task:"
         ),
         FixType::VerifyWork => format!("{VERIFY_WORK_LEAD} Run GSD's sign-off command:"),
-        FixType::GapsOnly | FixType::FullExecute => {
+        FixType::GapsOnly => {
             "Validation reported issues. Run the fix command for this loop:".to_string()
         }
+        FixType::FullExecute => full_execute_lead(phase),
     };
     let command = match fix_type {
         FixType::GapsOnly => {
@@ -1441,6 +1496,96 @@ mod tests {
         }
     }
 
+    /// #167 IN-05 (D-07): the full-execute pass runs because the phase still
+    /// has unexecuted plans, so its preamble says the phase continues and
+    /// points at GSD's own `incomplete_plans`; it does not call the pass a
+    /// validation defect. Both renderers.
+    #[test]
+    fn the_full_execute_fix_prompt_says_the_phase_continues() {
+        let phase = PhaseId::new(52);
+        let intent = StageIntent::Code {
+            phase,
+            fix: Some(FixType::FullExecute),
+            fix_note: None,
+            relaunch_note: None,
+            reverify_report: None,
+        };
+        let prompts = [
+            ("fix_prompt", fix_prompt(FixType::FullExecute, phase, None)),
+            ("workflow", render_workflow_style(&intent, "/workflows")),
+        ];
+        for (style, prompt) in prompts {
+            assert!(
+                prompt.contains("This phase still has unexecuted plans. Continue the phase:"),
+                "{style}: {prompt}"
+            );
+            assert!(prompt.contains("incomplete_plans"), "{style}: {prompt}");
+            assert!(prompt.contains("init.execute-phase"), "{style}: {prompt}");
+            assert!(
+                !prompt.contains("Validation reported issues"),
+                "{style}: {prompt}"
+            );
+        }
+    }
+
+    /// D-03 (T-54.7-18): DevFlow completes the phase itself, so both passes a
+    /// re-verify route runs say to stop at the verdict, in both renderers.
+    #[test]
+    fn reverify_and_full_execute_prompts_forbid_phase_complete_and_transition() {
+        let phase = PhaseId::new(52);
+        type Renderer = fn(&StageIntent) -> String;
+        let styles: [(&str, Renderer); 2] = [
+            ("claude", render_claude_style),
+            ("workflow", |intent| {
+                render_workflow_style(intent, "/workflows")
+            }),
+        ];
+        let code = |fix| StageIntent::Code {
+            phase,
+            fix,
+            fix_note: None,
+            relaunch_note: None,
+            reverify_report: None,
+        };
+        for (style, render) in styles {
+            for fix in [FixType::StaleReverify, FixType::FullExecute] {
+                let prompt = render(&code(Some(fix)));
+                let row = format!("{style} {fix:?}");
+                assert!(prompt.contains("Stop at the verdict"), "{row}: {prompt}");
+                assert!(prompt.contains("`phase.complete`"), "{row}: {prompt}");
+                assert!(prompt.contains("`update_roadmap`"), "{row}: {prompt}");
+                assert!(prompt.contains("`transition`"), "{row}: {prompt}");
+            }
+            // Controls: the re-verify pass keeps its instruction, the full
+            // execute pass does not take it, and the first Code pass has no
+            // stop line.
+            let stale = render(&code(Some(FixType::StaleReverify)));
+            assert!(
+                stale.contains("resume at the phase gates"),
+                "{style}: {stale}"
+            );
+            assert!(stale.contains("re-run the verifier"), "{style}: {stale}");
+            let full = render(&code(Some(FixType::FullExecute)));
+            assert!(
+                !full.contains("resume at the phase gates"),
+                "{style}: {full}"
+            );
+            assert!(!full.contains("re-run the verifier"), "{style}: {full}");
+            let first = render(&code(None));
+            assert!(!first.contains("Stop at the verdict"), "{style}: {first}");
+        }
+    }
+
+    /// Control: the gaps-only pass keeps its validation preamble.
+    #[test]
+    fn the_gaps_only_fix_prompt_keeps_the_validation_preamble() {
+        let prompt = fix_prompt(FixType::GapsOnly, PhaseId::new(52), None);
+        assert!(
+            prompt.contains("Validation reported issues. Run the fix command for this loop:"),
+            "{prompt}"
+        );
+    }
+
     /// The flag-preserving token belongs on exactly the command strings that
     /// reach `execute-phase.md`'s sync-clear step, and nowhere else.
     ///
@@ -1724,6 +1869,17 @@ mod tests {
             !quick.contains("/gsd-verify-work") && !quick.contains("Deferred follow-up:"),
             "{quick}"
         );
+    }
+
+    /// #484 (D-15): the sign-off pass's lead says the operator signed the gate
+    /// off with `gate signoff`; a reject now runs the quick pass, not this one.
+    #[test]
+    fn the_verify_work_lead_names_the_signoff() {
+        assert!(
+            VERIFY_WORK_LEAD.contains("signed off"),
+            "{VERIFY_WORK_LEAD}"
+        );
+        assert!(!VERIFY_WORK_LEAD.contains("rejected"), "{VERIFY_WORK_LEAD}");
     }
 
     #[test]
@@ -2138,6 +2294,196 @@ mod tests {
         );
     }
 
+    /// Both renderers' Plan prompt for `phase`, labelled.
+    fn both_plan_prompts(phase: PhaseId) -> [(&'static str, String); 2] {
+        let intent = StageIntent::for_stage(Stage::Plan, phase);
+        [
+            ("claude style", render_claude_style(&intent)),
+            (
+                "workflow style",
+                render_workflow_style(&intent, "/workflows"),
+            ),
+        ]
+    }
+
+    /// D-05 (#460): a PLAN.md on disk is not a finished Plan. Both renderers
+    /// check GSD's completion signal (every plan committed, read with
+    /// untracked files shown, and STATE.md recording the phase as ready to
+    /// execute) and otherwise say planning did not finish.
+    #[test]
+    fn plan_prompt_treats_only_a_completed_plan_as_done() {
+        for (label, prompt) in both_plan_prompts(PhaseId::new(9)) {
+            assert!(
+                prompt.contains("git status --porcelain --untracked-files=all"),
+                "{label}: no `git status --porcelain --untracked-files=all` commit check: {prompt}"
+            );
+            assert!(
+                prompt.contains("READY TO EXECUTE"),
+                "{label}: no STATE.md `READY TO EXECUTE` check: {prompt}"
+            );
+            assert!(
+                prompt.contains("planning did not finish"),
+                "{label}: no `planning did not finish` arm: {prompt}"
+            );
+        }
+    }
+
+    /// D-05 control: a completed Plan still no-ops with the exact success
+    /// line, in both renderers.
+    #[test]
+    fn plan_prompt_keeps_the_idempotent_branch_for_a_completed_plan() {
+        for (label, prompt) in both_plan_prompts(PhaseId::new(9)) {
+            for fragment in [
+                "09-*PLAN.md",
+                "Do NOT run",
+                "do NOT ask for input",
+                "DEVFLOW_RESULT: {\"status\": \"success\"}",
+            ] {
+                assert!(
+                    prompt.contains(fragment),
+                    "{label}: missing `{fragment}`: {prompt}"
+                );
+            }
+        }
+    }
+
+    /// #460: after the discussion, a plan file on disk alone is not a
+    /// finished Plan, so the recheck runs the completion check instead.
+    #[test]
+    fn the_no_plan_branch_recheck_points_at_the_completion_check() {
+        for (label, prompt) in both_plan_prompts(PhaseId::new(9)) {
+            assert!(
+                !prompt.contains("If it now finds a plan, the stage's work is done"),
+                "{label}: the recheck still treats a found plan as done: {prompt}"
+            );
+            assert!(
+                prompt.contains("run the completion check above again"),
+                "{label}: the recheck does not run the completion check: {prompt}"
+            );
+        }
+    }
+
+    /// #460 boundary: the completion check names the phase being planned, in
+    /// its paths (padded) and its STATE.md condition (as GSD writes it), for
+    /// an integer and a decimal phase, so another phase's ready state does
+    /// not count.
+    #[test]
+    fn plan_prompt_names_its_own_phase_in_the_completion_check() {
+        let cases = [
+            (PhaseId::new(9), "09", "9", ["54.7", "phase 54"]),
+            (
+                PhaseId::with_minor(54, 7),
+                "54.7",
+                "54.7",
+                ["phase 9 ", "09-"],
+            ),
+        ];
+        for (phase, padded, plain, others) in cases {
+            for (label, prompt) in both_plan_prompts(phase) {
+                for fragment in [
+                    format!("ls .planning/phases/{padded}-*/{padded}-*PLAN.md"),
+                    format!("{PLAN_STATUS_READ} .planning/phases/{padded}-*/"),
+                    format!("records phase {plain} as ready to execute"),
+                    format!("`Phase:` line names phase {plain},"),
+                ] {
+                    assert!(
+                        prompt.contains(&fragment),
+                        "{label}, phase {phase}: missing `{fragment}`: {prompt}"
+                    );
+                }
+                for other in others {
+                    assert!(
+                        !prompt.contains(other),
+                        "{label}, phase {phase}: names another phase (`{other}`): {prompt}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The untracked plan the status-read tests look for.
+    const UNTRACKED_PLAN: &str = "09-02-PLAN.md";
+
+    /// A temp repo configured with `status.showUntrackedFiles no`, holding a
+    /// committed plan and a committed STATE.md ready marker for phase 9, and
+    /// an untracked second plan beside the first.
+    fn repo_with_an_untracked_plan() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = crate::test_support::git_command(root)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&["init", "-q"]);
+        for (key, value) in [
+            ("user.name", "fixture"),
+            ("user.email", "fixture@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("status.showUntrackedFiles", "no"),
+        ] {
+            git(&["config", key, value]);
+        }
+        let phase_dir = root.join(".planning/phases/09-x");
+        std::fs::create_dir_all(&phase_dir).expect("phase dir");
+        std::fs::write(phase_dir.join("09-01-PLAN.md"), "plan one\n").expect("plan one");
+        std::fs::write(
+            root.join(".planning/STATE.md"),
+            "## Current Position\n\nPhase: 9 (x) — READY TO EXECUTE\n",
+        )
+        .expect("STATE.md");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "plan one"]);
+        std::fs::write(phase_dir.join(UNTRACKED_PLAN), "plan two\n").expect("plan two");
+        dir
+    }
+
+    /// Run `PLAN_STATUS_READ` over the phase directory, with or without its
+    /// `--untracked-files=all` argument, and return git's stdout.
+    fn run_plan_status_read(root: &std::path::Path, untracked_files_all: bool) -> String {
+        let mut words = PLAN_STATUS_READ.split_whitespace();
+        assert_eq!(words.next(), Some("git"), "PLAN_STATUS_READ runs git");
+        let args: Vec<&str> = words
+            .filter(|arg| untracked_files_all || *arg != "--untracked-files=all")
+            .chain([".planning/phases/09-x/"])
+            .collect();
+        let output = crate::test_support::git_command(root)
+            .args(&args)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("utf-8 status")
+    }
+
+    /// T-54.7-46: the prompt's status read lists an untracked plan even under
+    /// `status.showUntrackedFiles no`, so a half-written Plan cannot read as
+    /// committed.
+    #[test]
+    fn the_plan_status_read_lists_an_untracked_plan_whatever_show_untracked_files_says() {
+        let repo = repo_with_an_untracked_plan();
+        let listed = run_plan_status_read(repo.path(), true);
+        assert!(
+            listed.lines().any(|line| line.contains(UNTRACKED_PLAN)),
+            "the status read did not list the untracked {UNTRACKED_PLAN}: {listed:?}"
+        );
+    }
+
+    /// Negative control: the same read without `--untracked-files=all` misses
+    /// the untracked plan under this config. If it ever lists it, the test
+    /// above no longer proves the flag matters.
+    #[test]
+    fn a_status_read_without_untracked_files_all_misses_the_untracked_plan() {
+        let repo = repo_with_an_untracked_plan();
+        let listed = run_plan_status_read(repo.path(), false);
+        assert!(
+            !listed.contains(UNTRACKED_PLAN),
+            "a bare status read listed {UNTRACKED_PLAN} under status.showUntrackedFiles no: {listed:?}"
+        );
+    }
+
     /// D-02 control: the gaps Plan pass runs with the phase's plans already
     /// written, so neither style carries the discuss branch.
     #[test]
@@ -2323,17 +2669,22 @@ mod tests {
             FixType::Quick => unreachable!("the pre-fix builder predates the quick pass"),
             FixType::VerifyWork => unreachable!("the pre-fix builder predates the sign-off pass"),
         };
+        // The full-execute lead is today's, built by the function
+        // `fix_prompt_with_notes` calls, so the faithful-copy assertion states
+        // today's builder by construction.
+        let lead = match fix_type {
+            FixType::FullExecute => full_execute_lead(phase),
+            _ => "Validation reported issues. Run the fix command for this loop:".to_string(),
+        };
         if code_policy_applies_to_fix_arm(Some(fix_type)) {
             format!(
-                "Validation reported issues. Run the fix command for this loop:\n\n    {command}\n\n\
+                "{lead}\n\n    {command}\n\n\
                 {CODE_STAGE_POLICY}\n\
                 \n\
                 {ASK_POLICY}{COMPLETION_PROTOCOL}"
             )
         } else {
-            format!(
-                "Validation reported issues. Run the fix command for this loop:\n\n    {command}\n\n{ASK_POLICY}{COMPLETION_PROTOCOL}"
-            )
+            format!("{lead}\n\n    {command}\n\n{ASK_POLICY}{COMPLETION_PROTOCOL}")
         }
     }
 
