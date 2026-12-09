@@ -2162,8 +2162,9 @@ fn run_step(
             state.gate_pending = false;
             match stage {
                 // GATE-03 / D-09: the gap-closure pass starts with the move to
-                // Plan, which sets the marker in its own commit.
-                Stage::Validate => transition(project_root, state, Stage::Plan),
+                // Plan, which sets the marker in its own commit. #339 (D-04):
+                // so does a Code gaps gate's, opened by a Code failure.
+                Stage::Validate | Stage::Code => transition(project_root, state, Stage::Plan),
                 // At a gaps Plan gate the pass is already under way: run the
                 // gaps Plan pass again, the marker still set.
                 _ => relaunch_or_refuse(project_root, state, stage),
