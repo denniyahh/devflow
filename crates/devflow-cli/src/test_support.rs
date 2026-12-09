@@ -829,7 +829,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let stub = GsdStub::answering(root.path(), &[]);
         stub.script_init_execute_phase(
-            r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":["07-02-PLAN.md"]}"#,
+            r#"{"phase_found":true,"phase_dir":"p","plans":["07-02-PLAN.md"],"summaries":[],"incomplete_plans":["07-02-PLAN.md"]}"#,
         );
 
         let progress =

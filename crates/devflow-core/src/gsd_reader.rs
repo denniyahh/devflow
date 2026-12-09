@@ -185,6 +185,15 @@ pub enum ReaderFailure {
         /// GSD's error text.
         message: String,
     },
+    /// A SUMMARY GSD listed could not be read, or its blocked status could
+    /// not be tied to a plan, so whether that plan is executed is unknown.
+    #[error("the status of {summary} is not established: {message}")]
+    SummaryStatus {
+        /// The SUMMARY file name.
+        summary: String,
+        /// Why the status is not established.
+        message: String,
+    },
 }
 
 impl ReaderFailure {
@@ -204,6 +213,7 @@ impl ReaderFailure {
             Self::Indeterminate => "gsd_stale_check_indeterminate",
             Self::MissingField { .. } => "gsd_reader_missing_field",
             Self::GsdError { .. } => "gsd_reader_error",
+            Self::SummaryStatus { .. } => "gsd_summary_status_unknown",
         }
     }
 }
@@ -1504,6 +1514,10 @@ mod tests {
             ReaderFailure::GsdError {
                 message: path.to_owned(),
             },
+            ReaderFailure::SummaryStatus {
+                summary: path.to_owned(),
+                message: path.to_owned(),
+            },
         ];
         for failure in &all {
             match failure {
@@ -1518,7 +1532,8 @@ mod tests {
                 | ReaderFailure::Unparseable { .. }
                 | ReaderFailure::Indeterminate
                 | ReaderFailure::MissingField { .. }
-                | ReaderFailure::GsdError { .. } => {}
+                | ReaderFailure::GsdError { .. }
+                | ReaderFailure::SummaryStatus { .. } => {}
             }
         }
         all

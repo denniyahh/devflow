@@ -1024,7 +1024,9 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
         return ConditionState::Holds;
     }
     // #432: only a human-only plan GSD still lists as incomplete blocks; one
-    // already executed (its checkpoint handled) does not.
+    // already executed (its checkpoint handled) does not. GSD's list, not
+    // `executed`: execute-phase does not rerun a plan whose SUMMARY is
+    // `status: blocked`, so that plan's checkpoint never stops the run.
     let progress = match read_plan_progress(launch_root, state.phase) {
         Ok(progress) => progress,
         Err(failure) => {
@@ -1037,9 +1039,8 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
         }
     };
     let still_to_run = plans
-        .with_progress(&progress)
         .human_only()
-        .any(|plan| plan.executed == Some(false));
+        .any(|plan| progress.is_incomplete(&plan.plan_file));
     if still_to_run {
         return ConditionState::DoesNotHold(
             "a plan declares a `blocking-human` gate or a `human-action` checkpoint, which \
@@ -3419,7 +3420,7 @@ mod tests {
     fn init_reply_listing(incomplete: &[&str]) -> String {
         let listed = serde_json::to_string(incomplete).unwrap();
         format!(
-            r#"{{"phase_found":true,"phase_dir":"p","incomplete_plans":{listed},"incomplete_count":{}}}"#,
+            r#"{{"phase_found":true,"phase_dir":"p","plans":{listed},"summaries":[],"incomplete_plans":{listed},"incomplete_count":{}}}"#,
             incomplete.len()
         )
     }

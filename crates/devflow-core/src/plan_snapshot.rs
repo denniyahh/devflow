@@ -9,7 +9,7 @@
 //! | `plan_file` | [`verify::phase_plan_files`] (file names only) |
 //! | `human_only_checkpoint` | [`verify::phase_checkpoint_declarations`], `blocking_human OR human_action` |
 //! | `committed` | a caller-supplied list of uncommitted plan paths (git, #305) |
-//! | `executed` | GSD's `init.execute-phase` `incomplete_plans`, which drops superseded plans and does not count a `status: blocked` SUMMARY |
+//! | `executed` | GSD's `init.execute-phase`: not in `incomplete_plans` (which drops superseded plans and counts any SUMMARY as done), and the plan's SUMMARY in `summaries` is not `status: blocked` |
 //! | `commit_refs` | git subjects `{type}(<plan id>): …` on `base..HEAD` and `base..worktree-agent-*` |
 //!
 //! A fact not yet read is `None`, never `false`: a fresh [`PhasePlans::read`]
@@ -102,12 +102,13 @@ impl PhasePlans {
         self.plans.iter().filter(|plan| plan.human_only_checkpoint)
     }
 
-    /// Set `executed` from GSD's view: `Some(false)` for a plan GSD lists as
-    /// incomplete, `Some(true)` for every other plan.
+    /// Set `executed` from [`PlanProgress::is_executed`]: `Some(false)` for a
+    /// plan GSD lists as incomplete or whose SUMMARY is `status: blocked`,
+    /// `Some(true)` for every other plan.
     #[must_use]
     pub fn with_progress(mut self, progress: &PlanProgress) -> PhasePlans {
         for plan in &mut self.plans {
-            plan.executed = Some(!progress.is_incomplete(&plan.plan_file));
+            plan.executed = Some(progress.is_executed(&plan.plan_file));
         }
         self
     }
@@ -283,15 +284,17 @@ fn git_stdout(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The plans GSD's `init.execute-phase` still counts as incomplete, by plan
-/// file name.
+/// The plans GSD's `init.execute-phase` still counts as incomplete, and the
+/// plans whose SUMMARY is `status: blocked`, by plan file name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanProgress {
     incomplete: BTreeSet<String>,
+    blocked: BTreeSet<String>,
 }
 
 impl PlanProgress {
-    /// Read an `init.execute-phase` result.
+    /// Read an `init.execute-phase` result's `incomplete_plans`; no SUMMARY
+    /// is read, so no plan is blocked ([`read_progress`] reads them).
     ///
     /// GSD answers a phase it cannot find with `phase_found: false` and an
     /// empty `incomplete_plans`, so the phase must be found (with a non-empty
@@ -325,7 +328,10 @@ impl PlanProgress {
                 _ => Err(not_a_plan_list()),
             })
             .collect::<Result<_, _>>()?;
-        Ok(PlanProgress { incomplete })
+        Ok(PlanProgress {
+            incomplete,
+            blocked: BTreeSet::new(),
+        })
     }
 
     /// Whether GSD counts any plan as incomplete.
@@ -339,16 +345,125 @@ impl PlanProgress {
     pub fn is_incomplete(&self, plan_file: &str) -> bool {
         self.incomplete.contains(plan_file)
     }
+
+    /// Whether `plan_file` is executed: GSD does not list it as incomplete
+    /// and its SUMMARY is not `status: blocked` (#215, #424).
+    #[must_use]
+    pub fn is_executed(&self, plan_file: &str) -> bool {
+        !self.is_incomplete(plan_file) && !self.blocked.contains(plan_file)
+    }
+
+    /// Whether any plan is not executed, as [`Self::is_executed`] reads it.
+    #[must_use]
+    pub fn any_unexecuted(&self) -> bool {
+        self.any_incomplete() || !self.blocked.is_empty()
+    }
 }
 
 /// Ask GSD, through the launcher under `home`, which of `phase`'s plans are
-/// still incomplete. A reader failure is a value, never "no incomplete plans".
+/// still incomplete, then read each SUMMARY GSD lists for a `status: blocked`.
+/// A reader failure is a value, never "no incomplete plans".
 pub fn read_progress(
     home: &Path,
     evidence_root: &Path,
     phase: PhaseId,
 ) -> Result<PlanProgress, ReaderFailure> {
-    PlanProgress::from_init_json(&gsd_reader::init_execute_phase(home, evidence_root, phase)?)
+    let init = gsd_reader::init_execute_phase(home, evidence_root, phase)?;
+    let mut progress = PlanProgress::from_init_json(&init)?;
+    // `from_init_json` refused a reply without a non-empty `phase_dir`.
+    let phase_dir = evidence_root.join(init["phase_dir"].as_str().unwrap_or_default());
+    progress.blocked = blocked_plans(&init, &phase_dir)?;
+    Ok(progress)
+}
+
+/// The plans in the reply's `plans` whose SUMMARY in `summaries`, read under
+/// `phase_dir`, is `status: blocked`. A SUMMARY that cannot be read, or a
+/// blocked one that pairs with no plan, is a failure: never "executed".
+fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, ReaderFailure> {
+    let plans = string_list(init, "plans")?;
+    let mut blocked = BTreeSet::new();
+    for summary in string_list(init, "summaries")? {
+        let status_unknown = |message: String| ReaderFailure::SummaryStatus {
+            summary: summary.to_owned(),
+            message,
+        };
+        let text = std::fs::read(phase_dir.join(summary))
+            .map_err(|error| status_unknown(error.to_string()))?;
+        if !frontmatter_status(&String::from_utf8_lossy(&text))
+            .is_some_and(|status| status.eq_ignore_ascii_case("blocked"))
+        {
+            continue;
+        }
+        let paired: Vec<&str> = plans
+            .iter()
+            .copied()
+            .filter(|plan| summary_candidates(plan).iter().any(|name| name == summary))
+            .collect();
+        if paired.is_empty() {
+            return Err(status_unknown(
+                "it is `status: blocked` and pairs with no listed plan".to_owned(),
+            ));
+        }
+        blocked.extend(paired.into_iter().map(str::to_owned));
+    }
+    Ok(blocked)
+}
+
+/// The reply's `key`, which must be an array of strings.
+fn string_list<'a>(init: &'a Value, key: &str) -> Result<Vec<&'a str>, ReaderFailure> {
+    let missing = || ReaderFailure::MissingField {
+        key: key.to_owned(),
+    };
+    init[key]
+        .as_array()
+        .ok_or_else(missing)?
+        .iter()
+        .map(|element| element.as_str().ok_or_else(missing))
+        .collect()
+}
+
+/// The SUMMARY names GSD pairs with `plan` (gsd-core 1.24.0's
+/// `summaryCandidates`, its first two forms): `PLAN` in the file name
+/// replaced by `SUMMARY`, and `-SUMMARY.md` appended to the stem.
+fn summary_candidates(plan: &str) -> [String; 2] {
+    let (dir, file) = plan
+        .rfind('/')
+        .map_or(("", plan), |slash| plan.split_at(slash + 1));
+    let stem = file.strip_suffix(".md").unwrap_or(file);
+    let replaced = match stem.to_ascii_lowercase().find("plan") {
+        Some(at) => format!("{}SUMMARY{}", &stem[..at], &stem[at + "plan".len()..]),
+        None => stem.to_owned(),
+    };
+    [
+        format!("{dir}{replaced}.md"),
+        format!("{dir}{stem}-SUMMARY.md"),
+    ]
+}
+
+/// The top-level `status` of a SUMMARY's frontmatter, as GSD reads it: the
+/// frontmatter opens on the first line and must be closed, a trailing
+/// ` # comment` is dropped, and surrounding quotes are removed.
+fn frontmatter_status(text: &str) -> Option<&str> {
+    let mut lines = text.strip_prefix('\u{feff}').unwrap_or(text).lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let region: Vec<&str> = lines.collect();
+    let end = region.iter().position(|line| line.trim_end() == "---")?;
+    let value = region[..end]
+        .iter()
+        .find_map(|line| line.strip_prefix("status:"))?;
+    let comment = value
+        .char_indices()
+        .find(|&(at, ch)| ch == '#' && value[..at].ends_with(char::is_whitespace))
+        .map_or(value.len(), |(at, _)| at);
+    let value = value[..comment].trim();
+    Some(
+        ['"', '\'']
+            .iter()
+            .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+            .unwrap_or(value),
+    )
 }
 
 #[cfg(test)]

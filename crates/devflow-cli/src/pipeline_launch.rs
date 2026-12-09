@@ -9585,6 +9585,8 @@ mod tests {
         serde_json::json!({
             "phase_found": true,
             "phase_dir": ".planning/phases/5490-fixture",
+            "plans": [ORPHAN_PLAN],
+            "summaries": [],
             "incomplete_plans": incomplete,
         })
         .to_string()
