@@ -804,7 +804,8 @@ mod tests {
     fn init_execute_phase_reads_out_of_band_and_keeps_the_status_replies() {
         let fixture = Fixture::new();
         crate::test_support::plant_gsd_run_stub(&fixture.home, &[PASSED_JSON], &fixture.logs);
-        let scripted = r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":["07-02-PLAN.md"]}"#;
+        let scripted =
+            r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":["07-02-PLAN.md"]}"#;
         std::fs::write(fixture.logs.join("gsd-init-execute-phase"), scripted).unwrap();
 
         let init = init_execute_phase(&fixture.home, &fixture.root, PhaseId::new(7)).unwrap();
