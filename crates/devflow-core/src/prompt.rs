@@ -863,6 +863,17 @@ fn reverify_lead(report: Option<&ReverifyReport>) -> String {
     )
 }
 
+/// The full-execute pass's lead (#167 IN-05, D-07), shared by both renderers:
+/// the pass runs because GSD still lists plans with no summary, so the phase
+/// continues; it is not a validation defect.
+fn full_execute_lead(phase: PhaseId) -> String {
+    format!(
+        "This phase still has unexecuted plans. Continue the phase: GSD still lists plans with \
+        no summary (`incomplete_plans` in `gsd query init.execute-phase {phase}`), and \
+        execute-phase runs them first and then verifies the phase."
+    )
+}
+
 fn workflow_code_prompt(
     phase: PhaseId,
     fix: Option<FixType>,
@@ -891,7 +902,13 @@ fn workflow_code_prompt(
             "{VERIFY_WORK_LEAD} Read and follow the GSD workflow file at \
             {workflow_root}/verify-work.md for phase {phase}."
         ),
-        Some(FixType::FullExecute) | None => format!(
+        Some(FixType::FullExecute) => format!(
+            "{}\n\nRead and follow the GSD workflow file at {workflow_root}/execute-phase.md \
+            for phase {phase} --auto. The `--auto` flag is part of the workflow invocation and \
+            must be preserved verbatim.",
+            full_execute_lead(phase)
+        ),
+        None => format!(
             "Read and follow the GSD workflow file at {workflow_root}/execute-phase.md for \
             phase {phase} --auto. The `--auto` flag is part of the workflow invocation and \
             must be preserved verbatim."
@@ -968,9 +985,10 @@ fn fix_prompt_with_notes(
              as the task:"
         ),
         FixType::VerifyWork => format!("{VERIFY_WORK_LEAD} Run GSD's sign-off command:"),
-        FixType::GapsOnly | FixType::FullExecute => {
+        FixType::GapsOnly => {
             "Validation reported issues. Run the fix command for this loop:".to_string()
         }
+        FixType::FullExecute => full_execute_lead(phase),
     };
     let command = match fix_type {
         FixType::GapsOnly => {
@@ -2365,17 +2383,22 @@ mod tests {
             FixType::Quick => unreachable!("the pre-fix builder predates the quick pass"),
             FixType::VerifyWork => unreachable!("the pre-fix builder predates the sign-off pass"),
         };
+        // The full-execute lead is today's, built by the function
+        // `fix_prompt_with_notes` calls, so the faithful-copy assertion states
+        // today's builder by construction.
+        let lead = match fix_type {
+            FixType::FullExecute => full_execute_lead(phase),
+            _ => "Validation reported issues. Run the fix command for this loop:".to_string(),
+        };
         if code_policy_applies_to_fix_arm(Some(fix_type)) {
             format!(
-                "Validation reported issues. Run the fix command for this loop:\n\n    {command}\n\n\
+                "{lead}\n\n    {command}\n\n\
                 {CODE_STAGE_POLICY}\n\
                 \n\
                 {ASK_POLICY}{COMPLETION_PROTOCOL}"
             )
         } else {
-            format!(
-                "Validation reported issues. Run the fix command for this loop:\n\n    {command}\n\n{ASK_POLICY}{COMPLETION_PROTOCOL}"
-            )
+            format!("{lead}\n\n    {command}\n\n{ASK_POLICY}{COMPLETION_PROTOCOL}")
         }
     }
 
