@@ -26,9 +26,10 @@ use devflow_core::git::git_command;
 use devflow_core::gsd_config::{self, GsdConfigError};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
+use devflow_core::plan_snapshot::PhasePlans;
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
-use devflow_core::{agents, events, verify};
+use devflow_core::{agents, events};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1009,7 +1010,8 @@ pub(crate) fn print_fallback_notice_to(
 /// undetermined at Code (plans should exist by then, and their absence is an
 /// anomaly, not a pass).
 fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) -> ConditionState {
-    if verify::phase_plan_files(launch_root, state.phase).is_empty() {
+    let plans = PhasePlans::read(launch_root, state.phase);
+    if plans.is_empty() {
         let reason = "the phase has no plan files yet".to_string();
         return if state.stage == Stage::Plan {
             ConditionState::NotYetApplicable(format!("{reason} — re-evaluated at Code"))
@@ -1017,7 +1019,7 @@ fn unattended_planned_checkpoint_condition(launch_root: &Path, state: &State) ->
             ConditionState::Undetermined(format!("{reason}, but Code expects them"))
         };
     }
-    if verify::phase_has_human_only_checkpoint(launch_root, state.phase) {
+    if plans.human_only().next().is_some() {
         return ConditionState::DoesNotHold(
             "a plan declares a `blocking-human` gate or a `human-action` checkpoint, which \
              no mode auto-approves (checkpoints.md rule 6)"
