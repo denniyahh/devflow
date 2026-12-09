@@ -25,7 +25,6 @@ use devflow_core::gates::{GateAction, GateDecision, GateFile, GateKind, GateLabe
 use devflow_core::gsd_reader::{self, GsdStatus, ReaderFailure, StatusReport};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
-use devflow_core::plan_snapshot::PhasePlans;
 use devflow_core::prompt::{FixType, ReverifyReport};
 use devflow_core::stage::Stage;
 use devflow_core::state::{AgentKind, State};
@@ -2483,17 +2482,7 @@ pub(crate) fn handle_plan_success(
         .clone()
         .unwrap_or_else(|| project_root.to_path_buf());
     let reason = match uncommitted_plan_files(&root, state.phase) {
-        // D-21: the snapshot's `committed` decides, and can only add a block:
-        // a non-empty `plans` (a deleted plan, or one outside the phase
-        // directory the snapshot reads) blocks whatever the snapshot holds.
-        Ok(plans)
-            if plans.is_empty()
-                && !PhasePlans::read(&root, state.phase)
-                    .with_uncommitted(&plans)
-                    .plans
-                    .iter()
-                    .any(|plan| plan.committed == Some(false)) =>
-        {
+        Ok(plans) if plans.is_empty() => {
             return if state.gap_closure_pass {
                 handle_gaps_plan_outcome(project_root, state)
             } else {
