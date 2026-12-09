@@ -10743,7 +10743,7 @@ mod tests {
                     assert_eq!(after.code_fix_note.as_deref(), Some(NOTE), "{row}");
                     assert!(!after.gap_closure_pass, "{row}: the gap marker is cleared");
                     assert!(
-                        claude_launch_prompt(&after).contains(&command),
+                        claude_launch_prompt(&after).contains(command),
                         "{row}: the launch runs {command}"
                     );
                     assert_eq!(
