@@ -15,7 +15,7 @@
 //! A fact not yet read is `None`, never `false`: a fresh [`PhasePlans::read`]
 //! fills only what the plan files themselves say.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::Value;
@@ -37,6 +37,28 @@ pub struct PlanState {
     pub executed: Option<bool>,
     /// The refs carrying this plan's executor commits; `None` until read.
     pub commit_refs: Option<Vec<String>>,
+}
+
+impl PlanState {
+    /// A fresh entry for `plan_file` with every unread fact `None`.
+    fn unread(plan_file: String, human_only_checkpoint: bool) -> PlanState {
+        PlanState {
+            plan_file,
+            human_only_checkpoint,
+            committed: None,
+            executed: None,
+            commit_refs: None,
+        }
+    }
+
+    /// Whether the plan has executor commits but GSD does not count it as
+    /// executed (#215). `None` while either fact is unread.
+    #[must_use]
+    pub fn orphaned(&self) -> Option<bool> {
+        let refs = self.commit_refs.as_ref()?;
+        let executed = self.executed?;
+        Some(!refs.is_empty() && !executed)
+    }
 }
 
 /// Every plan of one phase, sorted by plan file name.
@@ -63,13 +85,7 @@ impl PhasePlans {
                     declaration.plan_file == plan_file
                         && (declaration.blocking_human || declaration.human_action)
                 });
-                PlanState {
-                    plan_file,
-                    human_only_checkpoint,
-                    committed: None,
-                    executed: None,
-                    commit_refs: None,
-                }
+                PlanState::unread(plan_file, human_only_checkpoint)
             })
             .collect();
         PhasePlans { plans }
@@ -95,6 +111,128 @@ impl PhasePlans {
         }
         self
     }
+}
+
+impl PhasePlans {
+    /// Set `committed` from git's uncommitted plan paths (repo-relative, as
+    /// #305's `uncommitted_plan_files` returns them), matched on file name:
+    /// `Some(false)` for a listed plan, `Some(true)` for every other. A listed
+    /// plan the snapshot did not read from disk (a deleted tracked plan) is
+    /// added, so no listed plan is dropped.
+    #[must_use]
+    pub fn with_uncommitted(mut self, uncommitted: &[String]) -> PhasePlans {
+        let names: BTreeSet<&str> = uncommitted
+            .iter()
+            .map(|path| path.rsplit('/').next().unwrap_or(path))
+            .collect();
+        for plan in &mut self.plans {
+            plan.committed = Some(!names.contains(plan.plan_file.as_str()));
+        }
+        for name in names {
+            if !self.plans.iter().any(|plan| plan.plan_file == name) {
+                let mut added = PlanState::unread(name.to_owned(), false);
+                added.committed = Some(false);
+                self.plans.push(added);
+            }
+        }
+        self.plans.sort_by(|a, b| a.plan_file.cmp(&b.plan_file));
+        self
+    }
+
+    /// Set `commit_refs` from [`read_commit_refs`]; a plan with no entry has
+    /// no executor commits, an empty list.
+    #[must_use]
+    pub fn with_commit_refs(mut self, refs: &BTreeMap<String, Vec<String>>) -> PhasePlans {
+        for plan in &mut self.plans {
+            plan.commit_refs = Some(refs.get(&plan.plan_file).cloned().unwrap_or_default());
+        }
+        self
+    }
+
+    /// The plans [`PlanState::orphaned`] reads as orphaned; a plan with an
+    /// unread fact is not listed.
+    #[must_use]
+    pub fn orphaned(&self) -> Vec<&PlanState> {
+        self.plans
+            .iter()
+            .filter(|plan| plan.orphaned() == Some(true))
+            .collect()
+    }
+}
+
+/// Map each of `plan_files` to the refs carrying its executor commits.
+///
+/// Reads commit subjects on `<base>..HEAD` (recorded under the current branch
+/// name) and on `<base>..<ref>` for every `refs/heads/worktree-agent-*` ref,
+/// and maps a subject only when its Conventional-Commit scope
+/// (`type(scope)` or `type(scope)!`, then `:`) equals a listed plan's id (the
+/// file name without `-PLAN.md`) exactly. The list rules out a well-formed id
+/// such as `54.7-031`, and its padded ids (`05-01`) rule out `5-01`. Keys are
+/// only plans with at least one matching commit. A git failure is `Err` with
+/// git's stderr, never an empty map.
+pub fn read_commit_refs(
+    evidence_root: &Path,
+    base: &str,
+    plan_files: &[String],
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let ids: BTreeMap<&str, &String> = plan_files
+        .iter()
+        .filter_map(|file| Some((file.strip_suffix("-PLAN.md")?, file)))
+        .collect();
+    let head = git_stdout(evidence_root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let mut ranges = vec![(head.trim().to_owned(), format!("{base}..HEAD"))];
+    let agent_refs = git_stdout(
+        evidence_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/worktree-agent-*",
+        ],
+    )?;
+    for full in agent_refs.lines() {
+        let name = full.strip_prefix("refs/heads/").unwrap_or(full);
+        ranges.push((name.to_owned(), format!("{base}..{full}")));
+    }
+    let mut map = BTreeMap::<String, Vec<String>>::new();
+    for (name, range) in ranges {
+        for subject in git_stdout(evidence_root, &["log", "--format=%s", &range])?.lines() {
+            let Some(file) = commit_scope(subject).and_then(|scope| ids.get(scope)) else {
+                continue;
+            };
+            let carried = map.entry((*file).clone()).or_default();
+            if !carried.contains(&name) {
+                carried.push(name.clone());
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// The scope of a Conventional-Commit subject `type(scope)[!]: …`.
+fn commit_scope(subject: &str) -> Option<&str> {
+    let (kind, rest) = subject.split_once('(')?;
+    if kind.is_empty() || !kind.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let (scope, rest) = rest.split_once(')')?;
+    let rest = rest.strip_prefix('!').unwrap_or(rest);
+    rest.starts_with(':').then_some(scope)
+}
+
+/// `git <args>`'s stdout in `root`, or git's stderr on failure.
+fn git_stdout(root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = crate::git::git_command(root)
+        .args(args)
+        .output()
+        .map_err(|error| format!("git {args:?} could not run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {args:?} exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// The plans GSD's `init.execute-phase` still counts as incomplete, by plan
@@ -290,7 +428,10 @@ mod tests {
             serde_json::json!({"incomplete_plans": []}),
         ] {
             assert!(
-                matches!(progress(json.clone()), Err(ReaderFailure::PhaseDirNotFound { .. })),
+                matches!(
+                    progress(json.clone()),
+                    Err(ReaderFailure::PhaseDirNotFound { .. })
+                ),
                 "{json} must not read as a found phase"
             );
         }
@@ -341,5 +482,198 @@ mod tests {
         let read = read_progress(&home, dir.path(), PhaseId::new(92)).unwrap();
 
         assert!(!read.any_incomplete());
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = crate::test_support::git_command(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    fn commit(root: &Path, subject: &str) {
+        git(root, &["commit", "-q", "--allow-empty", "-m", subject]);
+    }
+
+    /// A repo on `feature`, cut from `develop` after one base commit.
+    fn repo_on_feature() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "develop"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["config", "core.hooksPath", "/dev/null"]);
+        commit(root, "chore: base");
+        git(root, &["checkout", "-q", "-b", "feature"]);
+        dir
+    }
+
+    /// Commit `subjects` on a new branch `name` off `develop`, then return to
+    /// `feature`.
+    fn branch_with(root: &Path, name: &str, subjects: &[&str]) {
+        git(root, &["checkout", "-q", "-b", name, "develop"]);
+        for subject in subjects {
+            commit(root, subject);
+        }
+        git(root, &["checkout", "-q", "feature"]);
+    }
+
+    fn refs(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        entries
+            .iter()
+            .map(|(plan, refs)| {
+                let refs = refs.iter().map(|r| (*r).to_owned()).collect();
+                ((*plan).to_owned(), refs)
+            })
+            .collect()
+    }
+
+    fn files(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn commit_refs_match_the_exact_plan_scope() {
+        let dir = repo_on_feature();
+        let root = dir.path();
+        commit(root, "feat(54.7-03): x");
+        commit(root, "docs(54.7-04)!: y");
+        branch_with(
+            root,
+            "worktree-agent-controls",
+            &[
+                "feat(54.7-031): z",
+                "chore: 54.7-03",
+                "feat(54.7-04) no colon",
+            ],
+        );
+
+        let read = read_commit_refs(
+            root,
+            "develop",
+            &files(&["54.7-03-PLAN.md", "54.7-04-PLAN.md"]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            read,
+            refs(&[
+                ("54.7-03-PLAN.md", &["feature"]),
+                ("54.7-04-PLAN.md", &["feature"])
+            ])
+        );
+    }
+
+    #[test]
+    fn commit_refs_match_a_single_digit_phase_by_its_padded_id() {
+        let dir = repo_on_feature();
+        let root = dir.path();
+        commit(root, "feat(05-01): x");
+        branch_with(root, "worktree-agent-unpadded", &["feat(5-01): y"]);
+
+        let read = read_commit_refs(root, "develop", &files(&["05-01-PLAN.md"])).unwrap();
+
+        assert_eq!(read, refs(&[("05-01-PLAN.md", &["feature"])]));
+    }
+
+    #[test]
+    fn a_worktree_agent_branch_carries_its_plan_commits() {
+        let dir = repo_on_feature();
+        let root = dir.path();
+        branch_with(root, "worktree-agent-abc", &["feat(54.7-05): x"]);
+
+        let read = read_commit_refs(root, "develop", &files(&["54.7-05-PLAN.md"])).unwrap();
+
+        assert_eq!(read, refs(&[("54.7-05-PLAN.md", &["worktree-agent-abc"])]));
+    }
+
+    #[test]
+    fn commit_refs_report_a_git_failure_as_an_error() {
+        let dir = repo_on_feature();
+
+        let read = read_commit_refs(dir.path(), "no-such-base", &files(&["54.7-05-PLAN.md"]));
+
+        assert!(read.is_err(), "{read:?}");
+    }
+
+    fn plan(commit_refs: Option<&[&str]>, executed: Option<bool>) -> PlanState {
+        PlanState {
+            plan_file: "92-01-PLAN.md".to_owned(),
+            human_only_checkpoint: false,
+            committed: Some(true),
+            executed,
+            commit_refs: commit_refs.map(|refs| refs.iter().map(|r| (*r).to_owned()).collect()),
+        }
+    }
+
+    #[test]
+    fn a_plan_with_commits_and_no_summary_is_orphaned() {
+        let snapshot = PhasePlans {
+            plans: vec![plan(Some(&["worktree-agent-abc"]), Some(false))],
+        };
+        assert_eq!(snapshot.plans[0].orphaned(), Some(true));
+        assert_eq!(snapshot.orphaned().len(), 1);
+    }
+
+    #[test]
+    fn a_plan_with_commits_and_a_summary_is_complete() {
+        assert_eq!(plan(Some(&["feature"]), Some(true)).orphaned(), Some(false));
+    }
+
+    #[test]
+    fn a_plan_with_no_commits_is_not_started() {
+        assert_eq!(plan(Some(&[]), Some(false)).orphaned(), Some(false));
+    }
+
+    #[test]
+    fn a_plan_with_an_unread_fact_is_not_listed_as_orphaned() {
+        let snapshot = PhasePlans {
+            plans: vec![
+                plan(None, Some(false)),
+                plan(Some(&["worktree-agent-abc"]), None),
+            ],
+        };
+        assert!(snapshot.plans.iter().all(|p| p.orphaned().is_none()));
+        assert!(snapshot.orphaned().is_empty());
+    }
+
+    #[test]
+    fn with_commit_refs_reads_a_plan_without_commits_as_an_empty_list() {
+        let snapshot = PhasePlans {
+            plans: vec![plan(None, None)],
+        }
+        .with_commit_refs(&refs(&[("92-02-PLAN.md", &["feature"])]));
+        assert_eq!(snapshot.plans[0].commit_refs, Some(Vec::new()));
+    }
+
+    #[test]
+    fn with_uncommitted_marks_the_listed_plans_and_keeps_absent_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(dir.path(), "92-01-PLAN.md", &task("type=\"auto\""));
+        write_plan(dir.path(), "92-02-PLAN.md", &task("type=\"auto\""));
+        let read = PhasePlans::read(dir.path(), PhaseId::new(92));
+
+        let marked = read.clone().with_uncommitted(&files(&[
+            ".planning/phases/92-probe/92-02-PLAN.md",
+            ".planning/phases/92-probe/92-03-PLAN.md",
+        ]));
+        let committed: Vec<_> = marked
+            .plans
+            .iter()
+            .map(|p| (p.plan_file.as_str(), p.committed))
+            .collect();
+        assert_eq!(
+            committed,
+            [
+                ("92-01-PLAN.md", Some(true)),
+                ("92-02-PLAN.md", Some(false)),
+                ("92-03-PLAN.md", Some(false)),
+            ]
+        );
+
+        let clean = read.with_uncommitted(&[]);
+        assert!(clean.plans.iter().all(|p| p.committed == Some(true)));
     }
 }
