@@ -3455,6 +3455,39 @@ mod tests {
         assert!(err.contains("rule 6"), "{err}");
     }
 
+    /// A plan read that fails (no launcher) or answers without the keys
+    /// (`{}`) over a human-only plan is undetermined, never a pass.
+    #[test]
+    fn a_failed_plan_read_over_a_blocking_human_plan_is_undetermined() {
+        let (dir, state) = blocking_human_fixture(PhaseId::new(91));
+        let no_stub = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase("{}");
+        let empty_reply = preflight_unattended_launch_check(dir.path(), &state).unwrap_err();
+
+        for err in [&no_stub, &empty_reply] {
+            assert!(err.contains("COULD NOT BE DETERMINED"), "{err}");
+            assert!(err.contains("rule 6"), "{err}");
+            assert!(err.contains("init.execute-phase"), "{err}");
+        }
+    }
+
+    /// No human-only plan means no GSD plan read: the stub's `{}` reply would
+    /// fail any read that happened, so a pass proves none did.
+    #[test]
+    fn a_phase_without_human_only_plans_makes_no_gsd_plan_read() {
+        let (dir, state) = viable_unattended_fixture(PhaseId::new(92));
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase("{}");
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(
+            result.is_ok(),
+            "no human-only plan, so no plan read: {result:?}"
+        );
+    }
+
     /// Without this, "refuse on anything that is not a definite pass" would
     /// refuse every launch made before the phase was planned, and the check
     /// would be unusable at the stage where refusing is cheapest.
