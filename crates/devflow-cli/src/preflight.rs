@@ -3450,6 +3450,33 @@ mod tests {
         );
     }
 
+    /// Rule 6 follows what GSD's execute-phase dispatches: it does not rerun
+    /// a plan whose SUMMARY is `status: blocked`, so that human-only plan does
+    /// not refuse a launch.
+    #[test]
+    fn a_blocking_human_plan_with_a_blocked_summary_does_not_refuse_an_unattended_launch() {
+        let phase = PhaseId::new(88);
+        let (dir, state) = blocking_human_fixture(phase);
+        let summary = format!("{}-01-SUMMARY.md", phase.padded());
+        std::fs::create_dir_all(dir.path().join("p")).unwrap();
+        std::fs::write(
+            dir.path().join("p").join(&summary),
+            "---\nstatus: blocked\n---\n",
+        )
+        .unwrap();
+        let stub = GsdStub::answering(dir.path(), &[]);
+        stub.script_init_execute_phase(
+            &serde_json::json!({
+                "phase_found": true, "phase_dir": "p", "plans": [plan_file_for_phase(phase)],
+                "summaries": [summary], "incomplete_plans": [], "incomplete_count": 0
+            })
+            .to_string(),
+        );
+
+        let result = preflight_unattended_launch_check(dir.path(), &state);
+        assert!(result.is_ok(), "{result:?}");
+    }
+
     /// #432 must-trip: the same plan still listed as incomplete refuses.
     #[test]
     fn an_unsummarized_blocking_human_plan_still_refuses() {
