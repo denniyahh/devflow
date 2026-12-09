@@ -1335,6 +1335,21 @@ fn open_and_await(
                     event_context = refused_answer_context(&refusal, question_event);
                     continue;
                 }
+                // #484: the answer's decision (a sign-off) is read before the
+                // answer is claimed or an abort recorded, so a read failure
+                // consumes nothing and leaves the gate pending, never a silent reject.
+                let decision =
+                    match Gates::read_gate_decision(project_root, state.phase, stage, gate_id) {
+                        Ok(decision) => decision,
+                        Err(error) => {
+                            registration.finish();
+                            return Err(CliError::Message(format!(
+                                "phase {}: the decision of the answer to {stage} gate {gate_id} \
+                                 could not be read, so nothing was consumed: {error}",
+                                state.phase
+                            )));
+                        }
+                    };
                 // 54.3 M2, R2-M4: an abort is recorded before its answer is claimed; one
                 // that cannot be recorded consumes nothing, as the R-08 branch below.
                 if let GateAction::Abort(reason) =
@@ -1399,16 +1414,6 @@ fn open_and_await(
                 // The rate-limit gate's own mapping (52-31): its approve or reject
                 // is a relaunch, which `gate_resolved` names as one.
                 let action = GateAction::from_gate_answer(gate_file.gate_kind, &response);
-                // #484: the answer's decision (a sign-off) is read from the
-                // claimed body; a read failure stops here, never a silent reject.
-                let decision = Gates::read_gate_decision(project_root, state.phase, stage, gate_id)
-                    .map_err(|error| {
-                        CliError::Message(format!(
-                            "phase {}: the decision of the answer to {stage} gate {gate_id} could \
-                             not be read: {error}",
-                            state.phase
-                        ))
-                    })?;
                 let answer = crate::pipeline_outcomes::route_answer(
                     project_root,
                     state,
