@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Completed 54.7-01-PLAN.md
-last_updated: "2026-12-09T00:29:30.471Z"
+stopped_at: Completed 54.7-02-PLAN.md
+last_updated: "2026-12-09T00:44:48.697Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: a2e3ef3e0e49245be6ecaa204afb8ca7b568a956
+state_head: ab083b1ce524b984c5dc885d3a6da87dfa54a1f5
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 209
+  completed_plans: 210
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 2 of 14
+Plan: 3 of 14
 Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
@@ -1254,6 +1254,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: 54.7-01: #278 bounded on 8cc9831 (FailureCap at round 3 without progress, round 10 with progress)
 - [Phase 54.7]: 54.7-01: Open Question 4 - a failed ambiguous re-drive launch counts two infra failures
 - [Phase 54.7]: 54.7-01: liveness #306 LIVE, #167 LIVE, #378 LIVE, #215 GUARDED (fix half: post-exit orphan check)
+- [Phase 54.7]: 54.7-02: init_execute_phase refuses a GSD error key like the other gsd_reader readers
+- [Phase 54.7]: 54.7-02: read_commit_refs keys only plans with a matching commit; with_commit_refs reads a missing key as Some(empty)
 
 ## Roadmap Evolution
 
@@ -1572,11 +1574,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P25 | 15min | 3 tasks | 4 files |
 | Phase 54.6 P26 | 12min | 2 tasks | 2 files |
 | Phase 54.7 P01 | 16 min | 3 tasks | 3 files |
+| Phase 54.7 P02 | 14min | 3 tasks | 6 files |
 
 ## Session
 
-**Last session:** 2026-12-09T00:29:24.071Z
-**Stopped at:** Completed 54.7-01-PLAN.md
+**Last session:** 2026-12-09T00:44:43.084Z
+**Stopped at:** Completed 54.7-02-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
