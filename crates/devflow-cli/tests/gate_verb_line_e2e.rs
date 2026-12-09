@@ -286,6 +286,45 @@ fn gate_reject_prints_one_line_confirming_the_reject() {
     registration.finish();
 }
 
+/// #484 (D-13, D-15): `gate signoff` on a live run at a `human_needed` Validate gate,
+/// with GSD reading `human_needed`, prints one line confirming the signoff, then the
+/// follow.
+#[test]
+fn gate_signoff_prints_one_line_confirming_the_signoff() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(478);
+    let (gate_id, registration, _hold) = planted_validate_gate(&root, phase, GateKind::HumanNeeded);
+    std::fs::create_dir_all(
+        root.join(".planning/phases")
+            .join(format!("{}-fixture", phase.padded())),
+    )
+    .unwrap();
+    let gsd_logs = tempfile::tempdir().unwrap();
+    let human_needed = devflow_core::test_support::gsd_status_json(
+        devflow_core::gsd_reader::GsdStatus::HumanNeeded,
+    );
+    common::stub_gsd_run(&home, &[human_needed], gsd_logs.path());
+    let phase_arg = phase.to_string();
+    let output = gate_verb(
+        &home,
+        &root,
+        &[
+            "signoff",
+            &phase_arg,
+            "--stage",
+            "validate",
+            "--gate-id",
+            &gate_id,
+            "--note",
+            "checked the UI",
+        ],
+    );
+    assert_confirms_at_validate(&output, phase, "signoff", &gate_id);
+    registration.finish();
+}
+
 /// T-54.7-14: `gate approve` on a question gate is refused before anything is written,
 /// so it prints no confirmation and leaves no answer.
 #[test]
