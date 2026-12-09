@@ -888,6 +888,8 @@ Plans:
 did. Third priority: the worst outcomes (data loss) but mostly rare triggers, and several issues predate Phase 52's
 removals. Recast 2026-12-05.
 **Requirements**: GitHub issues, in priority order —
+- Before everything (operator 2026-12-09): #517 (Validate's VALIDATION.md rewrite stales GSD's verification, looping
+  the run with no exit; it stopped 54.7 from finishing)
 - Data loss first: #177 (cleanup deletes recovery refs), #312 (stop at an open gate deletes state), #397 (stop
   record lost under a held lock)
 - Then: #370 (with #349, same root), #421, #270, #304, #374, #299, #303, #293 (test gap)
