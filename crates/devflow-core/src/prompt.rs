@@ -2351,6 +2351,44 @@ mod tests {
         }
     }
 
+    /// #460 boundary: the completion check names the phase being planned, in
+    /// its paths (padded) and its STATE.md condition (as GSD writes it), for
+    /// an integer and a decimal phase, so another phase's ready state does
+    /// not count.
+    #[test]
+    fn plan_prompt_names_its_own_phase_in_the_completion_check() {
+        let cases = [
+            (PhaseId::new(9), "09", "9", ["54.7", "phase 54"]),
+            (
+                PhaseId::with_minor(54, 7),
+                "54.7",
+                "54.7",
+                ["phase 9 ", "09-"],
+            ),
+        ];
+        for (phase, padded, plain, others) in cases {
+            for (label, prompt) in both_plan_prompts(phase) {
+                for fragment in [
+                    format!("ls .planning/phases/{padded}-*/{padded}-*PLAN.md"),
+                    format!("{PLAN_STATUS_READ} .planning/phases/{padded}-*/"),
+                    format!("records phase {plain} as ready to execute"),
+                    format!("`Phase:` line names phase {plain},"),
+                ] {
+                    assert!(
+                        prompt.contains(&fragment),
+                        "{label}, phase {phase}: missing `{fragment}`: {prompt}"
+                    );
+                }
+                for other in others {
+                    assert!(
+                        !prompt.contains(other),
+                        "{label}, phase {phase}: names another phase (`{other}`): {prompt}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The untracked plan the status-read tests look for.
     const UNTRACKED_PLAN: &str = "09-02-PLAN.md";
 
