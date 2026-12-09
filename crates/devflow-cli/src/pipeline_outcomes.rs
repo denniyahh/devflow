@@ -2990,6 +2990,70 @@ mod tests {
         )
     }
 
+    /// Run a Plan success for `phase` at `root` (a gate opened there takes an
+    /// abort) and return the context of each gate it fired.
+    fn plan_success_gate_contexts(root: &Path, phase: PhaseId) -> Vec<String> {
+        let mut state = State::new(
+            phase,
+            AgentKind::Claude,
+            Mode::Supervise,
+            root.to_path_buf(),
+        );
+        workflow::save_state(&state).unwrap();
+        preanswer_gate(root, phase, Stage::Plan, &abort_answer());
+        let _ = handle_plan_success(root, &mut state);
+        events_named(root, phase, "gate_fired")
+            .iter()
+            .map(|gate| {
+                assert_eq!(gate["gate_kind"], "stage_failure", "{gate}");
+                gate["context"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// #305 under D-21: a Plan success whose phase has a committed plan
+    /// deleted from the tree still opens the Plan failure gate naming it.
+    #[test]
+    fn a_plan_success_over_a_deleted_plan_file_still_opens_the_plan_failure_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(3057);
+        let plan = repo_with_committed_plan(root, phase);
+        std::fs::remove_file(root.join(&plan)).unwrap();
+        let contexts = plan_success_gate_contexts(root, phase);
+        assert_eq!(contexts.len(), 1, "{contexts:?}");
+        assert!(contexts[0].contains("not committed"), "{}", contexts[0]);
+        assert!(contexts[0].contains(&plan), "{}", contexts[0]);
+    }
+
+    /// #305 under D-21: an untracked plan under a second directory carrying
+    /// the phase prefix, a path the plan snapshot does not read, still opens
+    /// the Plan failure gate naming it.
+    #[test]
+    fn a_plan_success_over_a_plan_file_outside_the_snapshot_still_opens_the_plan_failure_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(3058);
+        repo_with_committed_plan(root, phase);
+        let other_dir = root
+            .join(".planning/phases")
+            .join(format!("{}-other", phase.padded()));
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(
+            other_dir.join(format!("{}-02-PLAN.md", phase.padded())),
+            "plan two\n",
+        )
+        .unwrap();
+        let path = format!(
+            ".planning/phases/{p}-other/{p}-02-PLAN.md",
+            p = phase.padded()
+        );
+        let contexts = plan_success_gate_contexts(root, phase);
+        assert_eq!(contexts.len(), 1, "{contexts:?}");
+        assert!(contexts[0].contains("not committed"), "{}", contexts[0]);
+        assert!(contexts[0].contains(&path), "{}", contexts[0]);
+    }
+
     #[test]
     fn a_committed_plan_is_not_reported_as_uncommitted() {
         let dir = tempfile::tempdir().unwrap();
