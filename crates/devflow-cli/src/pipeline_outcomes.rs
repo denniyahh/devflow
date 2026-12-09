@@ -36,6 +36,13 @@ use devflow_core::{
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod reverify_route;
+#[expect(
+    unused_imports,
+    reason = "the plan read other routes take (54.7 plans 09, 11 and 12); drop this once one calls it"
+)]
+pub(crate) use reverify_route::read_plan_progress;
+
 /// Route a `GateInfra` outcome (ResourceKilled/AgentUnavailable) — bumps
 /// `state.infra_failures` (saturating, never `consecutive_failures`),
 /// persists, then either aborts at the ceiling or fires the never-silent
@@ -2165,16 +2172,9 @@ fn run_step(
                 _ => relaunch_or_refuse(project_root, state, stage),
             }
         }
-        // #389: the loop-back commit consumes the mark.
-        Step::Reverify => loop_back_to_code(
-            project_root,
-            state,
-            FixType::StaleReverify,
-            None,
-            evidence.and_then(|evidence| reverify_report(&evidence.read)),
-            reason,
-            false,
-        ),
+        // #424 (D-03): the plan read chooses the full execute pass or the
+        // re-verify pass; a failed read is a stage-failure gate.
+        Step::Reverify => reverify_route::reverify(project_root, state, stage, evidence, reason),
         Step::ValidateAgain => {
             // CR-01: close the gate before relaunching; its answer is spent.
             let _ = close_gate(project_root, state.phase, stage);
@@ -12113,15 +12113,15 @@ mod tests {
 
     /// A stale read routed to the re-verify step, with GSD's
     /// `init.execute-phase` scripted to answer `init_reply`. Returns the
-    /// state on disk afterwards.
-    fn reverify_with_plan_read(root: &Path, phase: PhaseId, init_reply: &str) -> State {
+    /// state on disk afterwards, `None` once an abort ended the run.
+    fn reverify_with_plan_read(root: &Path, phase: PhaseId, init_reply: &str) -> Option<State> {
         let (gsd, mut state) =
             after_a_human_needed_reject(root, phase, Mode::Supervise, GsdStatus::Stale);
         gsd.script_init_execute_phase(init_reply);
         // A gate opened here would take this abort.
         preanswer_gate(root, phase, Stage::Validate, &abort_answer());
         let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
-        workflow::load_state(root, phase).unwrap()
+        workflow::load_state(root, phase).ok()
     }
 
     /// #424 (D-03): a re-verify route over a phase whose GSD plan read lists
@@ -12141,7 +12141,8 @@ mod tests {
             root,
             phase,
             r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":["5490-02-PLAN.md"],"incomplete_count":1}"#,
-        );
+        )
+        .expect("the run continues at Code");
         assert_eq!(
             after.code_fix,
             Some(FixType::FullExecute),
@@ -12172,7 +12173,8 @@ mod tests {
             root,
             phase,
             r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":[],"incomplete_count":0}"#,
-        );
+        )
+        .expect("the run continues at Code");
         assert_eq!(
             after.code_fix,
             Some(FixType::StaleReverify),
@@ -12205,7 +12207,13 @@ mod tests {
         let context = fired[1]["context"].as_str().unwrap();
         assert!(context.contains("init.execute-phase"), "{context}");
         assert!(context.contains("gsd_phase_dir_not_found"), "{context}");
-        assert_ne!(after.code_fix, Some(FixType::StaleReverify), "{after:?}");
+        // No loop-back after the sign-off pass's: the failed read relaunched nothing.
+        assert_eq!(
+            last_loop_back_fix(root, phase).as_deref(),
+            Some("VerifyWork"),
+            "{:?}",
+            phase_events(root, phase)
+        );
     }
 
     /// Control (D-04): a `stale` read after a plain supervise Validate still

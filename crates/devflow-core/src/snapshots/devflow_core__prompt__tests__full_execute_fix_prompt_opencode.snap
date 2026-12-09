@@ -2,7 +2,7 @@
 source: crates/devflow-core/src/prompt.rs
 expression: prompt
 ---
-Validation reported issues. Run the fix command for this loop:
+This phase still has unexecuted plans. Continue the phase: GSD still lists plans with no summary (`incomplete_plans` in `gsd query init.execute-phase 47`), and execute-phase runs them first and then verifies the phase.
 
     /gsd-execute-phase 47 --auto
 
