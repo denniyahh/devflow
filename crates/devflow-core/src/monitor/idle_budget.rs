@@ -308,8 +308,11 @@ fn question_gate_item(id: &str, silence: Duration, now: Duration) -> OpenItem {
 /// at this wake; `now` is the offset from the start of the stream.
 ///
 /// A [`BudgetClass::SingleWindow`] budget keeps the one window's arithmetic
-/// (D-01): a hold inside its bound waits one more full window, a wake past
-/// the bound kills naming the gate, and with no hold the window kills. Every
+/// (D-01): a hold extends the window up to its bound and never shortens it.
+/// With a bound at least the window, a hold inside its bound waits one more
+/// full window and a wake past the bound kills naming the gate; with a window
+/// longer than the bound, the window runs its full length and its kill names
+/// the gate (#378); with no hold the window kills. Every
 /// other class is judged by the larger of its budget and the question bound
 /// (D-05), and waits at most its class budget so a gate that closes is
 /// noticed within one window.
@@ -330,7 +333,10 @@ pub(crate) fn judge_wake(
     };
     if budget.class == BudgetClass::SingleWindow {
         return match hold {
-            Some((_, bound)) if silence < bound => Wake::Wait(budget.limit),
+            Some((_, bound)) if silence < bound && bound >= budget.limit => {
+                Wake::Wait(budget.limit)
+            }
+            Some((_, _)) if silence < budget.limit => Wake::Wait(budget.limit - silence),
             Some((id, _)) => kill(
                 BudgetClass::SingleWindow,
                 budget.limit,
