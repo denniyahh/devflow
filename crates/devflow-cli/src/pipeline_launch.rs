@@ -13833,4 +13833,211 @@ mod tests {
             "the failed launch's hook held the verb for {took:?}"
         );
     }
+
+    // ---- #315 (D-09): a launch that fails inside the runner ends at a gate ----
+
+    /// Run `name` in a child whose `PATH` holds only `git`, so every launch fails at
+    /// `launch_stage`'s agent binary check (`ensure_agent_binary`), the seam the #315
+    /// tests below use, and whose gate timeout is 20 s, so a gate nobody answers ends
+    /// the child. `true` means this process is the child: run the body.
+    fn in_launch_failure_child(name: &str) -> bool {
+        if devflow_core::test_support::in_child_test(name) {
+            return true;
+        }
+        let path_dir = agent_free_git_only_path_dir();
+        let output = crate::test_support::run_hermetic_test_in_child(
+            name,
+            path_dir.path(),
+            &[("DEVFLOW_GATE_TIMEOUT_SECS", std::ffi::OsStr::new("20"))],
+        );
+        devflow_core::test_support::assert_child_ran_exactly_one_passing_test(&output, name);
+        false
+    }
+
+    /// The `gate_fired` events recorded at `stage`, in order.
+    fn gates_fired_at(root: &Path, stage: Stage) -> Vec<serde_json::Value> {
+        events_named(root, "gate_fired")
+            .into_iter()
+            .filter(|event| event["stage"] == stage.to_string())
+            .collect()
+    }
+
+    /// Settle `launch_err` as the runner's loop does, on a thread held at the gate it
+    /// opens at `stage`; the state on disk at that gate, and whether `settle_advance`
+    /// returned `Ok` once the gate was answered with an abort.
+    fn settle_failed_launch_at_gate(
+        root: &Path,
+        phase: PhaseId,
+        stage: Stage,
+        launch_err: CliError,
+    ) -> (State, bool) {
+        let mut settled_ok = false;
+        let at_gate = state_on_disk_at_gate(root, phase, stage, || {
+            let settled = settle_advance(root, phase, &StopToken::for_run(), Err(launch_err));
+            settled_ok = settled.is_ok();
+        });
+        (at_gate, settled_ok)
+    }
+
+    /// #315 reproduction 1: an ambiguous outcome re-drives Code and the re-drive's launch
+    /// fails. The runner gates it: one `stage_failure` gate at Code naming the launch
+    /// error, one `runner_advance_failed`, and `infra_failures` at 2 (the ambiguous
+    /// outcome's own bump, then the failed launch's).
+    #[test]
+    fn a_failed_ambiguous_redrive_launch_opens_a_stage_failure_gate_naming_the_error() {
+        const NAME: &str = "pipeline_launch::tests::a_failed_ambiguous_redrive_launch_opens_a_stage_failure_gate_naming_the_error";
+        if !in_launch_failure_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5470);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        let Err(launch_err) = handle_ambiguous_outcome(
+            root,
+            &mut state,
+            Stage::Code,
+            Some("context canceled".into()),
+        ) else {
+            panic!("premise: the re-drive's launch must fail under a PATH with no agent");
+        };
+        let error_text = launch_err.to_string();
+        let (at_gate, settled_ok) =
+            settle_failed_launch_at_gate(root, phase, Stage::Code, launch_err);
+
+        let fired = gates_fired_at(root, Stage::Code);
+        assert_eq!(fired.len(), 1, "one gate at Code: {fired:?}");
+        assert_eq!(fired[0]["gate_kind"], "stage_failure", "{fired:?}");
+        assert!(
+            fired[0]["context"]
+                .as_str()
+                .is_some_and(|context| context.contains(&error_text)),
+            "the gate's context names the launch error `{error_text}`: {fired:?}"
+        );
+        let failed = events_named(root, "runner_advance_failed");
+        assert_eq!(failed.len(), 1, "one runner_advance_failed: {failed:?}");
+        assert_eq!(
+            at_gate.infra_failures,
+            2,
+            "the ambiguous outcome and the failed launch are two infra failures; events: {:?}",
+            events_named(root, "ambiguous_transport_retry")
+        );
+        assert!(
+            settled_ok,
+            "settle_advance returned an error after the gate"
+        );
+    }
+
+    /// #315 reproduction 2: a transition from Code to Validate whose launch fails. The
+    /// runner gates it at the stage the transition entered: one `stage_failure` gate at
+    /// Validate naming the launch error, one `runner_advance_failed`, `infra_failures` 1.
+    #[test]
+    fn a_failed_transition_launch_opens_a_stage_failure_gate_naming_the_error() {
+        const NAME: &str = "pipeline_launch::tests::a_failed_transition_launch_opens_a_stage_failure_gate_naming_the_error";
+        if !in_launch_failure_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5471);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+
+        let Err(launch_err) = transition(root, &mut state, Stage::Validate) else {
+            panic!("premise: the Validate launch must fail under a PATH with no agent");
+        };
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().stage,
+            Stage::Validate,
+            "premise: the transition entered Validate before its launch failed"
+        );
+        let error_text = launch_err.to_string();
+        let (at_gate, settled_ok) =
+            settle_failed_launch_at_gate(root, phase, Stage::Validate, launch_err);
+
+        let fired = gates_fired_at(root, Stage::Validate);
+        assert_eq!(fired.len(), 1, "one gate at Validate: {fired:?}");
+        assert_eq!(fired[0]["gate_kind"], "stage_failure", "{fired:?}");
+        assert!(
+            fired[0]["context"]
+                .as_str()
+                .is_some_and(|context| context.contains(&error_text)),
+            "the gate's context names the launch error `{error_text}`: {fired:?}"
+        );
+        let failed = events_named(root, "runner_advance_failed");
+        assert_eq!(failed.len(), 1, "one runner_advance_failed: {failed:?}");
+        assert_eq!(failed[0]["stage"], "validate", "{failed:?}");
+        assert_eq!(
+            at_gate.infra_failures, 1,
+            "the failed launch is one infra failure"
+        );
+        assert!(
+            settled_ok,
+            "settle_advance returned an error after the gate"
+        );
+    }
+
+    /// #315 reproduction 3: a `stage_failure` gate at Code answered retry, whose relaunch
+    /// fails with no canary recorded. The runner opens a second `stage_failure` gate at
+    /// Code naming the launch error (answered abort here, so the run ends), never ending
+    /// with an error and no gate open.
+    #[test]
+    fn a_failed_gate_answer_relaunch_opens_a_stage_failure_gate_naming_the_error() {
+        const NAME: &str = "pipeline_launch::tests::a_failed_gate_answer_relaunch_opens_a_stage_failure_gate_naming_the_error";
+        if !in_launch_failure_child(NAME) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5472);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Code;
+        workflow::save_state(&state).unwrap();
+        let answer = |approved: bool, abort: bool| devflow_core::gates::GateResponse {
+            approved,
+            abort,
+            note: None,
+            responded_by: Some("test".to_string()),
+        };
+
+        preanswer_gate(root, phase, Stage::Code, &answer(true, false));
+        let Err(launch_err) = handle_stage_failure(
+            root,
+            &mut state,
+            Stage::Code,
+            Some("the agent failed".into()),
+        ) else {
+            panic!("premise: the retry's relaunch must fail under a PATH with no agent");
+        };
+        let error_text = launch_err.to_string();
+        preanswer_gate(root, phase, Stage::Code, &answer(false, true));
+        let settled = settle_advance(root, phase, &StopToken::for_run(), Err(launch_err));
+
+        let fired = gates_fired_at(root, Stage::Code);
+        assert_eq!(
+            fired.len(),
+            2,
+            "the retried gate, then a second one: {fired:?}"
+        );
+        assert!(
+            fired
+                .iter()
+                .all(|event| event["gate_kind"] == "stage_failure"),
+            "{fired:?}"
+        );
+        assert!(
+            fired[1]["context"]
+                .as_str()
+                .is_some_and(|context| context.contains(&error_text)),
+            "the second gate's context names the launch error `{error_text}`: {fired:?}"
+        );
+        assert!(
+            settled.is_ok(),
+            "the failed relaunch ended the runner with an error instead of gating"
+        );
+    }
 }
