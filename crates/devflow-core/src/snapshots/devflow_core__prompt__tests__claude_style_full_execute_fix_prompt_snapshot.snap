@@ -2,7 +2,7 @@
 source: crates/devflow-core/src/prompt.rs
 expression: prompt
 ---
-This phase still has unexecuted plans. Continue the phase: GSD still lists plans with no summary (`incomplete_plans` in `gsd query init.execute-phase 47`), and execute-phase runs them first and then verifies the phase.
+This phase still has unexecuted plans. Continue the phase: GSD still lists plans with no summary (`incomplete_plans` in `gsd query init.execute-phase 47`), and execute-phase runs them first and then verifies the phase. Stop at the verdict; do not run `phase.complete`, `update_roadmap` or `transition`: DevFlow completes the phase.
 
     /gsd-execute-phase 47 --auto
 
