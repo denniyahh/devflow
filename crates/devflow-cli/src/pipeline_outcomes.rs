@@ -8598,6 +8598,160 @@ mod tests {
         }
     }
 
+    // ---- #278 (D-12): an auto run over gaps_found stops at a FailureCap gate ----
+
+    /// The `failure_cap` gates fired for `phase` so far.
+    fn failure_cap_gates(root: &Path, phase: PhaseId) -> usize {
+        events_named(root, phase, "gate_fired")
+            .iter()
+            .filter(|event| event["gate_kind"] == "failure_cap")
+            .count()
+    }
+
+    /// One auto Validate PASS over GSD's `gaps_found`, handled at Validate, its gate
+    /// pre-answered with an abort in case the round gates.
+    fn validate_pass_over_gaps_found(root: &Path, state: &mut State) {
+        let _gsd = gsd_gaps_found(root, state.phase, 1);
+        preanswer_gate(root, state.phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, state, ValidateOutcome::Passed);
+    }
+
+    /// After the gap loop moved Validate to Plan, the runner's transitions after a Plan
+    /// and a Code success (no agent launches under the agent-free `PATH`), each checked
+    /// on disk so a transition that did not move fails here instead of looping.
+    fn run_gap_plan_and_code(root: &Path, state: &mut State, round: u32) {
+        assert_eq!(
+            workflow::load_state(root, state.phase).unwrap().stage,
+            Stage::Plan,
+            "round {round}: the gap loop moved Validate to Plan"
+        );
+        for stage in [Stage::Code, Stage::Validate] {
+            let _ = transition(root, state, stage);
+            assert_eq!(
+                workflow::load_state(root, state.phase).unwrap().stage,
+                stage,
+                "round {round}: the transition entered {stage}"
+            );
+        }
+    }
+
+    /// #278 (D-12): an auto run whose Validate reads `gaps_found` every round, with gap
+    /// rounds that commit only `.planning/`, opens a FailureCap gate in the round where
+    /// `consecutive_failures` reaches `MAX_CONSECUTIVE_FAILURES`, below the per-phase cap,
+    /// and ends there. Every move between rounds is a real transition.
+    #[test]
+    fn an_auto_run_reading_gaps_found_every_round_stops_at_the_failure_cap() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::an_auto_run_reading_gaps_found_every_round_stops_at_the_failure_cap",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5480);
+        phase_dir_fixture(root, phase);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+        for round in 1..=mode::MAX_CONSECUTIVE_FAILURES {
+            commit_gap_round(root, phase, &format!("round-{round}"), false);
+            validate_pass_over_gaps_found(root, &mut state);
+            let fired = failure_cap_gates(root, phase);
+            if round < mode::MAX_CONSECUTIVE_FAILURES {
+                assert_eq!(
+                    fired,
+                    0,
+                    "round {round}: no failure_cap gate below the cap; events: {:?}",
+                    phase_events(root, phase)
+                );
+                run_gap_plan_and_code(root, &mut state, round);
+                continue;
+            }
+            assert_eq!(
+                fired,
+                1,
+                "round {round}: the failure_cap gate opens at the consecutive cap; events: {:?}",
+                phase_events(root, phase)
+            );
+        }
+        assert_eq!(state.consecutive_failures, mode::MAX_CONSECUTIVE_FAILURES);
+        assert!(
+            state.phase_validate_failures < mode::MAX_PHASE_VALIDATE_FAILURES,
+            "the consecutive cap fires before the per-phase cap: {}",
+            state.phase_validate_failures
+        );
+        assert_eq!(
+            moves_to_plan(root, phase),
+            (mode::MAX_CONSECUTIVE_FAILURES - 1) as usize,
+            "no gaps Plan after the round that gated"
+        );
+        assert!(
+            matches!(
+                workflow::load_state(root, phase),
+                Err(workflow::WorkflowError::MissingState(_))
+            ),
+            "the abort answer ended the run at the gate"
+        );
+    }
+
+    /// #278 (review round 1, major 11): the same auto run, but every gap round commits a
+    /// change outside `.planning/`, so `consecutive_failures` stays 1 and only the
+    /// per-phase total counts: the FailureCap gate opens in the round where
+    /// `phase_validate_failures` reaches `MAX_PHASE_VALIDATE_FAILURES`, and in no earlier one.
+    #[test]
+    fn an_auto_run_whose_gap_rounds_make_progress_stops_at_the_per_phase_cap() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::an_auto_run_whose_gap_rounds_make_progress_stops_at_the_per_phase_cap",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        let phase = PhaseId::new(5481);
+        phase_dir_fixture(root, phase);
+        let mut state = State::new(phase, AgentKind::Claude, Mode::Auto, root.to_path_buf());
+        state.stage = Stage::Validate;
+        workflow::save_state(&state).unwrap();
+        for round in 1..=mode::MAX_PHASE_VALIDATE_FAILURES {
+            commit_on_feature_branch(root, phase, &format!("progress-{round}"));
+            validate_pass_over_gaps_found(root, &mut state);
+            assert_eq!(
+                state.consecutive_failures, 1,
+                "round {round}: a round with progress restarts the streak"
+            );
+            let fired = failure_cap_gates(root, phase);
+            if round < mode::MAX_PHASE_VALIDATE_FAILURES {
+                assert_eq!(
+                    fired,
+                    0,
+                    "round {round}: no failure_cap gate below the per-phase cap; events: {:?}",
+                    phase_events(root, phase)
+                );
+                run_gap_plan_and_code(root, &mut state, round);
+                continue;
+            }
+            assert_eq!(
+                fired,
+                1,
+                "round {round}: the failure_cap gate opens at the per-phase cap; events: {:?}",
+                phase_events(root, phase)
+            );
+        }
+        assert_eq!(
+            state.phase_validate_failures,
+            mode::MAX_PHASE_VALIDATE_FAILURES
+        );
+        assert!(
+            matches!(
+                workflow::load_state(root, phase),
+                Err(workflow::WorkflowError::MissingState(_))
+            ),
+            "the abort answer ended the run at the gate"
+        );
+    }
+
     /// D-34 control: a gap round that also changes a source file counts as
     /// progress, so the streak starts again at 1 while the per-phase total
     /// keeps counting.
