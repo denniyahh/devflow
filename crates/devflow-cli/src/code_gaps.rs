@@ -4,10 +4,11 @@
 //! gate kind, answer or route is added; the routing table is unchanged.
 
 use crate::CliError;
-use crate::pipeline_launch::{StageLaunch, recorded_canary_refusal};
+use crate::pipeline_gate::transition;
+use crate::pipeline_launch::{StageLaunch, close_gate, recorded_canary_refusal};
 use crate::pipeline_outcomes::{
-    evidence_root, gsd_status_name, handle_stage_failure, lead_with_way_on, open_verification_gate,
-    read_verification_status, truncate_reason,
+    Evidence, evidence_root, gsd_status_name, handle_stage_failure, lead_with_way_on,
+    open_verification_gate, read_verification_status, reopen_verification_gate, truncate_reason,
 };
 use devflow_core::gates::{GateKind, GateLabel};
 use devflow_core::gsd_reader::GsdStatus;
@@ -56,4 +57,24 @@ pub(crate) fn after_code_failure(
         }
         Ok(_) | Err(_) => handle_stage_failure(project_root, state, Stage::Code, reason),
     }
+}
+
+/// An approve's reopen at `stage` over the fresh read in `evidence`. A fresh
+/// `human_needed` at any stage but Validate closes the gate and moves the run
+/// to Validate, as `Step::ValidateAgain` does: the HumanNeeded gate and its
+/// sign-off route belong to Validate, and `gate signoff` answers only there
+/// (D-15), so a HumanNeeded gate reopened at Code would have no verb. Every
+/// other case, a failed read included, reopens the gate at `stage`.
+pub(crate) fn reopen_over_fresh_read(
+    project_root: &Path,
+    state: &mut State,
+    stage: Stage,
+    evidence: &Evidence,
+) -> Result<Option<StageLaunch>, CliError> {
+    if evidence.status() == Some(GsdStatus::HumanNeeded) && stage != Stage::Validate {
+        let _ = close_gate(project_root, state.phase, stage);
+        state.gate_pending = false;
+        return transition(project_root, state, Stage::Validate);
+    }
+    reopen_verification_gate(project_root, state, stage, evidence)
 }
