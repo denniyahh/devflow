@@ -299,9 +299,9 @@ impl PlanProgress {
     /// GSD answers a phase it cannot find with `phase_found: false` and an
     /// empty `incomplete_plans`, so the phase must be found (with a non-empty
     /// `phase_dir`) before the list means anything. Then `incomplete_plans`
-    /// must be an array of bare plan file names (no `/`, ending `-PLAN.md`,
-    /// [`verify::phase_plan_files`]'s rule): a plan id or a path would never
-    /// match a listed plan and so would read as "executed".
+    /// must be an array of plan file names as GSD lists them
+    /// ([`is_gsd_plan_name`]): a plan id or a path would never match a listed
+    /// plan and so would read as "executed".
     pub fn from_init_json(value: &Value) -> Result<PlanProgress, ReaderFailure> {
         let phase_found = &value["phase_found"];
         let phase_dir = &value["phase_dir"];
@@ -322,9 +322,7 @@ impl PlanProgress {
             .ok_or_else(not_a_plan_list)?
             .iter()
             .map(|element| match element.as_str() {
-                Some(name) if !name.contains('/') && name.ends_with("-PLAN.md") => {
-                    Ok(name.to_owned())
-                }
+                Some(name) if is_gsd_plan_name(name) => Ok(name.to_owned()),
                 _ => Err(not_a_plan_list()),
             })
             .collect::<Result<_, _>>()?;
@@ -377,8 +375,9 @@ pub fn read_progress(
 }
 
 /// The plans in the reply's `plans` whose SUMMARY in `summaries`, read under
-/// `phase_dir`, is `status: blocked`. A SUMMARY that cannot be read, or a
-/// blocked one that pairs with no plan, is a failure: never "executed".
+/// `phase_dir`, is `status: blocked`. A SUMMARY that cannot be read is a
+/// failure, never "executed"; a blocked one that pairs with no live plan (a
+/// superseded plan's) is not counted, as GSD does not count it (#525).
 fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, ReaderFailure> {
     let plans = string_list(init, "plans")?;
     let mut blocked = BTreeSet::new();
@@ -399,11 +398,9 @@ fn blocked_plans(init: &Value, phase_dir: &Path) -> Result<BTreeSet<String>, Rea
             .copied()
             .filter(|plan| summary_candidates(plan).iter().any(|name| name == summary))
             .collect();
-        if paired.is_empty() {
-            return Err(status_unknown(
-                "it is `status: blocked` and pairs with no listed plan".to_owned(),
-            ));
-        }
+        // GSD keeps a superseded plan's SUMMARY in `summaries` but drops the
+        // plan from `plans`; a SUMMARY that pairs with no live plan is counted
+        // by neither GSD nor DevFlow (#525).
         blocked.extend(paired.into_iter().map(str::to_owned));
     }
     Ok(blocked)
@@ -422,10 +419,20 @@ fn string_list<'a>(init: &'a Value, key: &str) -> Result<Vec<&'a str>, ReaderFai
         .collect()
 }
 
+/// Whether `name` is a plan file name as gsd-core 1.24.0 lists one: a file of
+/// the phase directory, or of its `plans/` directory as `plans/<file>`, whose
+/// name carries `PLAN` and ends `.md` (#525).
+fn is_gsd_plan_name(name: &str) -> bool {
+    let file = name.strip_prefix("plans/").unwrap_or(name);
+    !file.contains('/') && file.ends_with(".md") && file.to_ascii_lowercase().contains("plan")
+}
+
 /// The SUMMARY names GSD pairs with `plan` (gsd-core 1.24.0's
-/// `summaryCandidates`, its first two forms): `PLAN` in the file name
-/// replaced by `SUMMARY`, and `-SUMMARY.md` appended to the stem.
-fn summary_candidates(plan: &str) -> [String; 2] {
+/// `summaryCandidates`): `PLAN` in the file name replaced by `SUMMARY`,
+/// `-SUMMARY.md` appended to the stem, the extended form (`NN-PLAN-MM` to
+/// `NN-MM-SUMMARY.md`) and the canonical-id form (`68-01-setup-PLAN.md` to
+/// `68-01-SUMMARY.md`), each in the plan's own directory.
+fn summary_candidates(plan: &str) -> Vec<String> {
     let (dir, file) = plan
         .rfind('/')
         .map_or(("", plan), |slash| plan.split_at(slash + 1));
@@ -434,10 +441,79 @@ fn summary_candidates(plan: &str) -> [String; 2] {
         Some(at) => format!("{}SUMMARY{}", &stem[..at], &stem[at + "plan".len()..]),
         None => stem.to_owned(),
     };
-    [
+    let mut candidates = vec![
         format!("{dir}{replaced}.md"),
         format!("{dir}{stem}-SUMMARY.md"),
-    ]
+    ];
+    if let Some((phase, plan_number)) = extended_plan_ids(stem) {
+        candidates.push(format!("{dir}{phase}-{plan_number}-SUMMARY.md"));
+    }
+    let plan_stem = strip_suffix_ignore_case(stem, "-PLAN").unwrap_or(stem);
+    let canonical = canonical_plan_id(stem);
+    if canonical != plan_stem {
+        candidates.push(format!("{dir}{canonical}-SUMMARY.md"));
+    }
+    candidates
+}
+
+/// `NN` and `MM` of a stem that opens `NN-PLAN-MM` (GSD's
+/// `/^(\d+)-PLAN-(\d+)/i`).
+fn extended_plan_ids(stem: &str) -> Option<(&str, &str)> {
+    let phase_len = stem.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = stem.get(phase_len..)?;
+    let marker = "-PLAN-";
+    if phase_len == 0 || !rest.get(..marker.len())?.eq_ignore_ascii_case(marker) {
+        return None;
+    }
+    let after = &rest[marker.len()..];
+    let plan_len = after.bytes().take_while(u8::is_ascii_digit).count();
+    (plan_len > 0).then(|| (&stem[..phase_len], &after[..plan_len]))
+}
+
+/// GSD's `extractCanonicalPlanId` over `stem` (a plan file name without
+/// `.md`): the first phase token and the plan token after it, joined by `-`,
+/// or the stem without its `-PLAN`/`-SUMMARY` suffix when there is no pair.
+fn canonical_plan_id(stem: &str) -> String {
+    let base = strip_suffix_ignore_case(stem, "-PLAN")
+        .or_else(|| strip_suffix_ignore_case(stem, "-SUMMARY"))
+        .unwrap_or(stem);
+    let parts: Vec<&str> = base.split('-').filter(|part| !part.is_empty()).collect();
+    let phase_at = parts.iter().position(|part| is_id_token(part, false));
+    match phase_at {
+        Some(at)
+            if parts
+                .get(at + 1)
+                .is_some_and(|part| is_id_token(part, true)) =>
+        {
+            format!("{}-{}", parts[at], parts[at + 1])
+        }
+        _ => base.to_owned(),
+    }
+}
+
+/// GSD's id-token rule: digits and an optional letter, or one digit and a
+/// letter, then `.N` segments. A phase token has two or more digits; a plan
+/// token (`exactly_two`) exactly two, so a year in a slug is not an id.
+fn is_id_token(part: &str, exactly_two: bool) -> bool {
+    let mut segments = part.split('.');
+    let head = segments.next().unwrap_or_default();
+    let digits = head.bytes().take_while(u8::is_ascii_digit).count();
+    let letters = &head[digits..];
+    let one_letter = letters.len() == 1 && letters.bytes().all(|b| b.is_ascii_alphabetic());
+    let head_ok = match digits {
+        1 => one_letter,
+        2 => letters.is_empty() || one_letter,
+        n => n > 2 && !exactly_two && (letters.is_empty() || one_letter),
+    };
+    head_ok
+        && segments
+            .all(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `text` without a trailing `suffix`, compared ignoring ASCII case.
+fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let at = text.len().checked_sub(suffix.len())?;
+    (text.is_char_boundary(at) && text[at..].eq_ignore_ascii_case(suffix)).then(|| &text[..at])
 }
 
 /// The top-level `status` of a SUMMARY's frontmatter, as GSD reads it: the
