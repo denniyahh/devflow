@@ -1491,6 +1491,54 @@ mod tests {
         }
     }
 
+    /// D-03 (T-54.7-18): DevFlow completes the phase itself, so both passes a
+    /// re-verify route runs say to stop at the verdict, in both renderers.
+    #[test]
+    fn reverify_and_full_execute_prompts_forbid_phase_complete_and_transition() {
+        let phase = PhaseId::new(52);
+        type Renderer = fn(&StageIntent) -> String;
+        let styles: [(&str, Renderer); 2] = [
+            ("claude", render_claude_style),
+            ("workflow", |intent| {
+                render_workflow_style(intent, "/workflows")
+            }),
+        ];
+        let code = |fix| StageIntent::Code {
+            phase,
+            fix,
+            fix_note: None,
+            relaunch_note: None,
+            reverify_report: None,
+        };
+        for (style, render) in styles {
+            for fix in [FixType::StaleReverify, FixType::FullExecute] {
+                let prompt = render(&code(Some(fix)));
+                let row = format!("{style} {fix:?}");
+                assert!(prompt.contains("Stop at the verdict"), "{row}: {prompt}");
+                assert!(prompt.contains("`phase.complete`"), "{row}: {prompt}");
+                assert!(prompt.contains("`update_roadmap`"), "{row}: {prompt}");
+                assert!(prompt.contains("`transition`"), "{row}: {prompt}");
+            }
+            // Controls: the re-verify pass keeps its instruction, the full
+            // execute pass does not take it, and the first Code pass has no
+            // stop line.
+            let stale = render(&code(Some(FixType::StaleReverify)));
+            assert!(
+                stale.contains("resume at the phase gates"),
+                "{style}: {stale}"
+            );
+            assert!(stale.contains("re-run the verifier"), "{style}: {stale}");
+            let full = render(&code(Some(FixType::FullExecute)));
+            assert!(
+                !full.contains("resume at the phase gates"),
+                "{style}: {full}"
+            );
+            assert!(!full.contains("re-run the verifier"), "{style}: {full}");
+            let first = render(&code(None));
+            assert!(!first.contains("Stop at the verdict"), "{style}: {first}");
+        }
+    }
+
     /// Control: the gaps-only pass keeps its validation preamble.
     #[test]
     fn the_gaps_only_fix_prompt_keeps_the_validation_preamble() {
