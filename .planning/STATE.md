@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Completed 54.7-02-PLAN.md
-last_updated: "2026-12-09T00:44:48.697Z"
+stopped_at: Completed 54.7-03-PLAN.md
+last_updated: "2026-12-09T00:53:34.552Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: ab083b1ce524b984c5dc885d3a6da87dfa54a1f5
+state_head: 946d1648fdeee1c2100436bb1c464023813695e2
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 210
+  completed_plans: 211
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 3 of 14
+Plan: 4 of 14
 Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
@@ -1256,6 +1256,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: 54.7-01: liveness #306 LIVE, #167 LIVE, #378 LIVE, #215 GUARDED (fix half: post-exit orphan check)
 - [Phase 54.7]: 54.7-02: init_execute_phase refuses a GSD error key like the other gsd_reader readers
 - [Phase 54.7]: 54.7-02: read_commit_refs keys only plans with a matching commit; with_commit_refs reads a missing key as Some(empty)
+- [Phase 54.7]: 54.7-03: --for lives on Command::Wait only; start, resume and the gate verbs pass wait::WAIT_BOUND explicitly
+- [Phase 54.7]: 54.7-03: --for -1 is refused by clap before parse_wait_for; no allow_hyphen_values
 
 ## Roadmap Evolution
 
@@ -1575,11 +1577,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.6 P26 | 12min | 2 tasks | 2 files |
 | Phase 54.7 P01 | 16 min | 3 tasks | 3 files |
 | Phase 54.7 P02 | 14min | 3 tasks | 6 files |
+| Phase 54.7 P03 | 6min | 3 tasks | 8 files |
 
 ## Session
 
-**Last session:** 2026-12-09T00:44:43.084Z
-**Stopped at:** Completed 54.7-02-PLAN.md
+**Last session:** 2026-12-09T00:53:29.028Z
+**Stopped at:** Completed 54.7-03-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
