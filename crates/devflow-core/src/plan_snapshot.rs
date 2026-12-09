@@ -719,6 +719,81 @@ mod tests {
         );
     }
 
+    /// GSD lists a nested plan as `plans/<file>` and accepts a bare `PLAN.md`
+    /// (gsd-core 1.24.0 plan-scan); both are plan names, not a reader failure (#525).
+    #[test]
+    fn gsd_s_nested_and_bare_plan_names_are_plan_file_names() {
+        let read = progress(serde_json::json!({
+            "phase_found": true, "phase_dir": "p",
+            "incomplete_plans": ["plans/PLAN-01.md", "PLAN.md"]
+        }));
+
+        let read = read.expect("GSD's nested and bare plan names are plan file names");
+        assert!(read.is_incomplete("plans/PLAN-01.md") && read.is_incomplete("PLAN.md"));
+    }
+
+    /// A blocked SUMMARY named by GSD's extended (`NN-PLAN-MM`) or canonical-id
+    /// (slugged plan) form pairs with its plan, as gsd-core's
+    /// `summaryCandidates` pairs it (#525).
+    #[test]
+    fn a_blocked_summary_in_gsd_s_extended_and_canonical_forms_pairs_with_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(
+            dir.path(),
+            "92-01-SUMMARY.md",
+            "---\nstatus: blocked\n---\n",
+        );
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: blocked\n---\n",
+        );
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-PLAN-01.md", "92-02-setup-PLAN.md"],
+            "summaries": ["92-01-SUMMARY.md", "92-02-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply).expect("both SUMMARYs pair");
+
+        assert!(
+            !read.is_executed("92-PLAN-01.md") && !read.is_executed("92-02-setup-PLAN.md"),
+            "a plan whose SUMMARY is blocked is not executed: {read:?}"
+        );
+    }
+
+    /// GSD drops a superseded plan from `plans` but keeps its old SUMMARY in
+    /// `summaries`; a blocked SUMMARY that pairs with no live plan is not
+    /// counted, as GSD does not count it (#525).
+    #[test]
+    fn a_blocked_summary_of_a_superseded_plan_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        write_plan(
+            dir.path(),
+            "92-01-SUMMARY.md",
+            "---\nstatus: blocked\n---\n",
+        );
+        write_plan(
+            dir.path(),
+            "92-02-SUMMARY.md",
+            "---\nstatus: complete\n---\n",
+        );
+        let reply = serde_json::json!({
+            "phase_found": true,
+            "phase_dir": ".planning/phases/92-probe",
+            "plans": ["92-02-PLAN.md"],
+            "summaries": ["92-01-SUMMARY.md", "92-02-SUMMARY.md"],
+            "incomplete_plans": []
+        });
+
+        let read = read_progress_answering(dir.path(), &reply)
+            .expect("a superseded plan's blocked SUMMARY is not a reader failure");
+
+        assert!(!read.any_unexecuted(), "{read:?}");
+    }
+
     /// A reply without `summaries` cannot say which SUMMARY is blocked, so it
     /// is a reader failure.
     #[test]
