@@ -5,16 +5,16 @@ milestone_name: milestone (ACTIVE — Session Continuity)
 current_phase: "54.7"
 current_phase_name: Unattended dead ends
 status: executing
-stopped_at: Completed 54.7-11-PLAN.md
-last_updated: "2026-12-09T06:29:03.602Z"
+stopped_at: Completed 54.7-13-PLAN.md
+last_updated: "2026-12-09T07:06:38.772Z"
 last_activity: 2026-12-08
 last_activity_desc: Phase 54.7 execution started
-state_head: 35a4302ce7eec2e7698288d5381e1afec456fc4e
+state_head: 8e2629349132f4135108e98c2138f8003f2777c5
 progress:
   total_phases: 17
   completed_phases: 1
   total_plans: 222
-  completed_plans: 219
+  completed_plans: 220
   percent: 6
 ---
 
@@ -179,7 +179,7 @@ change earns 2.0.
 ## Current Position
 
 Phase: 54.7 (Unattended dead ends) — EXECUTING
-Plan: 12 of 14
+Plan: 13 of 14
 Status: Ready to execute
 Last activity: 2026-12-08 — Phase 54.7 execution started
 ## Recently Shipped
@@ -1271,6 +1271,8 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 - [Phase 54.7]: #460: a Plan counts as done only when every PLAN.md is committed (git status --porcelain --untracked-files=all) and STATE.md records phase N ready to execute
 - [Phase 54.7]: #339: a Code failure over Ok(gaps_found) opens the GapsFound gate at Code; approve runs the gap loop Code -> Plan; any other read keeps the stage-failure gate
 - [Phase 54.7]: #339: an approve over a fresh human_needed at any non-Validate verification gate (Code or Plan) moves to Validate instead of reopening there
+- [Phase 54.7]: #484: gate signoff is accepted only at an open Validate verification gate while a fresh GSD read returns human_needed; checks run before any write (stage, note, id, open gate, family before the GSD read, waiter, GSD status)
+- [Phase 54.7]: #484: route_answer refuses a stored SignOff on any non-verification family (SIGNOFF_OUTSIDE_VERIFICATION); a decision read failure at the pickup is an error, never a silent reject
 
 ## Roadmap Evolution
 
@@ -1599,11 +1601,12 @@ Provenance for the entry removed 2026-09-13 at the Phase 47 transition:
 | Phase 54.7 P09 | 15min | 2 tasks | 2 files |
 | Phase 54.7 P10 | 16min | 2 tasks | 1 files |
 | Phase 54.7 P11 | 37min | 2 tasks | 6 files |
+| Phase 54.7 P13 | 36min | 3 tasks | 9 files |
 
 ## Session
 
-**Last session:** 2026-12-09T06:28:58.957Z
-**Stopped at:** Completed 54.7-11-PLAN.md
+**Last session:** 2026-12-09T07:06:34.122Z
+**Stopped at:** Completed 54.7-13-PLAN.md
 **Resume file:** None
 
 ## Operator Next Steps
