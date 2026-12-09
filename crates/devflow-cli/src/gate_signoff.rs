@@ -65,6 +65,16 @@ pub(crate) fn gate_signoff(
     )))
 }
 
+/// Whether the surfaces that list a gate's answers list `gate signoff` for a
+/// gate of `kind`: the two kinds GSD's `human_needed` opens. The verb itself
+/// accepts by GSD's fresh status, not by kind.
+pub(crate) fn signoff_listed_for(kind: Option<GateKind>) -> bool {
+    matches!(
+        kind,
+        Some(GateKind::HumanNeeded | GateKind::DisagreementOverHumanNeeded)
+    )
+}
+
 /// The refusal of a signoff at `phase`: why, and the answers that apply.
 fn refused(phase: PhaseId, why: &str, applies: &str) -> CliError {
     CliError::Message(format!(

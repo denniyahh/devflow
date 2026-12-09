@@ -422,8 +422,8 @@ pub enum FixType {
     /// (GATE-02, D-10, 52-29): Code runs `/gsd-quick` with the operator's note
     /// as the task, never the whole phase, and Validate runs after it.
     Quick,
-    /// The sign-off pass an operator asked for by rejecting a `human_needed`
-    /// Validate gate (#409): Code runs `/gsd-verify-work {N}`, GSD's own route
+    /// The sign-off pass an operator asked for with `devflow gate signoff` at
+    /// a `human_needed` Validate gate (#409, #484): Code runs `/gsd-verify-work {N}`, GSD's own route
     /// for that status, with the operator's note as their answers to the UAT
     /// tests, so GSD records them and sets the report's status itself.
     VerifyWork,
@@ -841,12 +841,13 @@ fn code_policy_applies_to_fix_arm(fix: Option<FixType>) -> bool {
 const QUICK_FIX_LEAD: &str = "The operator rejected the Validate result and asked for a small \
 fix, not another pass over the whole phase.";
 
-/// The sign-off pass's lead (#409), shared by both renderers: the operator
-/// rejected a `human_needed` Validate gate with their sign-off results, which
-/// GSD's verify-work workflow records. A check that can only run after the run
-/// ends is recorded in the one form GSD's UAT predicate accepts as deferred.
-const VERIFY_WORK_LEAD: &str = "The operator rejected a Validate gate where GSD needed a human \
-sign-off, and the note below holds their sign-off results. Record them with GSD's sign-off \
+/// The sign-off pass's lead (#409, #484), shared by both renderers: the
+/// operator signed off a `human_needed` Validate gate with `devflow gate
+/// signoff` and their sign-off results, which GSD's verify-work workflow
+/// records. A check that can only run after the run ends is recorded in the one
+/// form GSD's UAT predicate accepts as deferred.
+const VERIFY_WORK_LEAD: &str = "The operator signed off a Validate gate where GSD needed a human \
+sign-off with `devflow gate signoff`, and the note below holds their sign-off results. Record them with GSD's sign-off \
 workflow, GSD's own route for `human_needed`: give each UAT test the result the note states. A \
 check the note says can only run after this run ends is recorded as skipped, with a reason that \
 starts `Deferred follow-up:`, never as a pass. A test the note does not answer goes to the \
