@@ -23,6 +23,9 @@ const HARNESS_WINDOW: Duration = Duration::from_secs(10);
 /// D-03: the exit code of a run still running at the bound.
 const STILL_RUNNING: i32 = 75;
 
+/// How long `wait` sleeps between polls (`wait::WAIT_POLL`).
+const WAIT_POLL: Duration = Duration::from_millis(500);
+
 /// A state for `phase` at `stage` under `root`, the baseline captured so it reads as a
 /// prepared run, adjusted by `adjust`, saved.
 fn save_run(
@@ -60,9 +63,21 @@ fn wait_noting(
     phase: PhaseId,
     note: &dyn Fn() -> String,
 ) -> (std::process::Output, Duration) {
+    wait_with_args(home, root, phase, &[], note)
+}
+
+/// [`wait_noting`] with `extra` arguments after `--phase N`.
+fn wait_with_args(
+    home: &common::HermeticHome,
+    root: &Path,
+    phase: PhaseId,
+    extra: &[&str],
+    note: &dyn Fn() -> String,
+) -> (std::process::Output, Duration) {
     let started = Instant::now();
     let mut child = common::hermetic_devflow(home)
         .args(["wait", "--phase", &phase.to_string()])
+        .args(extra)
         .arg(root)
         .current_dir(root)
         .stdout(std::process::Stdio::piped())
@@ -172,6 +187,41 @@ fn wait_on_a_run_that_never_stops_exits_75_within_the_bound() {
     assert!(
         elapsed < HARNESS_WINDOW,
         "outlived the harness window: {elapsed:?}"
+    );
+}
+
+/// #477, D-00b: `--for 2` bounds one `wait` at 2 s instead of the default 8 s; a live
+/// run that reaches no stop is reported with exit 75 and one line after at least 2 s
+/// and before two polls past it.
+#[test]
+fn wait_for_two_on_a_run_that_never_stops_exits_75_after_two_seconds() {
+    let home = common::HermeticHome::new();
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let phase = PhaseId::new(477);
+    save_run(&root, phase, Stage::Code, |_| {});
+    let _hold = devflow_core::liveness::claim_runner_lock(&root, phase).expect("hold the lock");
+    let bound = Duration::from_secs(2);
+
+    let (output, elapsed) = wait_with_args(&home, &root, phase, &["--for", "2"], &String::new);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        output.status.code(),
+        Some(STILL_RUNNING),
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(lines.len(), 1, "{}", describe(&output));
+    assert!(
+        elapsed >= bound,
+        "returned early: {elapsed:?}\n{}",
+        describe(&output)
+    );
+    assert!(
+        elapsed < bound + WAIT_POLL * 2,
+        "overran the --for bound: {elapsed:?}\n{}",
+        describe(&output)
     );
 }
 
