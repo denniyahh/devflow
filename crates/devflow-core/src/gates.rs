@@ -849,6 +849,7 @@ impl Gates {
             observed,
             &response,
             Some(choice),
+            None,
             || {},
         )
     }
@@ -1467,12 +1468,15 @@ impl Gates {
             observed,
             response,
             None,
+            None,
             before_publish,
         )
     }
 
     /// [`answer_with_hook`](Self::answer_with_hook), with a question's `choice`
-    /// under its own top-level key of the published body when there is one.
+    /// and an answer's [`GateDecision`] each under its own top-level key of the
+    /// published body when there is one.
+    #[allow(clippy::too_many_arguments)]
     fn publish_answer_with_hook(
         project_root: &Path,
         phase: PhaseId,
@@ -1480,6 +1484,7 @@ impl Gates {
         observed: &GateId,
         response: &GateResponse,
         choice: Option<&QuestionChoice>,
+        decision: Option<GateDecision>,
         before_publish: impl FnOnce(),
     ) -> Result<PathBuf, GateError> {
         if response.approved && response.abort {
@@ -1503,6 +1508,7 @@ impl Gates {
         let body = WithChoice {
             answer: &answer,
             choice,
+            decision,
         };
         publish_response_exclusive(&path, &serde_json::to_string_pretty(&body)?, phase, stage)?;
         info!(
@@ -2588,13 +2594,16 @@ struct QuestionKey {
 }
 
 /// An answer body as published: the [`GateAnswer`], plus a question's choice
-/// under its own key. A reader of [`GateAnswer`] ignores the extra key.
+/// and an answer's decision, each under its own key. A reader of
+/// [`GateAnswer`] ignores the extra keys.
 #[derive(Serialize)]
 struct WithChoice<'a> {
     #[serde(flatten)]
     answer: &'a GateAnswer,
     #[serde(skip_serializing_if = "Option::is_none")]
     choice: Option<&'a QuestionChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision: Option<GateDecision>,
 }
 
 /// The `choice` key of an answer body, read on its own.

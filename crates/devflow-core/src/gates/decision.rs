@@ -46,7 +46,16 @@ impl Gates {
             note: Some(note.to_string()),
             responded_by: Some(responded_by.to_string()),
         };
-        Self::publish_answer_with_hook(project_root, phase, stage, observed, &response, None, || {})
+        Self::publish_answer_with_hook(
+            project_root,
+            phase,
+            stage,
+            observed,
+            &response,
+            None,
+            Some(GateDecision::SignOff),
+            || {},
+        )
     }
 
     /// The decision in `gate`'s answer slot, or `None` when the slot holds no

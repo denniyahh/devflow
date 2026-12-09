@@ -861,7 +861,7 @@ pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
             None => Step::Reopen,
         },
         Trigger::Reject(note) => Step::Quick(note.to_string()),
-        Trigger::SignOff(note) => Step::Quick(note.to_string()),
+        Trigger::SignOff(note) => Step::VerifyWork(note.to_string()),
         Trigger::Abort => Step::End,
     }
 }
@@ -981,6 +981,14 @@ const UNEXPECTED_RELAUNCH: Refusal = Refusal {
     answer: "relaunch",
     why: "a relaunch action arrived where only an approve, a reject or an abort is read",
     applies: "`devflow gate abort`",
+};
+
+/// A stored sign-off on a gate outside the verification family (#484, review
+/// round 1, critical 2): only a gate where GSD reads `human_needed` takes one.
+const SIGNOFF_OUTSIDE_VERIFICATION: Refusal = Refusal {
+    answer: "signoff",
+    why: "a sign-off answers only a verification gate where GSD reads `human_needed`",
+    applies: "`devflow gate approve`, `devflow gate reject --note <text>` or `devflow gate abort`",
 };
 
 /// An approve or a reject on a question gate (D-10): one verb, one job.
@@ -1399,7 +1407,9 @@ pub(crate) fn evidence_root(project_root: &Path, state: &State) -> PathBuf {
 /// disk), through [`approve_route`] and [`reject_route`]: a verification
 /// approve reads the evidence fresh (D-45 rule 2); nothing here reads the
 /// gate's context or a status it recorded. The run's recorded delivery canary
-/// refusal is passed for the stage-failure family (999.187).
+/// refusal is passed for the stage-failure family (999.187). A stored
+/// [`GateDecision::SignOff`] routes to verify-work on a verification gate and
+/// is refused on any other family (#484).
 pub(crate) fn route_answer(
     project_root: &Path,
     state: &State,
@@ -1407,10 +1417,24 @@ pub(crate) fn route_answer(
     response: &GateResponse,
     decision: Option<GateDecision>,
 ) -> Answer {
-    let _ = decision;
     let canary_refusal = recorded_canary_refusal(state);
     match GateAction::from_response(response) {
         GateAction::Abort(reason) => Answer::Abort(reason),
+        GateAction::LoopBack { note, .. } if decision == Some(GateDecision::SignOff) => {
+            match answer_family(gate.gate_kind) {
+                AnswerFamily::Verification => Answer::Reject(RejectRoute::Verification {
+                    step: next_step(Trigger::SignOff(note.as_deref().unwrap_or_default())),
+                    kind: gate.gate_kind,
+                }),
+                AnswerFamily::StageFailure
+                | AnswerFamily::RateLimit
+                | AnswerFamily::Preflight
+                | AnswerFamily::Question
+                | AnswerFamily::Unclassified => {
+                    Answer::Reject(RejectRoute::Refused(SIGNOFF_OUTSIDE_VERIFICATION))
+                }
+            }
+        }
         GateAction::Advance => {
             Answer::Approve(approve_route(gate, canary_refusal.as_deref(), || {
                 read_evidence(
@@ -2213,9 +2237,11 @@ fn run_step(
                 arm,
             )
         }
-        // #409 / #389: the sign-off pass arms the mark in its loop-back commit.
+        // #409 / #389 / #484: the sign-off pass arms the mark in its loop-back
+        // commit at Validate, for both human_needed gate kinds; verify-work is
+        // reached only through a sign-off.
         Step::VerifyWork(note) => {
-            let arm = stage == Stage::Validate && rejected_kind == Some(GateKind::HumanNeeded);
+            let arm = stage == Stage::Validate;
             loop_back_to_code(
                 project_root,
                 state,
