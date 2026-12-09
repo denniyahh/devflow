@@ -25,6 +25,8 @@ readonly CHECKS_SETTLE_SECONDS=30
 readonly CHECKS_INTERVAL_SECONDS=30
 readonly GRAPHIFY_BOT='graphify-labs[bot]'
 readonly PUSH_WORKTREE_REL=.worktrees/_close-out-push
+readonly REVIEW_NOTES_REF=refs/notes/external-review
+readonly REMOTE_REVIEW_NOTES_REF=refs/notes/external-review-origin
 readonly PHASE_PATTERN='^[0-9]+(\.[0-9]+)*$'
 readonly ATTRIBUTION='🤖 Generated with [Claude Code](https://claude.com/claude-code)'
 
@@ -214,16 +216,29 @@ push_branch() {
 }
 
 # The org merge-guard refuses a PR in which no commit carries a recorded external
-# review, so refuse before pushing one rather than after its checks have run.
+# review, so refuse before pushing one rather than after its checks have run. The
+# guard reads the notes on $REMOTE, so this reads them there too, not the local ref.
+# The cut replays commits under new ids, so a note on the phase branch never counts.
 require_review_note() {
-    local commit
-    for commit in $(git rev-list "refs/remotes/$REMOTE/$BASE_BRANCH..$PR_BRANCH"); do
-        if git notes --ref=external-review show "$commit" >/dev/null 2>&1; then
-            say "External review: recorded on $commit"
+    local rc=0 commits commit
+    local hint="review $PR_BRANCH, then run record-external-review <commit on $PR_BRANCH> --lanes <lanes> --report <path> (it publishes the note) and re-run"
+    git fetch --quiet --no-tags "$REMOTE" "$BASE_BRANCH" || die "could not fetch $REMOTE/$BASE_BRANCH to find the PR's commits"
+    git ls-remote --exit-code "$REMOTE" "$REVIEW_NOTES_REF" >/dev/null || rc=$?
+    case "$rc" in
+    0) git fetch --quiet --no-tags "$REMOTE" "+$REVIEW_NOTES_REF:$REMOTE_REVIEW_NOTES_REF" ||
+        die "could not fetch $REVIEW_NOTES_REF from $REMOTE" ;;
+    2) die "$REMOTE has no $REVIEW_NOTES_REF, so merge-guard would refuse the PR; $hint" ;;
+    *) die "could not read $REVIEW_NOTES_REF on $REMOTE (git ls-remote exit $rc)" ;;
+    esac
+    commits="$(git rev-list "refs/remotes/$REMOTE/$BASE_BRANCH..$PR_BRANCH")" ||
+        die "could not list the commits in $REMOTE/$BASE_BRANCH..$PR_BRANCH"
+    for commit in $commits; do
+        if git notes --ref="$REMOTE_REVIEW_NOTES_REF" show "$commit" >/dev/null 2>&1; then
+            say "External review: recorded on $REMOTE for $commit"
             return
         fi
     done
-    die "no commit in $REMOTE/$BASE_BRANCH..$PR_BRANCH carries an external-review note, so merge-guard would refuse the PR; review $PR_BRANCH, then run record-external-review <commit> --lanes <lanes> --report <path> and re-run"
+    die "no commit in $REMOTE/$BASE_BRANCH..$PR_BRANCH carries an external-review note on $REMOTE, so merge-guard would refuse the PR; $hint"
 }
 
 push_pr_branch() {

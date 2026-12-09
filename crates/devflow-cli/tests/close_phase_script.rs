@@ -87,7 +87,12 @@ const FAKE_SLEEP: &str = "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_
 
 const FAKE_CUTTER: &str = r#"#!/usr/bin/env bash
 printf '%s|%s\n' "$PWD" "$*" >> "$FAKE_DIR/cutter.log"
-git branch -f feature/phase-7.1-pr feature/phase-7.1
+if [ -f "$FAKE_DIR/cutter-replay" ]; then
+    replayed="$(git commit-tree 'feature/phase-7.1^{tree}' -p 'feature/phase-7.1^' -m 'feat(7.1-01): phase work, replayed')"
+    git branch -f feature/phase-7.1-pr "$replayed"
+else
+    git branch -f feature/phase-7.1-pr feature/phase-7.1
+fi
 if [ -f "$FAKE_DIR/cutter-out" ]; then cat "$FAKE_DIR/cutter-out"; fi
 if [ -f "$FAKE_DIR/cutter-log-to-dir" ]; then
     log="$(cat "$FAKE_DIR/cutter-log-to-dir")"
@@ -252,6 +257,16 @@ impl Fixture {
                 "-m",
                 "lanes: codex",
                 "HEAD",
+            ],
+        );
+        self.git_in(
+            &worktree,
+            &[
+                "push",
+                "-q",
+                "--no-verify",
+                "origin",
+                "refs/notes/external-review",
             ],
         );
     }
@@ -538,28 +553,73 @@ fn pr_fails_when_a_required_check_is_failing() {
     assert_refused(&fixture.run("pr"), "required checks not passing");
 }
 
-#[test]
-fn pr_refuses_before_push_when_no_commit_carries_a_review_note() {
-    let fixture = Fixture::new("passed");
-    fixture.git(&["notes", "--ref=external-review", "remove", PHASE_BRANCH]);
-    let out = fixture.run("pr");
-    assert_refused(&out, "carries an external-review note");
-    assert_refused(&out, "record-external-review");
+/// Asserts the `pr` run was refused for `needle` and pushed nothing.
+fn assert_refused_before_push(fixture: &Fixture, out: &Output, needle: &str) {
+    assert_refused(out, needle);
+    assert_refused(out, "record-external-review");
     assert!(
         fixture.ctl_log("push-count").is_empty(),
         "nothing may be pushed: {}",
-        describe(&out)
+        describe(out)
     );
     assert!(!fixture.ctl_log("gh.log").contains("pr create"));
 }
 
 #[test]
-fn pr_pushes_when_a_commit_in_the_cut_carries_a_review_note() {
+fn pr_refuses_before_push_when_the_review_note_exists_only_locally() {
+    let fixture = Fixture::new("passed");
+    fixture.git(&[
+        "push",
+        "-q",
+        "--no-verify",
+        "origin",
+        ":refs/notes/external-review",
+    ]);
+    let out = fixture.run("pr");
+    assert_refused_before_push(&fixture, &out, "origin has no refs/notes/external-review");
+}
+
+#[test]
+fn pr_refuses_before_push_when_the_only_note_is_outside_the_pr_range() {
+    let fixture = Fixture::new("passed");
+    fixture.git(&["notes", "--ref=external-review", "remove", PHASE_BRANCH]);
+    fixture.git(&[
+        "notes",
+        "--ref=external-review",
+        "add",
+        "-m",
+        "lanes: codex",
+        "develop",
+    ]);
+    fixture.git(&[
+        "push",
+        "-q",
+        "--no-verify",
+        "--force",
+        "origin",
+        "refs/notes/external-review",
+    ]);
+    let out = fixture.run("pr");
+    assert_refused_before_push(&fixture, &out, "carries an external-review note on origin");
+}
+
+#[test]
+fn pr_refuses_before_push_when_the_note_is_on_a_phase_commit_the_cut_replayed() {
+    let fixture = Fixture::new("passed");
+    fixture.ctl("cutter-replay", "");
+    let out = fixture.run("pr");
+    assert_refused_before_push(&fixture, &out, "carries an external-review note on origin");
+}
+
+#[test]
+fn pr_pushes_when_a_pr_commit_carries_a_review_note_on_origin() {
     let fixture = Fixture::new("passed");
     let out = fixture.run("pr");
     assert_succeeded(&out);
+    let tip = fixture.git(&["rev-parse", PR_BRANCH]);
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("External review: recorded on"),
+        String::from_utf8_lossy(&out.stdout)
+            .contains(&format!("External review: recorded on origin for {tip}")),
         "{}",
         describe(&out)
     );
