@@ -1468,6 +1468,7 @@ pub(crate) enum TreeRead {
 /// included, and untracked files are listed whatever the user, global or repo
 /// config sets for `status.showUntrackedFiles`. DevFlow's own `.devflow/` is
 /// ignored by the `*` `.gitignore` `workflow::ensure_devflow_dir` writes there.
+/// GSD's own runtime files, untracked or modified, are dropped (D-11, #306).
 pub(crate) fn read_tree(evidence_root: &Path) -> TreeRead {
     let output = match devflow_core::git::hermetic_command("git", evidence_root)
         .args(["status", "--porcelain", "--untracked-files=all"])
@@ -1486,7 +1487,11 @@ pub(crate) fn read_tree(evidence_root: &Path) -> TreeRead {
     let paths: Vec<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| line.get(3..).unwrap_or(line).to_string())
+        .map(|line| (line.get(..2).unwrap_or(""), line.get(3..).unwrap_or(line)))
+        .filter(|(xy, path)| {
+            !devflow_core::gsd_runtime_files::is_ignorable_gsd_runtime_change(xy, path)
+        })
+        .map(|(_, path)| path.to_string())
         .collect();
     if paths.is_empty() {
         TreeRead::Clean
