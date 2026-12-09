@@ -12566,4 +12566,75 @@ mod tests {
             "tracked runtime files modified in place"
         );
     }
+
+    /// Control: a path that is not a GSD runtime file still dirties the tree.
+    #[test]
+    fn read_tree_still_reports_other_untracked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        repo_with_head(root);
+        write_file(root, ".planning/state.json", "{}");
+        write_file(root, "notes.txt", "operator notes");
+        assert_eq!(read_tree(root), TreeRead::Dirty(vec!["notes.txt".into()]));
+    }
+
+    /// Control: a lock left by an interrupted GSD process still blocks a pass
+    /// and is named.
+    #[test]
+    fn read_tree_still_reports_a_left_over_gsd_lock() {
+        for lock in [".planning/.lock", ".planning/STATE.md.lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            repo_with_head(root);
+            write_file(root, lock, "pid");
+            match read_tree(root) {
+                TreeRead::Dirty(paths) => {
+                    assert!(
+                        paths.contains(&lock.to_string()),
+                        "{lock} not listed: {paths:?}"
+                    );
+                }
+                other => panic!("{lock} left the tree {other:?}"),
+            }
+        }
+    }
+
+    /// Control: a runtime file in a merge conflict (`UU`) still dirties the tree
+    /// and is listed.
+    #[test]
+    fn read_tree_still_reports_an_unmerged_gsd_runtime_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_in(root, &["init", "-q", "-b", "main"]);
+        git_in(root, &["config", "user.email", "devflow@example.com"]);
+        git_in(root, &["config", "user.name", "DevFlow Tests"]);
+        git_in(root, &["config", "commit.gpgsign", "false"]);
+        git_in(root, &["config", "core.hooksPath", "/dev/null"]);
+        write_file(root, ".planning/state.json", "base\n");
+        git_in(root, &["add", "-f", ".planning/state.json"]);
+        git_in(root, &["commit", "-q", "-m", "base"]);
+        git_in(root, &["checkout", "-q", "-b", "other"]);
+        write_file(root, ".planning/state.json", "other\n");
+        git_in(root, &["commit", "-q", "-am", "other"]);
+        git_in(root, &["checkout", "-q", "main"]);
+        write_file(root, ".planning/state.json", "main\n");
+        git_in(root, &["commit", "-q", "-am", "main"]);
+        let merge = devflow_core::test_support::git_command(root)
+            .args(["merge", "-q", "other"])
+            .output()
+            .expect("spawn git merge");
+        assert!(
+            !merge.status.success(),
+            "premise: the merge stops on a conflict"
+        );
+        let tree = read_tree(root);
+        let listed = match &tree {
+            TreeRead::Dirty(paths) => paths.as_slice(),
+            _ => &[],
+        };
+        assert!(
+            listed.contains(&".planning/state.json".to_string()),
+            ".planning/state.json missing from the Dirty list: {tree:?}"
+        );
+    }
 }

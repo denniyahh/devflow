@@ -42,3 +42,51 @@ pub fn is_ignorable_gsd_runtime_change(xy: &str, path: &str) -> bool {
     }
     xy == "??" || (xy.len() == 2 && xy.chars().all(|column| matches!(column, ' ' | 'M')))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_gsd_runtime_paths_match() {
+        let rows: &[(&str, bool)] = &[
+            (".planning/state.json", true),
+            (".planning/milestone.lock", true),
+            (".gsd/dispatch-isolation-sentinel.json", true),
+            (".planning/state.json.bak", false),
+            (".planning/sub/state.json", false),
+            (".planning/State.json", false),
+            ("planning/state.json", false),
+            (".gsd/dispatch-isolation-sentinel.json.tmp-1", false),
+            (".gsd/", false),
+            ("", false),
+        ];
+        for (path, expected) in rows {
+            assert_eq!(is_gsd_runtime_file(path), *expected, "path {path:?}");
+        }
+    }
+
+    #[test]
+    fn only_untracked_or_modified_runtime_entries_are_ignorable() {
+        let rows: &[(&str, &str, bool)] = &[
+            ("??", ".planning/state.json", true),
+            (" M", ".planning/state.json", true),
+            ("M ", ".planning/state.json", true),
+            ("MM", ".planning/state.json", true),
+            ("UU", ".planning/state.json", false),
+            ("AA", ".planning/state.json", false),
+            ("DU", ".planning/state.json", false),
+            ("A ", ".planning/state.json", false),
+            (" D", ".planning/state.json", false),
+            ("R ", ".planning/state.json", false),
+            ("??", "notes.txt", false),
+        ];
+        for (xy, path, expected) in rows {
+            assert_eq!(
+                is_ignorable_gsd_runtime_change(xy, path),
+                *expected,
+                "status {xy:?} for {path:?}"
+            );
+        }
+    }
+}
