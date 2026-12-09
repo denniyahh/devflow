@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+mod capture_idle;
 mod idle_budget;
 
 use idle_budget::{Budget, IdleBudgets, IdleKill, IdleTracker, Wake, judge_wake, next_wait};
@@ -1262,15 +1263,25 @@ pub enum StageIo {
         /// How long the stream may be silent before the idle timeout fires.
         idle_timeout: Duration,
     },
+    /// The capture shape with an idle window: stdin is `/dev/null`, stdout and
+    /// stderr go to the capture and stderr files as [`StageIo::Capture`] does,
+    /// and the idle timeout fires after `idle_timeout` with no growth of
+    /// either file (#378).
+    CaptureIdle {
+        /// How long both capture files may go without growing before the idle
+        /// timeout fires.
+        idle_timeout: Duration,
+    },
 }
 
 impl StageIo {
-    /// The launch label `stage_launched` and the log carry: `capture` or
-    /// `stream`.
+    /// The launch label `stage_launched` and the log carry: `capture`,
+    /// `stream` or `capture_idle`.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Capture => "capture",
             Self::Stream { .. } => "stream",
+            Self::CaptureIdle { .. } => "capture_idle",
         }
     }
 }
@@ -1528,7 +1539,7 @@ fn spawn_stage_agent(
         .stderr(Stdio::from(stderr))
         .process_group(0);
     let stream_capture = match spec.io {
-        StageIo::Capture => {
+        StageIo::Capture | StageIo::CaptureIdle { .. } => {
             agent_cmd.stdin(Stdio::null()).stdout(Stdio::from(capture));
             None
         }
@@ -3270,6 +3281,111 @@ exit 0
         assert!(
             !capture.contains(final_line),
             "the stub outlived the question bound and printed its final line: {capture}"
+        );
+        registration.finish();
+    }
+
+    /// Run `script` under `sh -c` on the capture-idle shape (#378) as the Code
+    /// stage's agent, with `question_wait` as its question bound. Returns the
+    /// code the exit file records.
+    fn supervise_capture_idle_child(
+        root: &Path,
+        phase: PhaseId,
+        idle_timeout: Duration,
+        question_wait: Option<Duration>,
+        script: &str,
+    ) -> i32 {
+        let mut spec = StageSpec::new(
+            root.to_path_buf(),
+            phase,
+            AgentKind::Codex,
+            "sh".to_string(),
+            StageIo::CaptureIdle { idle_timeout },
+        );
+        spec.stage = Some(Stage::Code);
+        spec.question_wait = question_wait;
+        spec.args = vec!["-c".to_string(), script.to_string()];
+        let token = crate::stop::StopToken::for_run();
+        match run_stage(spec, &token).expect("the monitor supervises the stub") {
+            AgentOutcome::Completed(code) => code,
+            AgentOutcome::Stopped => crate::stop::STOPPED_EXIT_CODE,
+        }
+    }
+
+    /// #378: a capture-shape agent that writes nothing past its window is
+    /// ended and recorded as an idle timeout, so the stage reaches the
+    /// never-silent gate instead of hanging.
+    #[test]
+    fn a_capture_idle_stage_silent_past_its_window_is_ended_as_an_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(71);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+
+        let code =
+            supervise_capture_idle_child(root, phase, Duration::from_secs(1), None, "sleep 5");
+
+        assert!(
+            crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "a capture-idle stage silent past its 1 s window was not recorded as an idle \
+             timeout (exit code {code})"
+        );
+    }
+
+    /// Control for the test above: an agent that writes within its window is
+    /// never ended.
+    #[test]
+    fn a_capture_idle_stage_that_writes_within_its_window_is_not_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(72);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+
+        let code = supervise_capture_idle_child(
+            root,
+            phase,
+            Duration::from_secs(1),
+            None,
+            "i=0; while [ $i -lt 10 ]; do echo line; sleep 0.2; i=$((i+1)); done; exit 0",
+        );
+
+        assert_eq!(
+            code, 0,
+            "a capture-idle stage writing every 200 ms was ended"
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "an idle-timeout record was written for a stage that wrote within its window"
+        );
+    }
+
+    /// An open question never shortens the capture window: a 3 s window with a
+    /// 1 s question bound and the stage's question gate open runs past the
+    /// bound (#378, review round 1).
+    #[test]
+    fn a_capture_idle_window_longer_than_its_question_bound_outlasts_an_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(73);
+        std::fs::create_dir_all(root.join(".devflow")).unwrap();
+        let (_gate_id, registration) = open_code_question_gate(root, phase);
+
+        let code = supervise_capture_idle_child(
+            root,
+            phase,
+            Duration::from_secs(3),
+            Some(Duration::from_secs(1)),
+            "sleep 2; exit 0",
+        );
+
+        assert_eq!(
+            code, 0,
+            "an open question cut a capture window longer than its bound"
+        );
+        assert!(
+            !crate::agent_result::idle_timeout_path(root, phase).exists(),
+            "an idle-timeout record was written inside a capture window longer than the \
+             question bound"
         );
         registration.finish();
     }
