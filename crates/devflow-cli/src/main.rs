@@ -241,8 +241,8 @@ enum Command {
         #[arg(default_value = ".")]
         project: PathBuf,
     },
-    /// Wait up to 8 s for the run's next stop point; exit 0 at a stop, 1 at a failure,
-    /// 75 while still running.
+    /// Wait up to 8 s (`--for` sets 1-600 s) for the run's next stop point; exit 0 at a
+    /// stop, 1 at a failure, 75 while still running.
     Wait {
         /// Phase to wait on.
         #[arg(long)]
