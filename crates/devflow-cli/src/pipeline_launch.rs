@@ -7904,6 +7904,23 @@ mod tests {
         advance_stage_with_capture(agent, stage, phase, write_capture)
     }
 
+    /// [`advance_failed_stage`] with no declared checkpoint, and a GSD stub
+    /// answering `gsd_replies` to the run's status reads, in order.
+    fn advance_failed_stage_over_gsd(
+        agent: AgentKind,
+        stage: Stage,
+        phase: PhaseId,
+        gsd_replies: &[&str],
+    ) -> FailedStageAdvance {
+        advance_stage_with_capture_over_gsd(
+            agent,
+            stage,
+            phase,
+            write_unreported_failure_capture,
+            gsd_replies,
+        )
+    }
+
     /// [`advance_failed_stage`] with the capture `write_capture` writes.
     fn advance_stage_with_capture(
         agent: AgentKind,
@@ -7911,10 +7928,24 @@ mod tests {
         phase: PhaseId,
         write_capture: fn(&Path, PhaseId),
     ) -> FailedStageAdvance {
+        advance_stage_with_capture_over_gsd(agent, stage, phase, write_capture, &[])
+    }
+
+    /// [`advance_stage_with_capture`], with a GSD stub answering
+    /// `gsd_replies` installed before the advance when there are any.
+    fn advance_stage_with_capture_over_gsd(
+        agent: AgentKind,
+        stage: Stage,
+        phase: PhaseId,
+        write_capture: fn(&Path, PhaseId),
+        gsd_replies: &[&str],
+    ) -> FailedStageAdvance {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write_declared_checkpoint_plan(root, phase);
         write_capture(root, phase);
+        let _gsd = (!gsd_replies.is_empty())
+            .then(|| crate::test_support::GsdStub::answering(root, gsd_replies));
         let mut state = State::new(phase, agent, Mode::Auto, root.to_path_buf());
         state.stage = stage;
         state.session_id = Some("sess-declared-checkpoint".to_string());
@@ -8037,6 +8068,50 @@ mod tests {
             !context.contains(UNASKED_CHECKPOINT_TEXT),
             "an undeclared failure must not name a checkpoint: {context}"
         );
+        assert!(run.launch.is_none() && run.launches.is_empty());
+    }
+
+    /// #339 (D-04): a Code failure while GSD's verification reads `gaps_found`
+    /// opens the GapsFound verification gate at Code, whose approve takes the
+    /// gap loop, and counts no failure.
+    #[test]
+    fn a_code_failure_over_gaps_found_opens_the_gaps_found_gate() {
+        const NAME: &str =
+            "pipeline_launch::tests::a_code_failure_over_gaps_found_opens_the_gaps_found_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let gaps = crate::test_support::gsd_says(devflow_core::gsd_reader::GsdStatus::GapsFound);
+        let run = advance_failed_stage_over_gsd(
+            AgentKind::Claude,
+            Stage::Code,
+            PhaseId::new(3391),
+            &[gaps],
+        );
+        let gates = run.gates_at(Stage::Code);
+        assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+        assert_eq!(gates[0]["gate_kind"], "gaps_found", "{gates:?}");
+        assert_eq!(
+            run.state_at_gate.consecutive_failures, 0,
+            "a Code failure over gaps_found counts no failure"
+        );
+        assert!(run.launch.is_none() && run.launches.is_empty());
+    }
+
+    /// #339 control: a Code failure whose GSD read is anything but
+    /// `gaps_found` keeps the stage-failure gate.
+    #[test]
+    fn a_code_failure_without_gaps_found_keeps_the_stage_failure_gate() {
+        const NAME: &str = "pipeline_launch::tests::a_code_failure_without_gaps_found_keeps_the_stage_failure_gate";
+        enter_agent_free_child!(NAME, "claude");
+        let passed = crate::test_support::gsd_says(devflow_core::gsd_reader::GsdStatus::Passed);
+        let run = advance_failed_stage_over_gsd(
+            AgentKind::Claude,
+            Stage::Code,
+            PhaseId::new(3392),
+            &[passed],
+        );
+        let gates = run.gates_at(Stage::Code);
+        assert_eq!(gates.len(), 1, "one gate at Code: {gates:?}");
+        assert_eq!(gates[0]["gate_kind"], "stage_failure", "{gates:?}");
         assert!(run.launch.is_none() && run.launches.is_empty());
     }
 
