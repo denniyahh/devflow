@@ -2003,6 +2003,41 @@ mod tests {
         assert_eq!(on_disk.stage, Stage::Code);
     }
 
+    /// #484: an answer whose decision this build cannot read (a value from a
+    /// newer build) consumes nothing: the answer stays unclaimed in its slot
+    /// and the state still waits at the gate.
+    #[test]
+    fn an_answer_whose_decision_cannot_be_read_consumes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5443);
+        let mut state = saved_launch(root, phase, "00000000000000f4");
+        preanswer_gate(root, phase, Stage::Code, &abort_answer("placeholder"));
+        std::fs::write(
+            Gates::preanswer_path(root, phase, Stage::Code),
+            r#"{"approved":false,"abort":false,"note":"n","responded_by":"test","decision":"from_a_newer_build"}"#,
+        )
+        .unwrap();
+
+        let err = run_gate(root, &mut state, Stage::Code, GateKind::StageFailure, "c")
+            .expect_err("an answer whose decision cannot be read is not routed");
+
+        let text = err.to_string();
+        assert!(text.contains("could not be read"), "{text}");
+        let gate_id = read_gate_file(root, phase, Stage::Code)
+            .expect("the gate is still open")
+            .gate_id;
+        let gate_id = devflow_core::gates::GateId::parse(&gate_id).unwrap();
+        assert!(
+            !Gates::claim_path(root, phase, Stage::Code, &gate_id).exists(),
+            "the answer was not claimed"
+        );
+        assert!(
+            workflow::load_state(root, phase).unwrap().gate_pending,
+            "the state still waits at the gate"
+        );
+    }
+
     /// 54.3 M2: an abort outside a gate (the infra and preflight ceilings, an abort
     /// request) records itself first, so a clear that fails leaves its record.
     #[test]
