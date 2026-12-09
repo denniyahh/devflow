@@ -34,6 +34,9 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
+mod decision;
+pub use decision::GateDecision;
+
 /// The gate request DevFlow writes when it pauses for a human decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateFile {
@@ -1800,10 +1803,11 @@ fn consume_preanswer(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let answer = GateAnswer {
-        gate_id: gate.to_string(),
-        response: serde_json::from_slice(&bytes)?,
-    };
+    // The pre-answer's other top-level keys (a `decision`) are kept, so a test
+    // can pre-answer with any body a verb publishes.
+    let mut answer: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    serde_json::from_value::<GateResponse>(serde_json::Value::Object(answer.clone()))?;
+    answer.insert("gate_id".to_string(), gate.to_string().into());
     publish_response_exclusive(
         &Gates::answer_path(project_root, phase, stage, gate),
         &serde_json::to_string_pretty(&answer)?,

@@ -21,7 +21,7 @@ use crate::pipeline_launch::{
     StageLaunch, close_gate, commit, launch_stage, record_relaunch_note, recorded_canary_refusal,
 };
 pub(crate) use devflow_core::gates::render_gate_context;
-use devflow_core::gates::{GateAction, GateFile, GateKind, GateLabel, GateResponse};
+use devflow_core::gates::{GateAction, GateDecision, GateFile, GateKind, GateLabel, GateResponse};
 use devflow_core::gsd_reader::{self, GsdStatus, ReaderFailure, StatusReport};
 use devflow_core::mode::{self, Mode};
 use devflow_core::phase_id::PhaseId;
@@ -778,6 +778,9 @@ pub(crate) enum Trigger<'a> {
     Approve(&'a Evidence),
     /// A reject of a verification gate, with its note.
     Reject(&'a str),
+    /// The operator's sign-offs at a gate where GSD reads `human_needed`, with
+    /// the note (#484, D-15).
+    SignOff(&'a str),
     /// An abort. The table's row for it is `End`; a production abort answer
     /// goes straight to `abort` (`Answer::Abort`), so only the rule-6 property
     /// and the way-on sentence ask the table about one.
@@ -858,6 +861,7 @@ pub(crate) fn next_step(trigger: Trigger<'_>) -> Step {
             None => Step::Reopen,
         },
         Trigger::Reject(note) => Step::Quick(note.to_string()),
+        Trigger::SignOff(note) => Step::Quick(note.to_string()),
         Trigger::Abort => Step::End,
     }
 }
@@ -1401,7 +1405,9 @@ pub(crate) fn route_answer(
     state: &State,
     gate: &GateFile,
     response: &GateResponse,
+    decision: Option<GateDecision>,
 ) -> Answer {
+    let _ = decision;
     let canary_refusal = recorded_canary_refusal(state);
     match GateAction::from_response(response) {
         GateAction::Abort(reason) => Answer::Abort(reason),
@@ -12352,6 +12358,134 @@ mod tests {
             last_loop_back_fix(root, phase).as_deref(),
             Some("StaleReverify"),
             "the route is the re-verify pass"
+        );
+    }
+
+    // ---- #484 (D-15): a signoff answer ----
+
+    /// Pre-answer the next gate at `stage` with the body `devflow gate signoff`
+    /// publishes: a reject-shaped answer carrying `note`, plus its decision.
+    fn preanswer_signoff(root: &Path, phase: PhaseId, stage: Stage, note: &str) {
+        preanswer_gate(root, phase, stage, &reject_answer(note));
+        let path = Gates::preanswer_path(root, phase, stage);
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        body["decision"] = serde_json::to_value(GateDecision::SignOff).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    }
+
+    /// A supervise run of `phase` whose Validate verdict failed while GSD read
+    /// `human_needed`, so the disagreement gate opened, which the operator
+    /// signed off. GSD answers `then` at the next read. Returns the stub.
+    fn after_a_signoff(root: &Path, phase: PhaseId, then: GsdStatus) -> GsdStub {
+        let gsd = validate_evidence(
+            root,
+            phase,
+            &[gsd_says(GsdStatus::HumanNeeded), gsd_says(then)],
+        );
+        let mut state = validate_state(root, phase, Mode::Supervise);
+        preanswer_signoff(root, phase, Stage::Validate, SIGN_OFF_NOTE);
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Failed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["disagreement_over_human_needed"],
+            "premise: {:?}",
+            phase_events(root, phase)
+        );
+        gsd
+    }
+
+    /// #484 (D-15): a signoff's row is the verify-work pass with its note.
+    #[test]
+    fn a_signoff_routes_to_verify_work() {
+        let step = next_step(Trigger::SignOff("checked the UI"));
+        assert!(
+            matches!(&step, Step::VerifyWork(note) if note == "checked the UI"),
+            "{step:?}"
+        );
+    }
+
+    /// #484 (D-15): a signoff at a gate where GSD reads `human_needed` runs
+    /// `/gsd-verify-work` with the note, whichever human_needed kind the gate
+    /// records (here the disagreement one, whose plain reject runs `/gsd-quick`).
+    #[test]
+    fn a_signoff_answer_at_a_human_needed_gate_runs_the_verify_work_pass() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_signoff_answer_at_a_human_needed_gate_runs_the_verify_work_pass",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5491);
+        let _gsd = after_a_signoff(root, phase, GsdStatus::Stale);
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(
+            (after.stage, after.code_fix),
+            (Stage::Code, Some(FixType::VerifyWork)),
+            "{:?}",
+            phase_events(root, phase)
+        );
+        assert_eq!(
+            last_loop_back_fix(root, phase).as_deref(),
+            Some("VerifyWork"),
+            "{:?}",
+            phase_events(root, phase)
+        );
+    }
+
+    /// #484 / #389: the signoff's verify-work pass arms the mark, so a `stale`
+    /// read after it goes straight to the re-verify pass with no gate.
+    #[test]
+    fn a_stale_read_after_a_signoff_reverifies_without_a_gate() {
+        if !in_bounded_child(
+            "pipeline_outcomes::tests::a_stale_read_after_a_signoff_reverifies_without_a_gate",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5491);
+        let _gsd = after_a_signoff(root, phase, GsdStatus::Stale);
+        let mut state = code_completes(root, phase);
+        // A gate opened here would take this abort.
+        preanswer_gate(root, phase, Stage::Validate, &abort_answer());
+        let _ = handle_validate_outcome(root, &mut state, ValidateOutcome::Passed);
+        assert_eq!(
+            fired_kinds(root, phase),
+            ["disagreement_over_human_needed"],
+            "the stale read after the sign-off pass opens no gate: {:?}",
+            phase_events(root, phase)
+        );
+        let after = workflow::load_state(root, phase).unwrap();
+        assert_eq!(after.code_fix, Some(FixType::StaleReverify), "{after:?}");
+    }
+
+    /// #484 (review round 1, critical 2): a stored signoff on a gate outside
+    /// the verification family is refused, never routed to verify-work, and
+    /// its dispatch is an error naming the stage that changes nothing.
+    #[test]
+    fn a_signoff_decision_at_a_stage_failure_gate_is_refused_not_routed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phase = PhaseId::new(5491);
+        let mut state = validate_state(root, phase, Mode::Supervise);
+        let gate = parity_gate(phase, Stage::Validate, Some(GateKind::StageFailure));
+        let answer = route_answer(
+            root,
+            &state,
+            &gate,
+            &reject_answer(SIGN_OFF_NOTE),
+            Some(GateDecision::SignOff),
+        );
+        assert_eq!(answer.resolved_fields()["route"], "refused", "{answer:?}");
+        let error = dispatch_answer(root, &mut state, Stage::Validate, answer, false)
+            .expect_err("a refused route is an error");
+        assert!(error.to_string().contains("validate gate"), "{error}");
+        assert_eq!(
+            workflow::load_state(root, phase).unwrap().code_fix,
+            None,
+            "nothing was routed"
         );
     }
 
