@@ -903,7 +903,8 @@ removals. Recast 2026-12-05.
   #499 (`wait --help` gives no purpose), #500 (`history` readability), #501 (`ledger` readability), #503 (`doctor`
   aligned, coloured marks and self-explaining labels), #504 (`stop` and `gate` help summaries),
   #505 (rate-limit gate keeps a stale countdown and hides a spent auto-relaunch), #512 (answer gates with
-  single-letter options), #513 (`status` readability)
+  single-letter options), #513 (`status` readability), #515 (remove the
+  helpers orphaned by 54.7's #508 fix)
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
