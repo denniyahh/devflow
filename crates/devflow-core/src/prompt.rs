@@ -502,33 +502,75 @@ fn validate_stage_prompt(phase: PhaseId, notes: &str) -> String {
 /// decision — a stage with no pre-existing artifact still runs in full.
 /// It serves Plan only.
 ///
+/// A PLAN.md on disk alone is not a completed stage (D-05, #460): a relaunch
+/// over partial, uncommitted plans would otherwise report success and start
+/// Code on half a plan. [`plan_completion_check`] decides done from GSD's
+/// own completion signal, and an unfinished Plan runs `/gsd-plan-phase N`.
+///
 /// With no PLAN.md, the prompt branches on the phase's CONTEXT.md
 /// ([`no_plan_branch`], D-02, #246): with none, the agent runs
 /// `/gsd-discuss-phase N` first, every question through `devflow_ask` as a
 /// `discuss` question, then `/gsd-plan-phase N`; with one, it runs
 /// `/gsd-plan-phase N` as before.
 fn idempotent_stage_prompt(phase: PhaseId, notes: &str) -> String {
-    let artifact = "PLAN.md";
     let command = gsd_command_for(Stage::Plan, phase);
     let padded = phase.padded();
+    let plan_step = format!("run the GSD workflow command for this stage:\n\n\x20   {command}\n\n");
+    let check = plan_completion_check(phase, &padded, "the GSD command", &plan_step);
     let branch = no_plan_branch(
         &padded,
         &format!("Run the GSD workflow command:\n\n\x20   /gsd-discuss-phase {phase}\n\n"),
-        &format!("run the GSD workflow command for this stage:\n\n\x20   {command}\n\n"),
+        &plan_step,
     );
+    format!("{check}{branch}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
+}
+
+/// The git read the Plan completion check renders before the phase
+/// pathspec. It passes `--untracked-files=all`, as #305's
+/// `uncommitted_plan_files` does, because a user, global or repo
+/// `status.showUntrackedFiles no` hides untracked files from a bare
+/// `git status --porcelain`, and an untracked plan would then read as
+/// committed.
+const PLAN_STATUS_READ: &str = "git status --porcelain --untracked-files=all --";
+
+/// The Plan prompt's opening check, shared by both renderers so they cannot
+/// drift (D-05, #460): list the phase's PLAN.md files, and count the stage
+/// done only when every one is committed AND `.planning/STATE.md` records
+/// phase `phase` as ready to execute (the lines GSD's planned-phase
+/// transition writes). Its arms: both hold gives the idempotent no-op;
+/// plans exist but a check fails runs `plan_step`; no plan falls through to
+/// the [`no_plan_branch`] the caller appends.
+///
+/// `skipped` names what the no-op arm must not run (the slash command or
+/// the workflow file); `plan_step` ends with a blank line.
+fn plan_completion_check(phase: PhaseId, padded: &str, skipped: &str, plan_step: &str) -> String {
     format!(
         "First check whether this stage's deliverable already exists:\n\
         \n\
-        ls .planning/phases/{padded}-*/{padded}-*{artifact} 2>/dev/null\n\
+        ls .planning/phases/{padded}-*/{padded}-*PLAN.md 2>/dev/null\n\
         \n\
-        - If it EXISTS: the stage's work is already done. Do NOT run the GSD \
-        command, do NOT ask for input, and do NOT modify the existing \
+        A PLAN.md on disk alone is not a finished Plan. If it EXISTS, the stage is \
+        complete only when both of these hold:\n\
+        \n\
+        1. Every PLAN.md is committed: this read lists none of them.\n\
+        \n\
+        {PLAN_STATUS_READ} .planning/phases/{padded}-*/\n\
+        \n\
+        2. `.planning/STATE.md` records phase {phase} as ready to execute: its Current \
+        Position `Phase:` line names phase {phase}, and either that line ends \
+        `READY TO EXECUTE` or the section's `Status:` reads `Ready to execute` \
+        (compare case-insensitively). Another phase recorded as ready does not count.\n\
+        \n\
+        - If it EXISTS and both hold: the stage's work is already done. Do NOT run \
+        {skipped}, do NOT ask for input, and do NOT modify the existing \
         artifacts. Your FINAL message must be exactly:\n\
         \n\
         DEVFLOW_RESULT: {{\"status\": \"success\"}}\n\
         \n\
-        {branch}\
-        {ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
+        - If it EXISTS but either check fails: planning did not finish, so {plan_step}\
+        If GSD asks whether to replan or keep the existing plans, send that question \
+        through `devflow_ask` with no option pre-chosen.\n\
+        \n"
     )
 }
 
@@ -539,8 +581,8 @@ fn idempotent_stage_prompt(phase: PhaseId, notes: &str) -> String {
 /// workflow (a slash command, or a workflow file); each ends with a blank
 /// line. The discussion is told to send every question, free text included,
 /// through `devflow_ask`, because under DevFlow's one-shot launch no next
-/// user message ever comes (RESEARCH Pitfall 1). After it, the PLAN.md probe
-/// runs again, because a project that auto-advances chains discuss into
+/// user message ever comes (RESEARCH Pitfall 1). After it,
+/// [`plan_completion_check`] runs again, because a project that auto-advances chains discuss into
 /// plan-phase itself (Pitfall 2), and a discussion that wrote no CONTEXT.md
 /// is a reported failure rather than a silent success. The text names no GSD
 /// mode flag at all, so the Plan prompt never carries
@@ -557,9 +599,9 @@ fn no_plan_branch(padded: &str, discuss_step: &str, plan_step: &str) -> String {
         free-text \"Other\" follow-up, and never end your turn to wait for a next user \
         message: none will come. When the discussion has finished, check for the \
         CONTEXT.md again. If it still does not exist, do not plan: report the stage \
-        failed, naming the missing CONTEXT.md in the reason. Otherwise run the PLAN.md \
-        check above again. If it now finds a plan, the stage's work is done; if it finds \
-        none, {plan_step}\
+        failed, naming the missing CONTEXT.md in the reason. Otherwise run the completion \
+        check above again and act on its result: a plan file on disk alone is not a \
+        finished Plan. If it still finds no PLAN.md, {plan_step}\
         - If CONTEXT.md EXISTS: {plan_step}"
     )
 }
@@ -732,35 +774,24 @@ pub fn render_workflow_style(intent: &StageIntent, workflow_root: &str) -> Strin
 
 /// The workflow-style [`idempotent_stage_prompt`]: the same PLAN.md
 /// short-circuit and the same [`no_plan_branch`], naming the discuss-phase
-/// and plan-phase workflow files instead of slash commands.
+/// and plan-phase workflow files instead of slash commands. Its opening
+/// check is the same [`plan_completion_check`].
 fn workflow_plan_prompt(phase: PhaseId, workflow_root: &str, notes: &str) -> String {
-    let artifact = "PLAN.md";
     let padded = phase.padded();
+    let plan_step = format!(
+        "read and follow the GSD workflow file at {workflow_root}/plan-phase.md \
+        for phase {phase}.\n\n"
+    );
+    let check = plan_completion_check(phase, &padded, "the workflow", &plan_step);
     let branch = no_plan_branch(
         &padded,
         &format!(
             "Read and follow the GSD workflow file at {workflow_root}/discuss-phase.md \
             for phase {phase}.\n\n"
         ),
-        &format!(
-            "read and follow the GSD workflow file at {workflow_root}/plan-phase.md \
-            for phase {phase}.\n\n"
-        ),
+        &plan_step,
     );
-    format!(
-        "First check whether this stage's deliverable already exists:\n\
-        \n\
-        ls .planning/phases/{padded}-*/{padded}-*{artifact} 2>/dev/null\n\
-        \n\
-        - If it EXISTS: the stage's work is already done. Do NOT run the \
-        workflow, do NOT ask for input, and do NOT modify the existing \
-        artifacts. Your FINAL message must be exactly:\n\
-        \n\
-        DEVFLOW_RESULT: {{\"status\": \"success\"}}\n\
-        \n\
-        {branch}\
-        {ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
-    )
+    format!("{check}{branch}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
 }
 
 /// The workflow-style [`gaps_plan_prompt`]: the same pass, naming the
@@ -2318,6 +2349,89 @@ mod tests {
                 "{label}: the recheck does not run the completion check: {prompt}"
             );
         }
+    }
+
+    /// The untracked plan the status-read tests look for.
+    const UNTRACKED_PLAN: &str = "09-02-PLAN.md";
+
+    /// A temp repo configured with `status.showUntrackedFiles no`, holding a
+    /// committed plan and a committed STATE.md ready marker for phase 9, and
+    /// an untracked second plan beside the first.
+    fn repo_with_an_untracked_plan() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let output = crate::test_support::git_command(root)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&["init", "-q"]);
+        for (key, value) in [
+            ("user.name", "fixture"),
+            ("user.email", "fixture@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("status.showUntrackedFiles", "no"),
+        ] {
+            git(&["config", key, value]);
+        }
+        let phase_dir = root.join(".planning/phases/09-x");
+        std::fs::create_dir_all(&phase_dir).expect("phase dir");
+        std::fs::write(phase_dir.join("09-01-PLAN.md"), "plan one\n").expect("plan one");
+        std::fs::write(
+            root.join(".planning/STATE.md"),
+            "## Current Position\n\nPhase: 9 (x) — READY TO EXECUTE\n",
+        )
+        .expect("STATE.md");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "plan one"]);
+        std::fs::write(phase_dir.join(UNTRACKED_PLAN), "plan two\n").expect("plan two");
+        dir
+    }
+
+    /// Run `PLAN_STATUS_READ` over the phase directory, with or without its
+    /// `--untracked-files=all` argument, and return git's stdout.
+    fn run_plan_status_read(root: &std::path::Path, untracked_files_all: bool) -> String {
+        let mut words = PLAN_STATUS_READ.split_whitespace();
+        assert_eq!(words.next(), Some("git"), "PLAN_STATUS_READ runs git");
+        let args: Vec<&str> = words
+            .filter(|arg| untracked_files_all || *arg != "--untracked-files=all")
+            .chain([".planning/phases/09-x/"])
+            .collect();
+        let output = crate::test_support::git_command(root)
+            .args(&args)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("utf-8 status")
+    }
+
+    /// T-54.7-46: the prompt's status read lists an untracked plan even under
+    /// `status.showUntrackedFiles no`, so a half-written Plan cannot read as
+    /// committed.
+    #[test]
+    fn the_plan_status_read_lists_an_untracked_plan_whatever_show_untracked_files_says() {
+        let repo = repo_with_an_untracked_plan();
+        let listed = run_plan_status_read(repo.path(), true);
+        assert!(
+            listed.lines().any(|line| line.contains(UNTRACKED_PLAN)),
+            "the status read did not list the untracked {UNTRACKED_PLAN}: {listed:?}"
+        );
+    }
+
+    /// Negative control: the same read without `--untracked-files=all` misses
+    /// the untracked plan under this config. If it ever lists it, the test
+    /// above no longer proves the flag matters.
+    #[test]
+    fn a_status_read_without_untracked_files_all_misses_the_untracked_plan() {
+        let repo = repo_with_an_untracked_plan();
+        let listed = run_plan_status_read(repo.path(), false);
+        assert!(
+            !listed.contains(UNTRACKED_PLAN),
+            "a bare status read listed {UNTRACKED_PLAN} under status.showUntrackedFiles no: {listed:?}"
+        );
     }
 
     /// D-02 control: the gaps Plan pass runs with the phase's plans already
