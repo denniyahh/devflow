@@ -1,6 +1,7 @@
 //! The re-verify route's choice of Code pass (#424, D-03): GSD's
 //! `init.execute-phase` plan read decides between the full execute pass (a
-//! plan is still incomplete) and the re-verify pass (every plan executed). A
+//! plan is still incomplete or its SUMMARY is `status: blocked`) and the
+//! re-verify pass (every plan executed). A
 //! failed read is a stage-failure gate, never "every plan executed".
 
 use super::{Evidence, evidence_root, gsd_home, handle_stage_failure, reverify_report};
@@ -29,7 +30,7 @@ pub(crate) fn read_plan_progress(
 }
 
 /// Relaunch Code from the re-verify route at `stage`: the full execute pass
-/// when GSD lists an incomplete plan, else the re-verify pass quoting GSD's
+/// when a plan is not executed ([`PlanProgress::is_executed`]), else the re-verify pass quoting GSD's
 /// words from `evidence`. A failed plan read opens the stage-failure gate
 /// naming the read and the failure's path-free label.
 pub(super) fn reverify(
@@ -41,7 +42,7 @@ pub(super) fn reverify(
 ) -> Result<Option<StageLaunch>, CliError> {
     let phase = state.phase;
     match read_plan_progress(&evidence_root(project_root, state), phase) {
-        Ok(progress) if progress.any_incomplete() => loop_back_to_code(
+        Ok(progress) if progress.any_unexecuted() => loop_back_to_code(
             project_root,
             state,
             FixType::FullExecute,

@@ -410,7 +410,7 @@ if [ "$1 $2" = "query init.execute-phase" ]; then
   if [ -f "$logs/gsd-init-execute-phase" ]; then
     while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$logs/gsd-init-execute-phase"
   else
-    printf '%s\n' '{{"phase_found":true,"phase_dir":"stub-phase-dir","incomplete_plans":[],"incomplete_count":0}}'
+    printf '%s\n' '{{"phase_found":true,"phase_dir":"stub-phase-dir","plans":[],"summaries":[],"incomplete_plans":[],"incomplete_count":0}}'
   fi
   exit 0
 fi

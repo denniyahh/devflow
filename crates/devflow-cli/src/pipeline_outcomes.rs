@@ -12582,7 +12582,7 @@ mod tests {
         let after = reverify_with_plan_read(
             root,
             phase,
-            r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":["5490-02-PLAN.md"],"incomplete_count":1}"#,
+            r#"{"phase_found":true,"phase_dir":"p","plans":["5490-02-PLAN.md"],"summaries":[],"incomplete_plans":["5490-02-PLAN.md"],"incomplete_count":1}"#,
         )
         .expect("the run continues at Code");
         assert_eq!(
@@ -12647,7 +12647,7 @@ mod tests {
         let after = reverify_with_plan_read(
             root,
             phase,
-            r#"{"phase_found":true,"phase_dir":"p","incomplete_plans":[],"incomplete_count":0}"#,
+            r#"{"phase_found":true,"phase_dir":"p","plans":[],"summaries":[],"incomplete_plans":[],"incomplete_count":0}"#,
         )
         .expect("the run continues at Code");
         assert_eq!(
