@@ -4642,6 +4642,15 @@ impl GateAnswerKind {
             GateAnswerKind::Abort => "aborted",
         }
     }
+
+    /// The word the verb's one line confirms the answer with (#475, D-13).
+    fn taken(self) -> &'static str {
+        match self {
+            GateAnswerKind::Approve => "approve",
+            GateAnswerKind::Reject => "reject",
+            GateAnswerKind::Abort => "abort",
+        }
+    }
 }
 
 /// Answer the gate the operator observed: the id they passed, or the id of the
@@ -4649,10 +4658,10 @@ impl GateAnswerKind {
 /// fixed here and only re-checked afterwards, so a decision about one gate cannot
 /// land on the next (D-04).
 ///
-/// #376 (D-09, D-04): an approval or rejection prints nothing and returns the follow of
-/// the run's launch from a cursor taken before the answer, naming the gate it answered,
-/// so that gate is never reported back as the stop. An abort prints its report and
-/// follows nothing.
+/// #376 (D-09, D-04), #475 (D-13): an approval or rejection prints nothing here and
+/// returns its confirmation and the follow of the run's launch from a cursor taken
+/// before the answer, naming the gate it answered, so that gate is never reported back
+/// as the stop. An abort prints its report and follows nothing.
 pub(crate) fn gate_respond(
     project_root: &Path,
     phase: PhaseId,
@@ -4660,9 +4669,9 @@ pub(crate) fn gate_respond(
     kind: GateAnswerKind,
     note: Option<String>,
     observed_gate_id: Option<String>,
-) -> Result<Option<crate::wait::WaitFrom>, CliError> {
+) -> Result<Option<(Confirmation, crate::wait::WaitFrom)>, CliError> {
     let (cursor, launch) = follow_start(project_root, phase);
-    let (report, answered) = gate_respond_answered_by(
+    let (report, confirmation) = gate_respond_answered_by(
         project_root,
         phase,
         stage,
@@ -4675,11 +4684,15 @@ pub(crate) fn gate_respond(
         print!("{report}");
         return Ok(None);
     }
-    Ok(Some(crate::wait::WaitFrom::After {
-        cursor,
-        launch,
-        answered: Some(answered),
-    }))
+    let answered = confirmation.gate_id().clone();
+    Ok(Some((
+        confirmation,
+        crate::wait::WaitFrom::After {
+            cursor,
+            launch,
+            answered: Some(answered),
+        },
+    )))
 }
 
 /// Where an answer verb's follow starts (D-05, M2): the event log's end and the run's
@@ -4740,8 +4753,8 @@ fn gate_respond_report_by(
     .map(|(report, _)| report)
 }
 
-/// [`gate_respond`]'s work as `answerer`, returning its report and the id of the gate
-/// it answered. An answer the supervisor's own answer screen would refuse is refused
+/// [`gate_respond`]'s work as `answerer`, returning its report and the confirmation of
+/// the answer it wrote. An answer the supervisor's own answer screen would refuse is refused
 /// here, before anything is written (D-10); a refused answerer is returned before
 /// anything is written.
 fn gate_respond_answered_by(
@@ -4752,7 +4765,7 @@ fn gate_respond_answered_by(
     note: Option<String>,
     observed_gate_id: Option<String>,
     answerer: Result<String, CliError>,
-) -> Result<(String, GateId), CliError> {
+) -> Result<(String, Confirmation), CliError> {
     // A malformed id is refused before anything is read, so it can never name a
     // path (T-50.1-42).
     let given_gate_id = observed_gate_id.as_deref().map(GateId::parse).transpose()?;
@@ -4830,12 +4843,14 @@ fn gate_respond_answered_by(
         report.push_str(&line);
         report.push('\n');
     }
-    Ok((report, observed))
+    let confirmation = Confirmation::new(kind.taken().to_owned(), stage, observed, pickup.0);
+    Ok((report, confirmation))
 }
 
 /// Answer the question gate `gate_id` names with `choice`: an offered option or
-/// free text (D-10). #376 (D-09, D-04): prints nothing and returns the follow of the
-/// run's launch from a cursor taken before the answer, naming the question's gate.
+/// free text (D-10). #376 (D-09, D-04), #475 (D-13): prints nothing and returns its
+/// confirmation and the follow of the run's launch from a cursor taken before the
+/// answer, naming the question's gate.
 pub(crate) fn gate_answer(
     project_root: &Path,
     phase: PhaseId,
@@ -13676,11 +13691,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let Some(crate::wait::WaitFrom::After {
-            cursor,
-            launch,
-            answered,
-        }) = follow
+        let Some((
+            _,
+            crate::wait::WaitFrom::After {
+                cursor,
+                launch,
+                answered,
+            },
+        )) = follow
         else {
             panic!("an approval follows the run: {follow:?}");
         };

@@ -751,9 +751,9 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let follow =
+                let answered =
                     gate_respond(&root, phase, stage, GateAnswerKind::Approve, note, gate_id)?;
-                follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
+                verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Reject {
                 phase,
@@ -763,7 +763,7 @@ fn run() -> Result<(), CliError> {
                 project,
             } => {
                 let root = project_root(project)?;
-                let follow = gate_respond(
+                let answered = gate_respond(
                     &root,
                     phase,
                     stage,
@@ -771,7 +771,7 @@ fn run() -> Result<(), CliError> {
                     Some(note),
                     gate_id,
                 )?;
-                follow_and_exit(&root, phase, follow, wait::WAIT_BOUND)
+                verb_line::print_and_exit(&root, phase, answered)
             }
             GateCmd::Abort {
                 phase,

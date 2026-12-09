@@ -1077,7 +1077,16 @@ fn gate_approve_prints_exactly_one_stdout_line() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "{}", describe(&output));
     assert!(lines[0].contains("still running"), "{}", describe(&output));
-    assert!(!lines[0].contains(&gate_id), "{}", describe(&output));
+    assert!(
+        lines[0].contains(&format!("approve taken at the validate gate {gate_id}")),
+        "{}",
+        describe(&output)
+    );
+    assert!(
+        !common::the_stop_clause(lines[0], &phase_arg).contains(&gate_id),
+        "{}",
+        describe(&output)
+    );
     registration.finish();
 }
 
