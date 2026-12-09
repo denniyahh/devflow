@@ -7685,6 +7685,24 @@ mod tests {
         no_full_execute(root, phase, "auto passed");
     }
 
+    /// #484 (D-15): the way-on sentence that leads every gate context names the
+    /// sign-off answer and its verify-work route for both human_needed gate
+    /// kinds. Control: a `gaps_found` gate's sentence does not name it.
+    #[test]
+    fn the_way_on_names_signoff_for_both_human_needed_kinds() {
+        let phase = PhaseId::new(5485);
+        let clause = format!(
+            "signoff with a note: {}",
+            step_phrase(&Step::VerifyWork(String::new()))
+        );
+        for kind in [GateKind::HumanNeeded, GateKind::DisagreementOverHumanNeeded] {
+            let sentence = way_on_sentence(kind, phase, Stage::Validate, None);
+            assert!(sentence.contains(&clause), "{kind:?}: {sentence}");
+        }
+        let control = way_on_sentence(GateKind::GapsFound, phase, Stage::Validate, None);
+        assert!(!control.contains("signoff"), "control: {control}");
+    }
+
     /// #484 (D-15): a reject with a note at a `human_needed` gate runs the
     /// operator's small fix, `/gsd-quick` with the note, like a reject at any
     /// other verification gate; the sign-off answer is `gate signoff`.

@@ -1870,6 +1870,17 @@ mod tests {
         );
     }
 
+    /// #484 (D-15): the sign-off pass's lead says the operator signed the gate
+    /// off with `gate signoff`; a reject now runs the quick pass, not this one.
+    #[test]
+    fn the_verify_work_lead_names_the_signoff() {
+        assert!(
+            VERIFY_WORK_LEAD.contains("signed off"),
+            "{VERIFY_WORK_LEAD}"
+        );
+        assert!(!VERIFY_WORK_LEAD.contains("rejected"), "{VERIFY_WORK_LEAD}");
+    }
+
     #[test]
     fn every_stage_prompt_routes_questions_through_devflow_ask() {
         let prompts = every_rendered_prompt();
