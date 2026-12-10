@@ -25,7 +25,8 @@ serde = { version = "1", features = ["derive"] }
 # to set one key, and without this feature that round trip re-sorts every
 # top-level key alphabetically — turning a tracked, committed file into a
 # full-file diff on every single stage launch (35.1-01).
-serde_json = { version = "1", features = ["preserve_order"] }
+# 1.0.157 is the first release past RUSTSEC-2026-0649, -0650 and -0659 (#488).
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = "1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
