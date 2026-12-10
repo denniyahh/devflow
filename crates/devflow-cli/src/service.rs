@@ -889,6 +889,14 @@ pub(crate) fn runner_unit_argv(
         format!("TimeoutStopSec={}s", TIMEOUT_STOP_SEC.as_secs()).into(),
         "-p".into(),
         format!("TimeoutStartSec={}s", TIMEOUT_START.as_secs()).into(),
+        // #279: the runner exits STOPPED_EXIT_CODE (143) on a stop; without this the
+        // manager counts every stop as a failure and fires OnFailure=.
+        "-p".into(),
+        format!(
+            "SuccessExitStatus={}",
+            devflow_core::stop::STOPPED_EXIT_CODE
+        )
+        .into(),
         "--expand-environment=no".into(),
     ];
     let mut working = OsString::from("--working-directory=");
