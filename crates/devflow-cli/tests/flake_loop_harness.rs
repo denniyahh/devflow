@@ -1097,37 +1097,68 @@ fn flake_loop_exits_3_and_records_a_harness_failure_on_an_unexpected_error() {
     );
 }
 
+/// A `docker` for image rows: `run` plays a rootful container. It writes a
+/// clean result read-only and, when it had to create the row directory
+/// itself, leaves that directory unwritable, as root-owned files are to the
+/// runner on rootful Docker. Every other call succeeds silently.
+const ROOTFUL_DOCKER: &str = r#"#!/bin/sh
+[ "$1" = run ] || exit 0
+d=$FLAKE_RUN_DIR
+if [ -d "$d" ]; then made=0; else mkdir -p "$d"; made=1; fi
+echo 'passed 2 of 2; named failures 0; sibling failures 0; runner errors 0' > "$d/result"
+chmod 444 "$d/result"
+[ "$made" = 0 ] || chmod 555 "$d"
+exit 0
+"#;
+
+/// Makes everything under a path writable again when dropped, so a fixture a
+/// test left read-only can be removed.
+struct Writable(PathBuf);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .arg("-R")
+            .arg("u+w")
+            .arg(&self.0)
+            .output();
+    }
+}
+
 #[test]
-fn campaign_records_a_row_result_it_cannot_overwrite_and_runs_the_next_row() {
-    // Row 1's prebuild leaves `result` a symlink into a missing directory, so a
-    // plain write fails for any user, root included, as a root-owned result
-    // fails for the runner on rootful Docker.
-    let prebuild = r#"case " $* " in *' -p broken '*) ln -s "$FLAKE_RUN_DIR/missing/result" "$FLAKE_RUN_DIR/result" ;; esac; exit 0"#;
-    let campaign = Campaign::new(
-        &loop_behavior(LONG_LOAD, prebuild, &named_pass_run()),
-        &[host_row("-p broken", 2, 60), host_row("-p stub", 2, 60)],
-    );
+fn campaign_replaces_an_image_row_result_left_by_a_rootful_container() {
+    let campaign = Campaign::new("exit 0", &[image_row(2, 60), image_row(2, 60)]);
+    write_executable(&campaign.stub.path().join("bin/docker"), ROOTFUL_DOCKER);
+    let _writable = Writable(campaign.scratch());
     let _guard = campaign.guard();
     let out = campaign.run(&["start", campaign.queue_arg()]);
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
     let run_dir = started_run_dir(&out);
     let status = campaign.wait_status(0, std::time::Duration::from_secs(60));
     assert_eq!(status.status.code(), Some(0), "{}", describe(&status));
-    assert_eq!(row_result(&run_dir, 1), "harness failure 0");
-    assert_eq!(row_result(&run_dir, 2), CLEAN_TWO);
+    let log = fs::read_to_string(run_dir.join("campaign.log")).expect("read campaign.log");
+    assert!(!log.contains("cannot write"), "campaign.log:\n{log}");
+    for row in 1..=2 {
+        assert_eq!(row_result(&run_dir, row), CLEAN_TWO, "row {row}");
+    }
 }
 
 /// A process that is not the campaign's, as a reused pid would be: a session
-/// leader with no trace of any run directory.
+/// leader whose arguments may name files of the run directory (as a `tail` of
+/// a row log would) but that the campaign did not start.
 struct Stranger(std::process::Child);
 
 impl Stranger {
-    fn spawn() -> Self {
+    fn spawn(args: &[&Path]) -> Self {
         let child = Command::new("setsid")
-            .args(["sleep", "60"])
+            .args(["sh", "-c", "sleep 60; exit 0", "stranger"])
+            .args(args)
             .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("spawn setsid sleep");
+            .expect("spawn setsid sh");
         Self(child)
     }
 
@@ -1138,7 +1169,10 @@ impl Stranger {
 
 impl Drop for Stranger {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        // Its session leader's pid is its group id: kill the group, child included.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.0.id())])
+            .output();
         let _ = self.0.wait();
     }
 }
@@ -1152,7 +1186,7 @@ fn finished_run_dir(campaign: &Campaign) -> PathBuf {
 fn campaign_stop_leaves_alone_a_process_that_reuses_the_runner_pid() {
     let campaign = two_row_campaign();
     let run_dir = finished_run_dir(&campaign);
-    let mut stranger = Stranger::spawn();
+    let mut stranger = Stranger::spawn(&[&run_dir.join("row-1.log"), &run_dir.join("row-1")]);
     fs::write(
         run_dir.join("campaign.pid"),
         format!("{}\n", stranger.0.id()),
@@ -1171,7 +1205,7 @@ fn campaign_status_reads_a_reused_runner_pid_as_dead() {
     let campaign = two_row_campaign();
     let run_dir = finished_run_dir(&campaign);
     fs::write(run_dir.join("state"), "running\n").expect("write state");
-    let stranger = Stranger::spawn();
+    let stranger = Stranger::spawn(&[]);
     fs::write(
         run_dir.join("campaign.pid"),
         format!("{}\n", stranger.0.id()),

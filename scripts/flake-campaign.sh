@@ -46,9 +46,10 @@
 # left owned by root; a result it still cannot write is reported on stderr and
 # the queue goes on.
 #
-# `stop` signals only processes that carry this campaign's run directory in
-# their command line or in FLAKE_RUN_DIR, so a recorded pid that was reused by
-# another process is left alone; `status` reads such a runner pid as dead.
+# `stop` signals a recorded leader's session or group only when the live
+# process at that pid is the campaign's (see `ours`), so a recorded pid that
+# was reused by another process is left alone; `status` reads such a runner
+# pid as dead.
 #
 # Environment: FLAKE_SCRATCH (required, absolute, existing).
 set -euo pipefail
@@ -140,24 +141,29 @@ alive() {
     [ "${stat%% *}" != Z ]
 }
 
-# ours <pid>: the process belongs to the campaign in $run_dir: its command line
-# holds the run directory (the runner) or its environment holds
-# FLAKE_RUN_DIR=<run directory>/row-<n> (a row and everything it started).
+# ours <pid>: the process is one this campaign started: the runner (the run
+# directory is one of its arguments) or a row leader (FLAKE_RUN_DIR=<run
+# directory>/row-<n> is an argument or in its environment). An unreadable
+# environment leaves the arguments to decide.
 ours() {
     {
-        tr '\0' '\n' <"/proc/$1/cmdline"
-        tr '\0' '\n' <"/proc/$1/environ"
+        tr '\0' '\n' <"/proc/$1/cmdline" || true
+        tr '\0' '\n' <"/proc/$1/environ" || true
     } 2>/dev/null | awk -v d="$run_dir" '
-        $0 == d || index($0, d "/") { found = 1 }
+        $0 == d || index($0, "FLAKE_RUN_DIR=" d "/") == 1 { found = 1 }
         END { exit !found }'
 }
 
-# write_result <row dir> <result>: replaces the row's result file. A failure
-# is reported, never fatal: the runner must reach the next row.
+# write_result <row dir> <result>: replaces the row's result file through a
+# rename, so a result the runner cannot replace stays as it was. A failure is
+# reported, never fatal: the runner must reach the next row.
 write_result() {
-    rm -f "$1/result" 2>/dev/null || true
-    echo "$2" >"$1/result" 2>/dev/null ||
-        echo "flake-campaign: cannot write $1/result (row result: $2)" >&2
+    if printf '%s\n' "$2" >"$1/result.new" 2>/dev/null &&
+        mv -f "$1/result.new" "$1/result" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$1/result.new" 2>/dev/null || true
+    echo "flake-campaign: cannot write $1/result (row result: $2)" >&2
 }
 
 # live_members <id>: `pid comm` of every non-zombie process in session or
@@ -305,7 +311,7 @@ run_row() {
     cmd+=("$2" "$3" "$4" "$6" "$count" "$8" "$5")
     # timeout puts itself and the row in a new process group, recorded in
     # row-<n>.pid; row-<n>/ itself must start empty (flake-loop.sh's rule).
-    mkdir "$row_dir"
+    mkdir "$row_dir" 2>/dev/null || echo "flake-campaign: cannot create $row_dir" >&2
     timeout --signal=TERM --kill-after=30 "$cap" "${cmd[@]}" \
         </dev/null >"$run_dir/row-$row_n.log" 2>&1 8>&- &
     row_pid=$!
@@ -313,7 +319,7 @@ run_row() {
     wait "$row_pid" || rc=$?
     row_pid=
     [ -z "$container" ] || kill_row_containers "$campaign_id"
-    [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result")
+    [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result" 2>/dev/null) || result=
     # 124: timeout's TERM at the cap; 137: its KILL 30 s later.
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
         result=$(capped_result "$row_dir" "$count" "$result")
@@ -336,7 +342,7 @@ on_abort() {
         done
         kill -KILL -- "-$row_pid" 2>/dev/null || true
         wait "$row_pid" 2>/dev/null || true
-        [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result")
+        [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result" 2>/dev/null) || result=
         [ -n "$result" ] || result="interrupted during setup"
         write_result "$row_dir" "$result"
         began=$(cut -d' ' -f2 "$run_dir/current" 2>/dev/null || date +%s)
@@ -397,12 +403,13 @@ cmd_stop() {
             [ ! -s "$row_dir/$label.pid" ] || leaders+=("$(cat "$row_dir/$label.pid")")
         done
     done
-    # Members of a leader's session or group that are this campaign's.
+    # Members of leader $1's session or group, unless a live process that is not
+    # this campaign's holds that pid. While any member lives, the kernel does
+    # not hand the leader's pid to a new process, so the members of a dead
+    # leader are the campaign's.
     our_members() {
-        local member comm
-        while read -r member comm; do
-            [ -z "$member" ] || ! ours "$member" || echo "$member $comm"
-        done < <(live_members "$1")
+        if alive "$1" && ! ours "$1"; then return 0; fi
+        live_members "$1"
     }
     any_left() {
         local id

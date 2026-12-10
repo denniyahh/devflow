@@ -33,8 +33,9 @@
 # optional (`-` for none); RUNNER-ARGS (e.g. `--test-threads 16`) go to
 # `cargo nextest run` only. REPEAT_KEEP_DIR, when set, receives a copy of each
 # named-fail and runner-error log, and of each run with a sibling failure.
-# Per-run times come from the monotonic clock in /proc/uptime (10 ms steps),
-# so a clock adjustment cannot make a time negative. The work dir honours TMPDIR. N passes bound
+# Per-run times come from the monotonic clock in /proc/uptime, so a clock
+# adjustment cannot make a time negative; its 10 ms steps make each time a
+# multiple of 10 ms. Linux only: without a readable /proc/uptime it refuses. The work dir honours TMPDIR. N passes bound
 # nothing about a rate: report them as N runs.
 set -eu
 
@@ -94,9 +95,10 @@ run_runner() {
     esac
 }
 
-# Milliseconds since boot, from the monotonic clock.
-now_ms() {
-    awk '{ printf "%d\n", $1 * 1000 }' /proc/uptime
+# Centiseconds since boot, from the monotonic clock. %.0f, not %d: mawk
+# clamps %d at 2^31 - 1.
+now_cs() {
+    awk '{ printf "%.0f\n", $1 * 100 }' /proc/uptime
 }
 
 # Prints `<passes> <named failures> <sibling failures> [<sibling>,...]`
@@ -125,11 +127,12 @@ report_log() {
     keep_log "$1" "$2"
 }
 
-# Keeps run $1's log $2 in REPEAT_KEEP_DIR when it is set.
+# Keeps run $1's log $2 in REPEAT_KEEP_DIR when it is set; a copy that fails
+# is reported and the loop goes on.
 keep_log() {
     if [ -n "${REPEAT_KEEP_DIR:-}" ]; then
-        mkdir -p "$REPEAT_KEEP_DIR"
-        cp "$2" "$REPEAT_KEEP_DIR/run-$1.log"
+        { mkdir -p "$REPEAT_KEEP_DIR" && cp "$2" "$REPEAT_KEEP_DIR/run-$1.log"; } ||
+            echo "run $1: could not keep its log in $REPEAT_KEEP_DIR" >&2
     fi
 }
 
@@ -140,9 +143,9 @@ runner_errors=0
 run=1
 while [ "$run" -le "$count" ]; do
     log="$workdir/run-$run.log"
-    start=$(now_ms)
+    start=$(now_cs)
     if run_runner "$log"; then rc=0; else rc=$?; fi
-    elapsed_ms=$(($(now_ms) - start))
+    elapsed_ms=$((($(now_cs) - start) * 10))
     # shellcheck disable=SC2046  # three counts and the sibling names, split on purpose
     set -- $(count_results "$log")
     passes=$1 fails=$2 siblings=$3 sibling_names=${4:-}

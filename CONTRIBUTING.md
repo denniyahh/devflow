@@ -307,8 +307,9 @@ crates/
 - `Build + test in devcontainer`
 - `scripts/check.sh service` (`Service tests (host user manager)`: the systemd user-unit tests on a host user manager)
 
-`scripts/check.sh all` runs these checks locally, and
-[`scripts/hooks/pre-push`](scripts/hooks/pre-push) runs them before a push.
+`scripts/check.sh all` runs the first three locally, and
+[`scripts/hooks/pre-push`](scripts/hooks/pre-push) runs them in the pinned
+container and then `scripts/check.sh service` on the host before a push.
 The `--all-targets` scope is load-bearing: the narrower `cargo clippy -- -D
 warnings` does not compile test targets, so lints inside `#[cfg(test)]`
 modules pass it and then fail CI. Regression guards for this live in
