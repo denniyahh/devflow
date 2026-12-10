@@ -940,6 +940,10 @@ removals. Recast 2026-12-05.
   #505 (rate-limit gate keeps a stale countdown and hides a spent auto-relaunch), #512 (answer gates with
   single-letter options), #513 (`status` readability), #515 (remove the
   helpers orphaned by 54.7's #508 fix), #519 (54.7 re-review findings on the blocked-plan fixes)
+- Added by the operator 2026-12-09 (54.7 close-out carry-overs): #488 (Dependency checks fail on every branch on the
+  serde_json advisories; fix in this phase), #520 (GSD verify-work commits without the model trailer), #522
+  (`close-phase.sh` cannot pass `--include` or re-cut a pushed PR branch), #526 (54.7 external review minor
+  findings), #275 (GSD `phase.complete` leaves the ROADMAP Progress row In Progress; recurred at 54.7)
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
