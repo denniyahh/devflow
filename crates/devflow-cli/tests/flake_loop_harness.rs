@@ -1129,6 +1129,14 @@ impl Drop for Writable {
 fn campaign_replaces_an_image_row_result_left_by_a_rootful_container() {
     let campaign = Campaign::new("exit 0", &[image_row(2, 60), image_row(2, 60)]);
     write_executable(&campaign.stub.path().join("bin/docker"), ROOTFUL_DOCKER);
+    // check-in-container.sh runs git in the repo; a CI checkout owned by
+    // another user needs it marked safe in the stub HOME's git config, as
+    // the CI job marks it in the real one.
+    fs::write(
+        campaign.stub.path().join("home/.gitconfig"),
+        format!("[safe]\n\tdirectory = {}\n", repo_root().display()),
+    )
+    .expect("write stub gitconfig");
     let _writable = Writable(campaign.scratch());
     let _guard = campaign.guard();
     let out = campaign.run(&["start", campaign.queue_arg()]);
