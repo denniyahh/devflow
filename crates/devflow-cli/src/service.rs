@@ -889,8 +889,9 @@ pub(crate) fn runner_unit_argv(
         format!("TimeoutStopSec={}s", TIMEOUT_STOP_SEC.as_secs()).into(),
         "-p".into(),
         format!("TimeoutStartSec={}s", TIMEOUT_START.as_secs()).into(),
-        // #279: the runner exits STOPPED_EXIT_CODE (143) on a stop; without this the
-        // manager counts every stop as a failure and fires OnFailure=.
+        // #279: the runner exits STOPPED_EXIT_CODE (143) when a stop ends it; without
+        // this the manager counts that clean stop as a failure and fires OnFailure=. A
+        // stop that outlives TimeoutStopSec still reads failed (Result=timeout).
         "-p".into(),
         format!(
             "SuccessExitStatus={}",
@@ -1567,7 +1568,11 @@ mod tests {
             &[],
         )
         .expect("build the argv");
-        let properties: Vec<String> = argv
+        let options = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(&argv[..], |end| &argv[..end]);
+        let properties: Vec<String> = options
             .windows(2)
             .filter(|pair| pair[0] == "-p")
             .map(|pair| pair[1].to_string_lossy().into_owned())

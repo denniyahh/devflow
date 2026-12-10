@@ -2,7 +2,7 @@
 //!
 //! Every test here that talks to a unit is `#[ignore]` and runs only under `scripts/check.sh
 //! service`, which needs a running systemd user manager; the container suite has none. The
-//! three pure tests of [`settle_unit_reads`] are not ignored, so they run in every `cargo
+//! pure tests of [`settle_unit_reads`] and [`stop_outcome`] are not ignored, so they run in every `cargo
 //! test` and container run, and `scripts/check.sh service` (which runs only the ignored
 //! tests) does not count them. Each host test's first assertion is that `systemctl --user show -p Version --value` succeeds, so a host with
 //! no manager fails the test instead of skipping it.
@@ -235,6 +235,8 @@ impl RunnerFixture {
             "TimeoutStopSec=10s",
             "-p",
             "TimeoutStartSec=30s",
+            "-p",
+            "SuccessExitStatus=143",
             "--expand-environment=no",
         ]
         .iter()
@@ -1032,25 +1034,108 @@ fn stop_on_a_live_unit_records_stopped() {
     wait_for_unit_inactive(&guard.unit, STOPPED_UNIT_INACTIVE_WAIT);
 }
 
+/// systemd's "unit stopped" journal message: a stop job finished (`JOB_TYPE=stop`).
+const STOP_JOB_DONE_MESSAGE_ID: &str = "9d1aaa27d60140bd96365438aad20286";
+
+/// The manager's journal records for `unit`, with the structured fields the stop
+/// check reads. Fails the test if `journalctl` cannot read the journal.
+fn manager_records(unit: &str) -> Vec<serde_json::Value> {
+    let out = manager_tool("journalctl")
+        .args([
+            "--user",
+            "--no-pager",
+            "-o",
+            "json",
+            "--output-fields=MESSAGE_ID,UNIT_RESULT,JOB_TYPE,JOB_RESULT",
+            "-u",
+            unit,
+        ])
+        .output()
+        .expect("spawn journalctl");
+    assert!(
+        out.status.success(),
+        "journalctl could not read the journal of {unit}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("a journal record in JSON"))
+        .collect()
+}
+
+/// How a stop ended, from the unit's journal records: `None` until the stop job is
+/// recorded done; then an error if any record carries a `UNIT_RESULT` (systemd's
+/// "Failed with result" message, logged before the stop job's own).
+fn stop_outcome(records: &[serde_json::Value]) -> Option<Result<(), String>> {
+    let stopped = records
+        .iter()
+        .any(|record| record["MESSAGE_ID"] == STOP_JOB_DONE_MESSAGE_ID);
+    if !stopped {
+        return None;
+    }
+    match records.iter().find_map(|record| record.get("UNIT_RESULT")) {
+        Some(result) => Some(Err(format!("ended failed on a stop: UNIT_RESULT={result}"))),
+        None => Some(Ok(())),
+    }
+}
+
 /// #279: a stop must not leave the unit `failed` (its `OnFailure=` would fire). The
 /// journal keeps the unit's ending after `--collect` unloads it, so this reads the
-/// journal rather than racing the collection with a show.
+/// journal's structured fields rather than racing the collection with a show. It needs
+/// the manager to log at info level, where systemd records a finished stop job.
 fn assert_stopped_cleanly(unit: &str) {
-    let stopped_line = format!("Stopped {unit}");
     let deadline = Instant::now() + STOPPED_UNIT_INACTIVE_WAIT;
-    let mut journal = journal_of(unit);
-    while !journal.contains(&stopped_line) && Instant::now() < deadline {
-        std::thread::sleep(SETTLE_POLL);
-        journal = journal_of(unit);
+    loop {
+        match stop_outcome(&manager_records(unit)) {
+            Some(Ok(())) => return,
+            Some(Err(error)) => panic!("unit {unit} {error}\njournal:\n{}", journal_of(unit)),
+            None if Instant::now() >= deadline => panic!(
+                "the journal of {unit} recorded no finished stop job within {STOPPED_UNIT_INACTIVE_WAIT:?}:\n{}",
+                journal_of(unit)
+            ),
+            None => std::thread::sleep(SETTLE_POLL),
+        }
     }
-    assert!(
-        journal.contains(&stopped_line),
-        "the journal never recorded {stopped_line:?}:\n{journal}"
+}
+
+/// Journal records as a stop of a runner unit wrote them on systemd 262 (#279).
+fn recorded_stop(failed: bool) -> Vec<serde_json::Value> {
+    let mut records = vec![serde_json::json!({
+        "MESSAGE_ID": "de5b426a63be47a7b6ac3eaac82e2f6f", "JOB_TYPE": "stop"
+    })];
+    if failed {
+        records.push(serde_json::json!({
+            "MESSAGE_ID": "d9b373ed55a64feb8242e02dbe79a49c", "UNIT_RESULT": "exit-code"
+        }));
+    }
+    records.push(serde_json::json!({
+        "MESSAGE_ID": STOP_JOB_DONE_MESSAGE_ID, "JOB_TYPE": "stop", "JOB_RESULT": "done"
+    }));
+    records
+}
+
+#[test]
+fn a_stop_recorded_with_a_unit_result_reads_as_failed() {
+    let outcome = stop_outcome(&recorded_stop(true));
+    assert_eq!(
+        outcome,
+        Some(Err(
+            "ended failed on a stop: UNIT_RESULT=\"exit-code\"".to_string()
+        ))
     );
-    assert!(
-        !journal.contains("Failed with result"),
-        "unit {unit} ended failed on a stop:\n{journal}"
-    );
+}
+
+#[test]
+fn a_stop_recorded_without_a_unit_result_reads_as_clean() {
+    assert_eq!(stop_outcome(&recorded_stop(false)), Some(Ok(())));
+}
+
+#[test]
+fn a_stop_not_yet_recorded_done_is_still_pending() {
+    let mut records = recorded_stop(true);
+    records.retain(|record| record["MESSAGE_ID"] != STOP_JOB_DONE_MESSAGE_ID);
+    assert_eq!(stop_outcome(&records), None);
 }
 
 /// #279 negative control: the stopped-unit wait, run on a live unit that is never
