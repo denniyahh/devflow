@@ -48,7 +48,11 @@ case "$1 $2" in
         if [ -f "$FAKE_DIR/gh-pr-list-after-create" ]; then cp "$FAKE_DIR/gh-pr-list-after-create" "$FAKE_DIR/gh-pr-list"; fi
         echo https://example.invalid/pull/7 ;;
     "pr checks")
-        case "$*" in *--watch*) exit 0 ;; *) emit gh-checks ;; esac ;;
+        case "$*" in
+            *--watch*) exit 0 ;;
+            *workflow,bucket*) emit gh-workflow-checks ;;
+            *) emit gh-checks ;;
+        esac ;;
     "pr view")
         case "$*" in
             *mergeCommit*) emit gh-view-merge ;;
@@ -59,6 +63,9 @@ case "$1 $2" in
         case "$*" in
             *check-runs*) emit gh-checkruns ;;
             *reviews*) emit gh-reviews ;;
+            *rules/branches*) emit gh-rules ;;
+            *repositories/*) emit gh-repo ;;
+            *contents/*) emit gh-workflow-content ;;
         esac ;;
     *) echo "fake gh: unexpected arguments: $*" >&2; exit 2 ;;
 esac
@@ -628,6 +635,49 @@ fn pr_pushes_when_a_pr_commit_carries_a_review_note_on_origin() {
         "{}",
         describe(&out)
     );
+}
+
+/// Makes develop's rules require the org workflow `merge-guard`, whose check reports `bucket`.
+fn require_merge_guard(fixture: &Fixture, bucket: &str) {
+    fixture.ctl(
+        "gh-rules",
+        "1\t.github/workflows/merge-guard.yml\trefs/heads/main",
+    );
+    fixture.ctl("gh-repo", "org/merge-guard");
+    fixture.ctl("gh-workflow-content", "bmFtZTogbWVyZ2UtZ3VhcmQK");
+    fixture.ctl("gh-workflow-checks", bucket);
+}
+
+#[test]
+fn pr_fails_when_a_ruleset_workflow_check_is_failing() {
+    let fixture = Fixture::new("passed");
+    require_merge_guard(&fixture, "fail");
+    let out = fixture.run("pr");
+    assert_refused(&out, "ruleset workflow 'merge-guard' is not passing");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("gh pr merge"));
+}
+
+#[test]
+fn pr_fails_when_a_ruleset_workflow_never_reports_a_check() {
+    let fixture = Fixture::new("passed");
+    require_merge_guard(&fixture, "");
+    let out = fixture.run("pr");
+    assert_refused(&out, "ruleset workflow 'merge-guard' reported no check");
+}
+
+#[test]
+fn pr_reports_a_passing_ruleset_workflow_before_the_merge_command() {
+    let fixture = Fixture::new("passed");
+    require_merge_guard(&fixture, "pass");
+    let out = fixture.run("pr");
+    assert_succeeded(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Ruleset workflow 'merge-guard' passed"),
+        "{}",
+        describe(&out)
+    );
+    assert!(stdout.contains("gh pr merge 7"), "{}", describe(&out));
 }
 
 #[test]

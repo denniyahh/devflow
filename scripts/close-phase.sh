@@ -5,7 +5,8 @@
 #
 # Usage:
 #   scripts/close-phase.sh pr <N>       cut, require a recorded external review,
-#                                       push, open the PR, wait for checks,
+#                                       push, open the PR, wait for checks (required
+#                                       and org-ruleset workflows such as merge-guard),
 #                                       print any Graphify review (optional) and the merge command
 #   scripts/close-phase.sh finish <N>   after the operator merged the PR: merge the
 #                                       phase back, sync develop, push, reinstall devflow
@@ -23,6 +24,8 @@ readonly PUSH_TIMEOUT=45m
 readonly CHECKS_TIMEOUT=90m
 readonly CHECKS_SETTLE_SECONDS=30
 readonly CHECKS_INTERVAL_SECONDS=30
+# merge-guard's job times out at 10 minutes; 24 reads 30 s apart cover it.
+readonly RULESET_CHECK_ATTEMPTS=24
 readonly GRAPHIFY_BOT='graphify-labs[bot]'
 readonly PUSH_WORKTREE_REL=.worktrees/_close-out-push
 readonly REVIEW_NOTES_REF=refs/notes/external-review
@@ -45,7 +48,7 @@ usage() {
 
 require_prerequisites() {
     local tool
-    for tool in git gh cargo devflow timeout sha256sum awk; do
+    for tool in git gh cargo devflow timeout sha256sum awk base64; do
         command -v "$tool" >/dev/null 2>&1 || die "expected '$tool' on PATH, but it was not found"
     done
 }
@@ -317,6 +320,49 @@ wait_for_required_checks() {
     say "Checks: $count required check(s) passed at $PR_HEAD"
 }
 
+# Names the workflows an org ruleset requires on $BASE_BRANCH (merge-guard today),
+# one per line. gh pr checks --required does not list these.
+ruleset_workflow_names() {
+    local rules id path ref repo name
+    rules="$(gh api "repos/{owner}/{repo}/rules/branches/$BASE_BRANCH" \
+        --jq '.[] | select(.type == "workflows") | .parameters.workflows[] | [.repository_id, .path, .ref] | @tsv')" ||
+        die "could not read the rules on $BASE_BRANCH"
+    while IFS=$'\t' read -r id path ref; do
+        [ -n "$id" ] || continue
+        repo="$(gh api "repositories/$id" --jq .full_name)" || die "could not resolve repository $id for $path"
+        name="$(gh api "repos/$repo/contents/$path?ref=$ref" --jq .content | base64 -d |
+            awk '!found && /^name:/ { sub(/^name:[[:space:]]*/, ""); print; found = 1 }')" ||
+            die "could not read the name of $repo/$path"
+        [ -n "$name" ] || die "$repo/$path has no top-level name:"
+        printf '%s\n' "$name"
+    done <<<"$rules"
+}
+
+# Waits for the checks of every ruleset-required workflow; each must report and pass.
+wait_for_ruleset_workflows() {
+    local names name attempt bucket
+    names="$(ruleset_workflow_names)"
+    if [ -z "$names" ]; then
+        say "Ruleset workflows: none required on $BASE_BRANCH"
+        return
+    fi
+    while IFS= read -r name; do
+        for ((attempt = 1; ; attempt++)); do
+            bucket="$(gh pr checks "$PR_NUMBER" --json workflow,bucket \
+                --jq ".[] | select(.workflow == \"$name\") | .bucket" | awk 'NF' | sort -u | tr '\n' ' ')"
+            case "$bucket" in
+            *pending* | "") ;;
+            "pass ") break ;;
+            *) die "ruleset workflow '$name' is not passing on PR #$PR_NUMBER ($bucket), so the merge would be refused" ;;
+            esac
+            [ "$attempt" -lt "$RULESET_CHECK_ATTEMPTS" ] ||
+                die "ruleset workflow '$name' reported ${bucket:-no check} on PR #$PR_NUMBER after $attempt reads"
+            sleep "$CHECKS_INTERVAL_SECONDS"
+        done
+        say "Ruleset workflow '$name' passed at $PR_HEAD"
+    done <<<"$names"
+}
+
 # Optional (operator, 2026-12-09): print a Graphify review if one is already
 # posted; never wait for one. The free plan allows 10 reviews a month.
 report_graphify_review() {
@@ -339,6 +385,7 @@ run_pr() {
     push_pr_branch
     ensure_pr
     wait_for_required_checks
+    wait_for_ruleset_workflows
     report_graphify_review
     source="$(state_get cut.ok source)"
     printf 'number=%s\nhead=%s\nphase_tip=%s\n' "$PR_NUMBER" "$PR_HEAD" "$source" >"$STATE_DIR/pr"
