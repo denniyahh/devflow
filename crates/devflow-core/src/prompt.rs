@@ -637,14 +637,21 @@ pub fn stage_prompt(stage: Stage, phase: PhaseId) -> String {
     render_claude_style(&StageIntent::for_stage(stage, phase))
 }
 
-/// Whether a Code prompt for `fix` runs execute-phase, whose verifier writes the
-/// phase's VERIFICATION.md: the first Code pass and every fix pass but `/gsd-quick`
-/// and `/gsd-verify-work`.
+/// Whether a Code prompt for `fix` can run GSD's phase verifier, which writes the
+/// phase's VERIFICATION.md: the first Code pass, every execute-phase fix pass, and the
+/// sign-off pass, since `/gsd-verify-work` re-runs the verifier on a stale report.
+/// `/gsd-quick` verifies its own task, never the phase.
+///
+/// The `match` is exhaustive on purpose, as in [`code_policy_applies_to_fix_arm`]: a
+/// new `FixType` variant must be classified here rather than losing the rule by default.
 fn runs_the_verifier(fix: Option<FixType>) -> bool {
-    matches!(
-        fix,
-        None | Some(FixType::GapsOnly | FixType::FullExecute | FixType::StaleReverify)
-    )
+    match fix {
+        None
+        | Some(
+            FixType::GapsOnly | FixType::FullExecute | FixType::StaleReverify | FixType::VerifyWork,
+        ) => true,
+        Some(FixType::Quick) => false,
+    }
 }
 
 /// What a prompt that runs the verifier says about its evidence (#517). GSD's
@@ -659,7 +666,7 @@ fn verifier_evidence_rule(phase: PhaseId, fix: Option<FixType>) -> String {
     format!(
         "## Verification evidence\n\
         \n\
-        When execute-phase runs GSD's verifier, tell it not to list `{}-VALIDATION.md` in \
+        When GSD's phase verifier runs, tell it not to list `{}-VALIDATION.md` in \
         the report's `covered_files`. DevFlow's Validate stage rewrites that file after \
         verification, and GSD reads a report whose covered file changed as stale. List the \
         implementation files and other evidence as usual.\n\
@@ -2911,8 +2918,8 @@ mod tests {
         );
     }
 
-    /// The Code-stage prompts that run execute-phase, in both renderers: these are the
-    /// prompts whose agent spawns GSD's verifier.
+    /// The Code-stage prompts whose agent can spawn GSD's phase verifier, in both
+    /// renderers: execute-phase passes and the sign-off pass.
     fn prompts_that_run_the_verifier(phase: PhaseId) -> Vec<(String, String)> {
         let mut prompts = Vec::new();
         for fix in [
@@ -2920,11 +2927,12 @@ mod tests {
             Some(FixType::GapsOnly),
             Some(FixType::FullExecute),
             Some(FixType::StaleReverify),
+            Some(FixType::VerifyWork),
         ] {
             let intent = StageIntent::Code {
                 phase,
                 fix,
-                fix_note: None,
+                fix_note: Some("note".to_string()),
                 relaunch_note: None,
                 reverify_report: None,
             };
@@ -2945,9 +2953,32 @@ mod tests {
     fn every_prompt_that_runs_the_verifier_keeps_validation_out_of_its_evidence() {
         for (name, prompt) in prompts_that_run_the_verifier(PhaseId::new(11)) {
             assert!(
-                prompt.contains("`11-VALIDATION.md`") && prompt.contains("covered_files"),
-                "{name} prompt does not keep VALIDATION.md out of covered_files:\n{prompt}"
+                prompt.contains("tell it not to list `11-VALIDATION.md`"),
+                "{name} prompt does not keep VALIDATION.md out of the evidence:\n{prompt}"
             );
+            assert!(
+                prompt.contains("the report's `covered_files`"),
+                "{name} prompt does not name covered_files:\n{prompt}"
+            );
+            assert_eq!(
+                prompt.matches("## Verification evidence").count(),
+                1,
+                "{name} prompt carries the rule once:\n{prompt}"
+            );
+        }
+    }
+
+    /// #517: the rule names the file GSD writes, whose major number is zero-padded, for a
+    /// decimal phase too (`07.1-VALIDATION.md`, never `7.1-VALIDATION.md`).
+    #[test]
+    fn the_evidence_rule_names_the_padded_validation_file_of_a_decimal_phase() {
+        let phase: PhaseId = "7.1".parse().expect("a decimal phase id");
+        for (name, prompt) in prompts_that_run_the_verifier(phase) {
+            assert!(
+                prompt.contains("tell it not to list `07.1-VALIDATION.md`"),
+                "{name}:\n{prompt}"
+            );
+            assert!(!prompt.contains("`7.1-VALIDATION.md`"), "{name}:\n{prompt}");
         }
     }
 
@@ -2959,17 +2990,15 @@ mod tests {
             stage_prompt(Stage::Plan, phase),
             stage_prompt(Stage::Validate, phase),
         ];
-        for fix in [FixType::Quick, FixType::VerifyWork] {
-            let intent = StageIntent::Code {
-                phase,
-                fix: Some(fix),
-                fix_note: Some("note".to_string()),
-                relaunch_note: None,
-                reverify_report: None,
-            };
-            prompts.push(render_claude_style(&intent));
-            prompts.push(render_workflow_style(&intent, "/workflows"));
-        }
+        let intent = StageIntent::Code {
+            phase,
+            fix: Some(FixType::Quick),
+            fix_note: Some("note".to_string()),
+            relaunch_note: None,
+            reverify_report: None,
+        };
+        prompts.push(render_claude_style(&intent));
+        prompts.push(render_workflow_style(&intent, "/workflows"));
         for prompt in prompts {
             assert!(!prompt.contains("covered_files"), "{prompt}");
         }

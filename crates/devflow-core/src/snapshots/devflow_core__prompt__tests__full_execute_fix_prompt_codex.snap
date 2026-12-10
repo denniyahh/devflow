@@ -16,7 +16,7 @@ A package-verification checkpoint and a blocking-human gate are the operator's: 
 
 ## Verification evidence
 
-When execute-phase runs GSD's verifier, tell it not to list `47-VALIDATION.md` in the report's `covered_files`. DevFlow's Validate stage rewrites that file after verification, and GSD reads a report whose covered file changed as stale. List the implementation files and other evidence as usual.
+When GSD's phase verifier runs, tell it not to list `47-VALIDATION.md` in the report's `covered_files`. DevFlow's Validate stage rewrites that file after verification, and GSD reads a report whose covered file changed as stale. List the implementation files and other evidence as usual.
 
 ## Questions go through `devflow_ask`
 
