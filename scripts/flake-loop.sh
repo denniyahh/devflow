@@ -80,17 +80,24 @@ for tool in setsid date awk; do
     command -v "$tool" >/dev/null || refuse "$tool is not on PATH"
 done
 
+# A harness failure before the run directory exists: no result file to write.
+setup_failure() {
+    echo "flake-loop: $*" >&2
+    exit 3
+}
+
 if [ -n "${FLAKE_RUN_DIR:-}" ]; then
     [[ "$FLAKE_RUN_DIR" == /* ]] || refuse "FLAKE_RUN_DIR must be absolute (got '$FLAKE_RUN_DIR')"
-    mkdir -p "$FLAKE_RUN_DIR"
-    [ -z "$(ls -A "$FLAKE_RUN_DIR")" ] || refuse "FLAKE_RUN_DIR $FLAKE_RUN_DIR already holds files"
+    mkdir -p "$FLAKE_RUN_DIR" || setup_failure "cannot create FLAKE_RUN_DIR $FLAKE_RUN_DIR"
+    run_dir_files=$(ls -A "$FLAKE_RUN_DIR") || setup_failure "cannot list FLAKE_RUN_DIR $FLAKE_RUN_DIR"
+    [ -z "$run_dir_files" ] || refuse "FLAKE_RUN_DIR $FLAKE_RUN_DIR already holds files"
     run_dir=$FLAKE_RUN_DIR
 else
     run_dir="$FLAKE_SCRATCH/${name//[^A-Za-z0-9_.-]/_}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    mkdir "$run_dir"
+    mkdir "$run_dir" || setup_failure "cannot create the run directory $run_dir"
 fi
 load_target=${FLAKE_LOAD_TARGET_DIR:-$FLAKE_SCRATCH/load-target}
-mkdir -p "$run_dir/kept" "$run_dir/tmp"
+mkdir -p "$run_dir/kept" "$run_dir/tmp" || setup_failure "cannot create $run_dir/kept and $run_dir/tmp"
 
 # shellcheck source=scripts/lib/ci-cpus.sh
 source "$script_dir/lib/ci-cpus.sh"
@@ -250,7 +257,7 @@ on_cap() {
 
 # shellcheck disable=SC2329  # invoked by the EXIT trap
 on_unexpected_exit() {
-    finish "$1" "harness failure $1" "stopped by an unexpected error (exit $1)"
+    finish 3 "harness failure $1" "stopped by an unexpected error (exit $1)"
 }
 
 trap 'on_unexpected_exit "$?"' EXIT

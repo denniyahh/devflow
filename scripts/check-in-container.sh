@@ -43,8 +43,9 @@ TARGET="${1:-all}"
 # campaign has no terminal and docker proxies a TERM to the container only
 # without one; `--name "$FLAKE_CONTAINER_NAME"` so a campaign can find, check
 # and stop the row's container by name; every exported FLAKE_* variable
-# forwarded; and an absolute existing FLAKE_SCRATCH bind-mounted at its own path
-# (and at its symlink-resolved path, when that differs).
+# forwarded, and DEVFLOW_CI_CPUS when set, so the loop inside pins the same
+# CPUs as a host row; and an absolute existing FLAKE_SCRATCH bind-mounted at
+# its own path (and at its symlink-resolved path, when that differs).
 RUN_TTY=(-t)
 RUN_EXTRA=()
 RUN_CMD=(scripts/check.sh "$TARGET")
@@ -64,6 +65,7 @@ case "$TARGET" in
         for flake_var in $(compgen -e); do
             case "$flake_var" in FLAKE_*) RUN_EXTRA+=(-e "$flake_var") ;; esac
         done
+        [ -z "${DEVFLOW_CI_CPUS:-}" ] || RUN_EXTRA+=(-e DEVFLOW_CI_CPUS)
         if [[ "${FLAKE_SCRATCH:-}" = /* ]] && [ -d "$FLAKE_SCRATCH" ]; then
             scratch_real="$(cd "$FLAKE_SCRATCH" && pwd -P)"
             RUN_EXTRA+=(-v "$scratch_real:$scratch_real")

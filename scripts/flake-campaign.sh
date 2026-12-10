@@ -41,7 +41,15 @@
 # campaign id): queue.tsv, campaign.pid, campaign.log, state (running, done,
 # aborted), current, status.log (`row <n> exit <code> <seconds>s <result>`),
 # row-<n>.pid and row-<n>.log (the row's process group and output), and
-# row-<n>/ (the row's FLAKE_RUN_DIR, with its `result`).
+# row-<n>/ (the row's FLAKE_RUN_DIR, with its `result`). The runner makes
+# row-<n>/ itself, so it can replace a `result` a rootful Docker container
+# left owned by root; a result it still cannot write is reported on stderr and
+# the queue goes on.
+#
+# `stop` signals a recorded leader's session or group only when the live
+# process at that pid is the campaign's (see `ours`), so a recorded pid that
+# was reused by another process is left alone; `status` reads such a runner
+# pid as dead.
 #
 # Environment: FLAKE_SCRATCH (required, absolute, existing).
 set -euo pipefail
@@ -131,6 +139,31 @@ alive() {
     stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
     stat=${stat##*) }
     [ "${stat%% *}" != Z ]
+}
+
+# ours <pid>: the process is one this campaign started: the runner (the run
+# directory is one of its arguments) or a row leader (FLAKE_RUN_DIR=<run
+# directory>/row-<n> is an argument or in its environment). An unreadable
+# environment leaves the arguments to decide.
+ours() {
+    {
+        tr '\0' '\n' <"/proc/$1/cmdline" || true
+        tr '\0' '\n' <"/proc/$1/environ" || true
+    } 2>/dev/null | awk -v d="$run_dir" '
+        $0 == d || index($0, "FLAKE_RUN_DIR=" d "/") == 1 { found = 1 }
+        END { exit !found }'
+}
+
+# write_result <row dir> <result>: replaces the row's result file through a
+# rename, so a result the runner cannot replace stays as it was. A failure is
+# reported, never fatal: the runner must reach the next row.
+write_result() {
+    if printf '%s\n' "$2" >"$1/result.new" 2>/dev/null &&
+        mv -f "$1/result.new" "$1/result" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$1/result.new" 2>/dev/null || true
+    echo "flake-campaign: cannot write $1/result (row result: $2)" >&2
 }
 
 # live_members <id>: `pid comm` of every non-zombie process in session or
@@ -278,6 +311,7 @@ run_row() {
     cmd+=("$2" "$3" "$4" "$6" "$count" "$8" "$5")
     # timeout puts itself and the row in a new process group, recorded in
     # row-<n>.pid; row-<n>/ itself must start empty (flake-loop.sh's rule).
+    mkdir "$row_dir" 2>/dev/null || echo "flake-campaign: cannot create $row_dir" >&2
     timeout --signal=TERM --kill-after=30 "$cap" "${cmd[@]}" \
         </dev/null >"$run_dir/row-$row_n.log" 2>&1 8>&- &
     row_pid=$!
@@ -285,13 +319,13 @@ run_row() {
     wait "$row_pid" || rc=$?
     row_pid=
     [ -z "$container" ] || kill_row_containers "$campaign_id"
-    [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result")
+    [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result" 2>/dev/null) || result=
     # 124: timeout's TERM at the cap; 137: its KILL 30 s later.
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
         result=$(capped_result "$row_dir" "$count" "$result")
     fi
     [ -n "$result" ] || result="harness failure $rc"
-    echo "$result" >"$row_dir/result"
+    write_result "$row_dir" "$result"
     echo "row $row_n exit $rc $(($(date +%s) - began))s $result" >>"$run_dir/status.log"
 }
 
@@ -308,9 +342,9 @@ on_abort() {
         done
         kill -KILL -- "-$row_pid" 2>/dev/null || true
         wait "$row_pid" 2>/dev/null || true
-        [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result")
+        [ ! -f "$row_dir/result" ] || result=$(cat "$row_dir/result" 2>/dev/null) || result=
         [ -n "$result" ] || result="interrupted during setup"
-        echo "$result" >"$row_dir/result"
+        write_result "$row_dir" "$result"
         began=$(cut -d' ' -f2 "$run_dir/current" 2>/dev/null || date +%s)
         echo "row $row_n exit 130 $(($(date +%s) - began))s $result" >>"$run_dir/status.log"
     fi
@@ -325,13 +359,13 @@ cmd_status() {
     need_scratch
     local run_dir rows finished state pid n began name
     run_dir=$(latest_run_dir "$1")
-    rows=$(($(wc -l <"$run_dir/queue.tsv") - 1))
+    rows=$(awk 'END { print NR - 1 }' "$run_dir/queue.tsv")
     finished=$(grep -c '^row ' "$run_dir/status.log" 2>/dev/null || true)
     echo "run directory: $run_dir"
     echo "rows finished: ${finished:-0} of $rows"
     state=$(cat "$run_dir/state" 2>/dev/null || echo running)
     pid=$(cat "$run_dir/campaign.pid" 2>/dev/null || true)
-    if [ "$state" = running ] && { [ -z "$pid" ] || ! alive "$pid"; }; then
+    if [ "$state" = running ] && { [ -z "$pid" ] || ! alive "$pid" || ! ours "$pid"; }; then
         # Re-read: the runner may have written its final state and exited.
         state=$(cat "$run_dir/state" 2>/dev/null || echo running)
         [ "$state" != running ] || state=dead
@@ -369,14 +403,22 @@ cmd_stop() {
             [ ! -s "$row_dir/$label.pid" ] || leaders+=("$(cat "$row_dir/$label.pid")")
         done
     done
+    # Members of leader $1's session or group, unless a live process that is not
+    # this campaign's holds that pid. While any member lives, the kernel does
+    # not hand the leader's pid to a new process, so the members of a dead
+    # leader are the campaign's.
+    our_members() {
+        if alive "$1" && ! ours "$1"; then return 0; fi
+        live_members "$1"
+    }
     any_left() {
         local id
         for id in "${leaders[@]}"; do
-            [ -z "$(live_members "$id")" ] || return 0
+            [ -z "$(our_members "$id")" ] || return 0
         done
         return 1
     }
-    alive "$pid" && kill -TERM -- "-$pid" 2>/dev/null || true
+    alive "$pid" && ours "$pid" && kill -TERM -- "-$pid" 2>/dev/null || true
     while any_left && [ "$waited" -lt 300 ]; do
         sleep 0.1
         waited=$((waited + 1))
@@ -385,13 +427,13 @@ cmd_stop() {
         for leader in "${leaders[@]}"; do
             while read -r member _; do
                 [ -z "$member" ] || kill -KILL "$member" 2>/dev/null || true
-            done < <(live_members "$leader")
+            done < <(our_members "$leader")
         done
         sleep 0.5
     fi
     kill_row_containers "$campaign_id"
     for leader in "${leaders[@]}"; do
-        survivors+=$(live_members "$leader")
+        survivors+=$(our_members "$leader")
     done
     survivors+=$(row_containers "$campaign_id")
     if [ "$(cat "$run_dir/state" 2>/dev/null)" != "done" ]; then

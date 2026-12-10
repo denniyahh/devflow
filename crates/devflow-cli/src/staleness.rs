@@ -1055,6 +1055,43 @@ mod tests {
         assert_eq!(last["worktree"], true);
     }
 
+    /// The armed staleness refusal runs the notify hook once, naming the stale build, so
+    /// the unarmed test below proves the process was unarmed, not that the refusal never
+    /// reached the hook.
+    #[test]
+    fn an_armed_staleness_refusal_runs_the_notify_command_once() {
+        const NAME: &str =
+            "staleness::tests::an_armed_staleness_refusal_runs_the_notify_command_once";
+        if !devflow_core::test_support::in_child_test(NAME) {
+            let lines = notify_lines_from_a_child(NAME, "");
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains("self-dogfood stale build blocked"),
+                "{lines:?}"
+            );
+            return;
+        }
+        crate::gate_notify::arm();
+        let (outer, worktree_path, embedded_commit) = worktree_staleness_fixture();
+        let project_root = outer.path().join("project");
+        std::fs::write(
+            project_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/devflow-core\", \"crates/devflow-cli\"]\n",
+        )
+        .unwrap();
+        let mut state = State::new(
+            PhaseId::new(90),
+            AgentKind::Claude,
+            Mode::Auto,
+            project_root.clone(),
+        );
+        state.stage = Stage::Code;
+        state.worktree_path = Some(worktree_path);
+
+        enforce_build_staleness(&project_root, &state, &embedded_commit, false)
+            .expect_err("the stale self-dogfood build is refused");
+    }
+
     /// #372: an in-process test never runs `main()`, so it is unarmed, and a staleness
     /// refusal in it runs no notify command even with the variable set in its
     /// environment. The child drives the refusal of

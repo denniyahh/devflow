@@ -996,3 +996,249 @@ fn rerun_of_accepts_a_faithful_rerun() {
         );
     }
 }
+
+// ## Sibling logs, the run clock, the runner's result writes and pid identity
+
+#[test]
+fn repeat_keeps_the_log_of_a_run_whose_only_failures_are_siblings_and_names_them() {
+    let behavior = format!(
+        "echo '{}' >&2\necho '{}' >&2\necho '{}' >&2\nexit 100\n",
+        nextest_line("PASS", NAMED),
+        nextest_line("FAIL", "suite::sibling_a"),
+        nextest_line("FAIL", "suite::sibling_b")
+    );
+    let stub = Stub::new(&behavior);
+    let keep = stub.path().join("keep");
+    fs::create_dir(&keep).expect("create keep dir");
+    let out = stub.repeat(&["nextest", "-p stub", NAMED, "1"], Some(&keep));
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let line = stdout(&out)
+        .lines()
+        .find(|line| line.starts_with("run 1: "))
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("no run line\n{}", describe(&out)));
+    assert!(
+        line.ends_with(" ms pass (+2 sibling failures: suite::sibling_a, suite::sibling_b)"),
+        "run line `{line}`"
+    );
+    let kept: Vec<_> = fs::read_dir(&keep)
+        .expect("read keep dir")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(kept, ["run-1.log"], "{}", describe(&out));
+}
+
+#[test]
+fn repeat_never_reports_a_negative_time_when_the_realtime_clock_steps_back() {
+    let behavior = format!("echo '{}' >&2\nexit 0\n", nextest_line("PASS", NAMED));
+    let stub = Stub::new(&behavior);
+    // Each call reads half a second earlier than the one before.
+    let date = format!(
+        "#!/bin/sh\nn=$(cat '{d}/clock' 2>/dev/null || echo 2000000000000000000)\n\
+         echo $((n - 500000000)) > '{d}/clock'\necho \"$n\"\n",
+        d = stub.path().display()
+    );
+    write_executable(&stub.path().join("bin/date"), &date);
+    let out = stub.repeat(&["nextest", "-p stub", NAMED, "3"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let text = stdout(&out);
+    for run in 1..=3 {
+        let prefix = format!("run {run}: ");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` line\n{}", describe(&out)));
+        let ms: i64 = line[prefix.len()..]
+            .split(' ')
+            .next()
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or_else(|| panic!("no time in `{line}`"));
+        assert!(ms >= 0, "negative time in `{line}`");
+    }
+}
+
+#[test]
+fn flake_loop_exits_3_when_its_run_directory_cannot_be_created() {
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, "exit 0", &named_pass_run()));
+    let scratch = stub.path().join("scratch");
+    fs::create_dir_all(&scratch).expect("create scratch");
+    let blocker = scratch.join("blocker");
+    fs::write(&blocker, "").expect("write blocker file");
+    let out = stub
+        .command("scripts/flake-loop.sh")
+        .args(["stub", "nextest", "-p stub", NAMED, "1"])
+        .env("FLAKE_SCRATCH", &scratch)
+        .env("FLAKE_MAX_SECONDS", "60")
+        .env("FLAKE_RUN_DIR", blocker.join("run"))
+        .env("DEVFLOW_CI_CPUS", "all")
+        .output()
+        .expect("spawn scripts/flake-loop.sh");
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert!(
+        stderr(&out).contains("cannot create FLAKE_RUN_DIR"),
+        "{}",
+        describe(&out)
+    );
+}
+
+#[test]
+fn flake_loop_exits_3_and_records_a_harness_failure_on_an_unexpected_error() {
+    // The prebuild leaves a directory where the loop writes its load log.
+    let prebuild = r#"mkdir "$FLAKE_RUN_DIR/load.log"; exit 0"#;
+    let stub = Stub::new(&loop_behavior(LONG_LOAD, prebuild, &named_pass_run()));
+    let (out, run_dir, _guard) = flake_loop(&stub, "60", &["nextest", "-p stub", NAMED, "1"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert_eq!(
+        result_file(&run_dir).trim(),
+        "harness failure 1",
+        "{}",
+        describe(&out)
+    );
+}
+
+/// A `docker` for image rows: `run` plays a rootful container. It writes a
+/// clean result read-only and, when it had to create the row directory
+/// itself, leaves that directory unwritable, as root-owned files are to the
+/// runner on rootful Docker. Every other call succeeds silently.
+const ROOTFUL_DOCKER: &str = r#"#!/bin/sh
+[ "$1" = run ] || exit 0
+d=$FLAKE_RUN_DIR
+if [ -d "$d" ]; then made=0; else mkdir -p "$d"; made=1; fi
+echo 'passed 2 of 2; named failures 0; sibling failures 0; runner errors 0' > "$d/result"
+chmod 444 "$d/result"
+[ "$made" = 0 ] || chmod 555 "$d"
+exit 0
+"#;
+
+/// Makes everything under a path writable again when dropped, so a fixture a
+/// test left read-only can be removed.
+struct Writable(PathBuf);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .arg("-R")
+            .arg("u+w")
+            .arg(&self.0)
+            .output();
+    }
+}
+
+#[test]
+fn campaign_replaces_an_image_row_result_left_by_a_rootful_container() {
+    let campaign = Campaign::new("exit 0", &[image_row(2, 60), image_row(2, 60)]);
+    write_executable(&campaign.stub.path().join("bin/docker"), ROOTFUL_DOCKER);
+    // check-in-container.sh runs git in the repo; a CI checkout owned by
+    // another user needs it marked safe in the stub HOME's git config, as
+    // the CI job marks it in the real one.
+    fs::write(
+        campaign.stub.path().join("home/.gitconfig"),
+        format!("[safe]\n\tdirectory = {}\n", repo_root().display()),
+    )
+    .expect("write stub gitconfig");
+    let _writable = Writable(campaign.scratch());
+    let _guard = campaign.guard();
+    let out = campaign.run(&["start", campaign.queue_arg()]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let run_dir = started_run_dir(&out);
+    let status = campaign.wait_status(0, std::time::Duration::from_secs(60));
+    assert_eq!(status.status.code(), Some(0), "{}", describe(&status));
+    let log = fs::read_to_string(run_dir.join("campaign.log")).expect("read campaign.log");
+    assert!(!log.contains("cannot write"), "campaign.log:\n{log}");
+    for row in 1..=2 {
+        assert_eq!(row_result(&run_dir, row), CLEAN_TWO, "row {row}");
+    }
+}
+
+/// A process that is not the campaign's, as a reused pid would be: a session
+/// leader whose arguments may name files of the run directory (as a `tail` of
+/// a row log would) but that the campaign did not start.
+struct Stranger(std::process::Child);
+
+impl Stranger {
+    fn spawn(args: &[&Path]) -> Self {
+        let child = Command::new("setsid")
+            .args(["sh", "-c", "sleep 60; exit 0", "stranger"])
+            .args(args)
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn setsid sh");
+        Self(child)
+    }
+
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().expect("poll the stranger").is_none()
+    }
+}
+
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        // Its session leader's pid is its group id: kill the group, child included.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.0.id())])
+            .output();
+        let _ = self.0.wait();
+    }
+}
+
+fn finished_run_dir(campaign: &Campaign) -> PathBuf {
+    write_finished_campaign(campaign, &[CLEAN_TWO, CLEAN_TWO]);
+    campaign.scratch().join("queue-finished")
+}
+
+#[test]
+fn campaign_stop_leaves_alone_a_process_that_reuses_the_runner_pid() {
+    let campaign = two_row_campaign();
+    let run_dir = finished_run_dir(&campaign);
+    let mut stranger = Stranger::spawn(&[&run_dir.join("row-1.log"), &run_dir.join("row-1")]);
+    fs::write(
+        run_dir.join("campaign.pid"),
+        format!("{}\n", stranger.0.id()),
+    )
+    .expect("write campaign.pid");
+    let stop = campaign.run(&["stop", campaign.queue_arg()]);
+    assert_eq!(stop.status.code(), Some(0), "{}", describe(&stop));
+    assert!(
+        stranger.alive(),
+        "stop killed a process that is not the campaign's"
+    );
+}
+
+#[test]
+fn campaign_status_reads_a_reused_runner_pid_as_dead() {
+    let campaign = two_row_campaign();
+    let run_dir = finished_run_dir(&campaign);
+    fs::write(run_dir.join("state"), "running\n").expect("write state");
+    let stranger = Stranger::spawn(&[]);
+    fs::write(
+        run_dir.join("campaign.pid"),
+        format!("{}\n", stranger.0.id()),
+    )
+    .expect("write campaign.pid");
+    let status = campaign.run(&["status", campaign.queue_arg()]);
+    assert_eq!(status.status.code(), Some(4), "{}", describe(&status));
+    assert!(
+        stdout(&status).contains("state: dead"),
+        "{}",
+        describe(&status)
+    );
+}
+
+#[test]
+fn campaign_status_counts_the_last_queue_row_without_a_final_newline() {
+    let campaign = two_row_campaign();
+    let run_dir = finished_run_dir(&campaign);
+    let queue = fs::read_to_string(run_dir.join("queue.tsv")).expect("read queue");
+    fs::write(run_dir.join("queue.tsv"), queue.trim_end()).expect("write queue");
+    let status = campaign.run(&["status", campaign.queue_arg()]);
+    assert_eq!(status.status.code(), Some(0), "{}", describe(&status));
+    assert!(
+        stdout(&status).contains("rows finished: 0 of 2"),
+        "{}",
+        describe(&status)
+    );
+}
