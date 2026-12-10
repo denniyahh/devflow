@@ -947,10 +947,13 @@ removals. Recast 2026-12-05.
 **Success Criteria** (what must be TRUE):
 
   1. Each listed issue is closed by a commit carrying a named regression test that fails on the pre-fix code, or closed
-     with a comment citing the evidence that it no longer applies. **Control:** each regression test is shown failing
-     on the parent commit.
-  2. The first plan checks the liveness-check group against the current code and closes the obsolete ones with
-     evidence (a removed symbol, a file:line) before any fix plan is written.
+     with a comment citing the evidence that it no longer applies or is deliberately not planned. A defect outside
+     this repository (#435 in the operator's global hook; #520 and #275 in GSD) is closed on out-of-repo test evidence
+     or on a linked upstream issue (operator 2026-12-10). **Control:** each regression test is shown failing on the
+     parent commit.
+  2. The liveness-check group is checked against the current code before `devflow start` (operator 2026-12-10;
+     `54.8-LIVENESS.md`), the obsolete ones are closed with evidence (a removed symbol, a file:line, a passing test)
+     on the operator's approval, and the first plan confirms that file before any fix plan is written.
   3. `scripts/check.sh all` and `scripts/check-in-container.sh` pass at the phase head.
 **Depends on:** Phase 54.7
 **Plans:** 0 plans
