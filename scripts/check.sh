@@ -77,6 +77,8 @@ run_test() {
     # either reopens a green-over-unread guard.
     echo "==> env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace --no-fail-fast --no-tests=fail --retries 0"
     env -u INSTA_FORCE_UPDATE INSTA_UPDATE=no cargo nextest run --workspace --no-fail-fast --no-tests=fail --retries 0
+    # devflow-core has no runnable doctest today (`running 0 tests`); the step
+    # stays so the first doctest in the published crate is gated.
     echo "==> cargo test --workspace --doc"
     cargo test --workspace --doc
 }
