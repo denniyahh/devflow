@@ -889,6 +889,15 @@ pub(crate) fn runner_unit_argv(
         format!("TimeoutStopSec={}s", TIMEOUT_STOP_SEC.as_secs()).into(),
         "-p".into(),
         format!("TimeoutStartSec={}s", TIMEOUT_START.as_secs()).into(),
+        // #279: the runner exits STOPPED_EXIT_CODE (143) when a stop ends it; without
+        // this the manager counts that clean stop as a failure and fires OnFailure=. A
+        // stop that outlives TimeoutStopSec still reads failed (Result=timeout).
+        "-p".into(),
+        format!(
+            "SuccessExitStatus={}",
+            devflow_core::stop::STOPPED_EXIT_CODE
+        )
+        .into(),
         "--expand-environment=no".into(),
     ];
     let mut working = OsString::from("--working-directory=");
@@ -1543,6 +1552,41 @@ mod tests {
             passable,
             ["DEVFLOW_GATE_NOTIFY_CMD", "PATH"],
             "control: valid caller names are kept"
+        );
+    }
+
+    /// #279: the runner exits [`STOPPED_EXIT_CODE`] on a stop, so the unit must count
+    /// that code as success; otherwise every stop leaves it `failed` and fires
+    /// `OnFailure=`.
+    #[test]
+    fn runner_unit_argv_counts_the_stopped_exit_code_as_success() {
+        let dir = tempfile::tempdir().expect("create a temp dir");
+        let argv = runner_unit_argv(
+            dir.path(),
+            PhaseId::new(3),
+            Path::new("/usr/bin/devflow"),
+            &[],
+        )
+        .expect("build the argv");
+        let options = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .map_or(&argv[..], |end| &argv[..end]);
+        let properties: Vec<String> = options
+            .windows(2)
+            .filter(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            properties.contains(&format!(
+                "SuccessExitStatus={}",
+                devflow_core::stop::STOPPED_EXIT_CODE
+            )),
+            "unit properties {properties:?}"
+        );
+        assert!(
+            properties.contains(&"KillMode=control-group".to_string()),
+            "control: the property reader sees the unit's other properties: {properties:?}"
         );
     }
 

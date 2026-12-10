@@ -1001,12 +1001,16 @@ fn suites_using_common_set_path_only_through_hermetic_path() {
     // (3) service_e2e.rs is exempt because it is the host-only suite that
     // `scripts/check.sh service` runs against the real user manager: every
     // test in it that talks to a unit must be ignored, so no default run reaches
-    // that manager. The pure `settle_unit_reads` tests read only closures, so they
-    // run everywhere (F11) and are the only unignored ones.
+    // that manager. The pure `settle_unit_reads` tests read only closures and the
+    // pure `stop_outcome` tests only recorded journal records (#279), so they run
+    // everywhere (F11) and are the only unignored ones.
     const PURE_SERVICE_TESTS: &[&str] = &[
         "fn a_failed_read_before_inactive_is_reported_with_its_result()",
         "fn an_inactive_read_after_deactivating_settles()",
         "fn reads_that_never_settle_time_out_naming_the_last_read()",
+        "fn a_stop_recorded_with_a_unit_result_reads_as_failed()",
+        "fn a_stop_recorded_without_a_unit_result_reads_as_clean()",
+        "fn a_stop_not_yet_recorded_done_is_still_pending()",
     ];
     let service = code_only(&read_source(&tests_dir.join("service_e2e.rs")));
     for pure in PURE_SERVICE_TESTS {
