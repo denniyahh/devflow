@@ -298,13 +298,14 @@ crates/
 6. Submit a PR against `develop`
 7. CI runs tests + clippy + format check
 
-**Required checks** — a PR must pass all four CI jobs before it can merge
+**Required checks** — a PR must pass all five CI jobs before it can merge
 (mirrors [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/devcontainer.yml`](.github/workflows/devcontainer.yml)):
 
 - `scripts/check.sh test` (`cargo nextest run --workspace` with `--retries 0`, then `cargo test --workspace --doc`)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo fmt --check`
 - `Build + test in devcontainer`
+- `scripts/check.sh service` (`Service tests (host user manager)`: the systemd user-unit tests on a host user manager)
 
 `scripts/check.sh all` runs these checks locally, and
 [`scripts/hooks/pre-push`](scripts/hooks/pre-push) runs them before a push.
