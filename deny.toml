@@ -110,6 +110,8 @@ exceptions = [
     { allow = ["ISC"], crate = "untrusted" },
     { allow = ["BSD-3-Clause"], crate = "subtle" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    # serde_json >= 1.0.154 depends on it; the lock needs 1.0.157 for RUSTSEC-2026-0649/0650/0659 (#488).
+    { allow = ["Zlib"], crate = "foldhash@0.2.0" },
 ]
 
 # Some crates don't have (easily) machine readable licensing information,

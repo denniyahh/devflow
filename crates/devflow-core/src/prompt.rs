@@ -637,6 +637,44 @@ pub fn stage_prompt(stage: Stage, phase: PhaseId) -> String {
     render_claude_style(&StageIntent::for_stage(stage, phase))
 }
 
+/// Whether a Code prompt for `fix` can run GSD's phase verifier, which writes the
+/// phase's VERIFICATION.md: the first Code pass, every execute-phase fix pass, and the
+/// sign-off pass, since `/gsd-verify-work` re-runs the verifier on a stale report.
+/// `/gsd-quick` verifies its own task, never the phase.
+///
+/// The `match` is exhaustive on purpose, as in [`code_policy_applies_to_fix_arm`]: a
+/// new `FixType` variant must be classified here rather than losing the rule by default.
+fn runs_the_verifier(fix: Option<FixType>) -> bool {
+    match fix {
+        None
+        | Some(
+            FixType::GapsOnly | FixType::FullExecute | FixType::StaleReverify | FixType::VerifyWork,
+        ) => true,
+        Some(FixType::Quick) => false,
+    }
+}
+
+/// What a prompt that runs the verifier says about its evidence (#517). GSD's
+/// verifier fingerprints every file it lists in `covered_files`, and DevFlow's
+/// Validate stage rewrites the phase's VALIDATION.md after verification, so a listed
+/// VALIDATION.md makes GSD read the fresh report as stale and loops the run back to
+/// Code. Empty for a prompt that does not run the verifier.
+fn verifier_evidence_rule(phase: PhaseId, fix: Option<FixType>) -> String {
+    if !runs_the_verifier(fix) {
+        return String::new();
+    }
+    format!(
+        "## Verification evidence\n\
+        \n\
+        When GSD's phase verifier runs, tell it not to list `{}-VALIDATION.md` in \
+        the report's `covered_files`. DevFlow's Validate stage rewrites that file after \
+        verification, and GSD reads a report whose covered file changed as stale. List the \
+        implementation files and other evidence as usual.\n\
+        \n",
+        phase.padded()
+    )
+}
+
 /// The Code stage's dedicated prompt.
 ///
 /// The Code arm ONLY carries [`AUTO_CHAIN_PRESERVING_FLAG`] (D-04/D-05, 35.1-01
@@ -648,11 +686,12 @@ fn code_stage_prompt(phase: PhaseId, notes: &str) -> String {
         "{} {AUTO_CHAIN_PRESERVING_FLAG}",
         gsd_command_for(Stage::Code, phase)
     );
+    let evidence = verifier_evidence_rule(phase, None);
     format!(
         "Run the GSD workflow command for this stage:\n\n    {command}\n\n\
         {CODE_STAGE_POLICY}\n\
         \n\
-        {ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
+        {evidence}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
     )
 }
 
@@ -951,15 +990,16 @@ fn workflow_code_prompt(
             must be preserved verbatim."
         ),
     };
+    let evidence = verifier_evidence_rule(phase, fix);
     if code_policy_applies_to_fix_arm(fix) {
         format!(
             "{instruction}\n\n\
             {CODE_STAGE_POLICY}\n\
             \n\
-            {ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
+            {evidence}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
         )
     } else {
-        format!("{instruction}\n\n{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
+        format!("{instruction}\n\n{evidence}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
     }
 }
 
@@ -1046,15 +1086,16 @@ fn fix_prompt_with_notes(
     // is always `Some(fix_type)`. This is the seam where an edit could silently
     // widen the policy to every fix arm (e.g. by passing `None`); the
     // claude-style omission control in `mod tests` is what catches that.
+    let evidence = verifier_evidence_rule(phase, Some(fix_type));
     if code_policy_applies_to_fix_arm(Some(fix_type)) {
         format!(
             "{lead}\n\n    {command}\n\n\
             {CODE_STAGE_POLICY}\n\
             \n\
-            {ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
+            {evidence}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}"
         )
     } else {
-        format!("{lead}\n\n    {command}\n\n{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
+        format!("{lead}\n\n    {command}\n\n{evidence}{ASK_POLICY}{notes}{COMPLETION_PROTOCOL}")
     }
 }
 
@@ -2676,15 +2717,16 @@ mod tests {
             FixType::FullExecute => full_execute_lead(phase),
             _ => "Validation reported issues. Run the fix command for this loop:".to_string(),
         };
+        let evidence = verifier_evidence_rule(phase, Some(fix_type));
         if code_policy_applies_to_fix_arm(Some(fix_type)) {
             format!(
                 "{lead}\n\n    {command}\n\n\
                 {CODE_STAGE_POLICY}\n\
                 \n\
-                {ASK_POLICY}{COMPLETION_PROTOCOL}"
+                {evidence}{ASK_POLICY}{COMPLETION_PROTOCOL}"
             )
         } else {
-            format!("{lead}\n\n    {command}\n\n{ASK_POLICY}{COMPLETION_PROTOCOL}")
+            format!("{lead}\n\n    {command}\n\n{evidence}{ASK_POLICY}{COMPLETION_PROTOCOL}")
         }
     }
 
@@ -2874,5 +2916,91 @@ mod tests {
             override_block(&[]).is_none(),
             "control: no override, no block"
         );
+    }
+
+    /// The Code-stage prompts whose agent can spawn GSD's phase verifier, in both
+    /// renderers: execute-phase passes and the sign-off pass.
+    fn prompts_that_run_the_verifier(phase: PhaseId) -> Vec<(String, String)> {
+        let mut prompts = Vec::new();
+        for fix in [
+            None,
+            Some(FixType::GapsOnly),
+            Some(FixType::FullExecute),
+            Some(FixType::StaleReverify),
+            Some(FixType::VerifyWork),
+        ] {
+            let intent = StageIntent::Code {
+                phase,
+                fix,
+                fix_note: Some("note".to_string()),
+                relaunch_note: None,
+                reverify_report: None,
+            };
+            prompts.push((format!("claude {fix:?}"), render_claude_style(&intent)));
+            prompts.push((
+                format!("workflow {fix:?}"),
+                render_workflow_style(&intent, "/workflows"),
+            ));
+        }
+        prompts
+    }
+
+    /// #517: GSD's verifier fingerprints every file it lists in `covered_files`, and
+    /// DevFlow's Validate stage rewrites the phase's VALIDATION.md after verification,
+    /// so a listed VALIDATION.md makes GSD read the report as stale and loops the run.
+    /// Every prompt that runs the verifier tells the agent to keep that file out.
+    #[test]
+    fn every_prompt_that_runs_the_verifier_keeps_validation_out_of_its_evidence() {
+        for (name, prompt) in prompts_that_run_the_verifier(PhaseId::new(11)) {
+            assert!(
+                prompt.contains("tell it not to list `11-VALIDATION.md`"),
+                "{name} prompt does not keep VALIDATION.md out of the evidence:\n{prompt}"
+            );
+            assert!(
+                prompt.contains("the report's `covered_files`"),
+                "{name} prompt does not name covered_files:\n{prompt}"
+            );
+            assert_eq!(
+                prompt.matches("## Verification evidence").count(),
+                1,
+                "{name} prompt carries the rule once:\n{prompt}"
+            );
+        }
+    }
+
+    /// #517: the rule names the file GSD writes, whose major number is zero-padded, for a
+    /// decimal phase too (`07.1-VALIDATION.md`, never `7.1-VALIDATION.md`).
+    #[test]
+    fn the_evidence_rule_names_the_padded_validation_file_of_a_decimal_phase() {
+        let phase: PhaseId = "7.1".parse().expect("a decimal phase id");
+        for (name, prompt) in prompts_that_run_the_verifier(phase) {
+            assert!(
+                prompt.contains("tell it not to list `07.1-VALIDATION.md`"),
+                "{name}:\n{prompt}"
+            );
+            assert!(!prompt.contains("`7.1-VALIDATION.md`"), "{name}:\n{prompt}");
+        }
+    }
+
+    /// #517 control: a prompt that never runs the verifier carries no evidence rule.
+    #[test]
+    fn prompts_that_do_not_run_the_verifier_carry_no_evidence_rule() {
+        let phase = PhaseId::new(11);
+        let mut prompts = vec![
+            stage_prompt(Stage::Plan, phase),
+            stage_prompt(Stage::Validate, phase),
+        ];
+        let intent = StageIntent::Code {
+            phase,
+            fix: Some(FixType::Quick),
+            fix_note: Some("note".to_string()),
+            relaunch_note: None,
+            reverify_report: None,
+        };
+        prompts.push(render_claude_style(&intent));
+        prompts.push(render_workflow_style(&intent, "/workflows"));
+        for prompt in prompts {
+            assert!(!prompt.contains("covered_files"), "{prompt}");
+        }
     }
 }
