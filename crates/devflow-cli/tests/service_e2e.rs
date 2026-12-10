@@ -1028,7 +1028,29 @@ fn stop_on_a_live_unit_records_stopped() {
         "state not stopped: {state:?}\njournal:\n{}",
         journal_of(&guard.unit)
     );
+    assert_stopped_cleanly(&guard.unit);
     wait_for_unit_inactive(&guard.unit, STOPPED_UNIT_INACTIVE_WAIT);
+}
+
+/// #279: a stop must not leave the unit `failed` (its `OnFailure=` would fire). The
+/// journal keeps the unit's ending after `--collect` unloads it, so this reads the
+/// journal rather than racing the collection with a show.
+fn assert_stopped_cleanly(unit: &str) {
+    let stopped_line = format!("Stopped {unit}");
+    let deadline = Instant::now() + STOPPED_UNIT_INACTIVE_WAIT;
+    let mut journal = journal_of(unit);
+    while !journal.contains(&stopped_line) && Instant::now() < deadline {
+        std::thread::sleep(SETTLE_POLL);
+        journal = journal_of(unit);
+    }
+    assert!(
+        journal.contains(&stopped_line),
+        "the journal never recorded {stopped_line:?}:\n{journal}"
+    );
+    assert!(
+        !journal.contains("Failed with result"),
+        "unit {unit} ended failed on a stop:\n{journal}"
+    );
 }
 
 /// #279 negative control: the stopped-unit wait, run on a live unit that is never

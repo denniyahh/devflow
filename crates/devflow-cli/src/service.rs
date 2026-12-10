@@ -1546,6 +1546,37 @@ mod tests {
         );
     }
 
+    /// #279: the runner exits [`STOPPED_EXIT_CODE`] on a stop, so the unit must count
+    /// that code as success; otherwise every stop leaves it `failed` and fires
+    /// `OnFailure=`.
+    #[test]
+    fn runner_unit_argv_counts_the_stopped_exit_code_as_success() {
+        let dir = tempfile::tempdir().expect("create a temp dir");
+        let argv = runner_unit_argv(
+            dir.path(),
+            PhaseId::new(3),
+            Path::new("/usr/bin/devflow"),
+            &[],
+        )
+        .expect("build the argv");
+        let properties: Vec<String> = argv
+            .windows(2)
+            .filter(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            properties.contains(&format!(
+                "SuccessExitStatus={}",
+                devflow_core::stop::STOPPED_EXIT_CODE
+            )),
+            "unit properties {properties:?}"
+        );
+        assert!(
+            properties.contains(&"KillMode=control-group".to_string()),
+            "control: the property reader sees the unit's other properties: {properties:?}"
+        );
+    }
+
     /// D-04, T-52.2-01: the unit argv passes environment by name only, so no value is
     /// on a command line `/proc` shows every user.
     #[test]
