@@ -24,14 +24,17 @@
 #   named-fail    any failure line for NAME.
 #   runner-error  anything else: no result line for NAME (build error, runner
 #                 crash, renamed test) or two pass lines.
-# It prints one `run <i>: <ms> ms <class>` line per run, then
+# It prints one `run <i>: <ms> ms <class>` line per run, with
+# ` (+S sibling failures: <name>, ...)` when siblings failed, then
 # `passed X of N` and `named failures F; sibling failures S; runner errors E`,
 # and exits 0 only when F and E are both 0.
 #
 # NAME is the full path as the runner prints it. FILTERSET and RUNNER-ARGS are
 # optional (`-` for none); RUNNER-ARGS (e.g. `--test-threads 16`) go to
 # `cargo nextest run` only. REPEAT_KEEP_DIR, when set, receives a copy of each
-# named-fail and runner-error log. The work dir honours TMPDIR. N passes bound
+# named-fail and runner-error log, and of each run with a sibling failure.
+# Per-run times come from the monotonic clock in /proc/uptime (10 ms steps),
+# so a clock adjustment cannot make a time negative. The work dir honours TMPDIR. N passes bound
 # nothing about a rate: report them as N runs.
 set -eu
 
@@ -67,6 +70,10 @@ if [ "$mode" != nextest ]; then
 fi
 [ "$filterset" != - ] || filterset="test(=$name)"
 [ "$runner_args" != - ] || runner_args=
+[ -r /proc/uptime ] || {
+    echo "per-run times need the monotonic clock in /proc/uptime, which is not readable" >&2
+    exit 2
+}
 
 workdir=$(mktemp -d)
 trap 'rm -rf "$workdir"' EXIT
@@ -87,24 +94,39 @@ run_runner() {
     esac
 }
 
-# Prints `<passes> <named failures> <sibling failures>` counted in log $1.
+# Milliseconds since boot, from the monotonic clock.
+now_ms() {
+    awk '{ printf "%d\n", $1 * 1000 }' /proc/uptime
+}
+
+# Prints `<passes> <named failures> <sibling failures> [<sibling>,...]`
+# counted in log $1.
 count_results() {
     if [ "$mode" = nextest ]; then
         awk -v n="$name" '
             $1 == "PASS" && $NF == n { p++ }
-            $1 ~ /^(FAIL|TIMEOUT|LEAK-FAIL|ABORT|SIG[A-Z]+)$/ { if ($NF == n) f++; else s++ }
-            END { print p + 0, f + 0, s + 0 }' "$1"
+            $1 ~ /^(FAIL|TIMEOUT|LEAK-FAIL|ABORT|SIG[A-Z]+)$/ {
+                if ($NF == n) f++; else { s++; names = names (s > 1 ? "," : "") $NF }
+            }
+            END { print p + 0, f + 0, s + 0, names }' "$1"
     else
         awk -v n="$name" '
             $0 == "test " n " ... ok" { p++ }
-            /^test .* \.\.\. FAILED$/ { if ($0 == "test " n " ... FAILED") f++; else s++ }
-            END { print p + 0, f + 0, s + 0 }' "$1"
+            /^test .* \.\.\. FAILED$/ {
+                if ($0 == "test " n " ... FAILED") f++; else { s++; names = names (s > 1 ? "," : "") $2 }
+            }
+            END { print p + 0, f + 0, s + 0, names }' "$1"
     fi
 }
 
 # Shows a failed run's log tail on stderr and keeps the log when asked.
 report_log() {
     tail -n 20 "$2" >&2
+    keep_log "$1" "$2"
+}
+
+# Keeps run $1's log $2 in REPEAT_KEEP_DIR when it is set.
+keep_log() {
     if [ -n "${REPEAT_KEEP_DIR:-}" ]; then
         mkdir -p "$REPEAT_KEEP_DIR"
         cp "$2" "$REPEAT_KEEP_DIR/run-$1.log"
@@ -118,12 +140,12 @@ runner_errors=0
 run=1
 while [ "$run" -le "$count" ]; do
     log="$workdir/run-$run.log"
-    start=$(date +%s%N)
+    start=$(now_ms)
     if run_runner "$log"; then rc=0; else rc=$?; fi
-    elapsed_ms=$((($(date +%s%N) - start) / 1000000))
-    # shellcheck disable=SC2046  # three counts, split on purpose
+    elapsed_ms=$(($(now_ms) - start))
+    # shellcheck disable=SC2046  # three counts and the sibling names, split on purpose
     set -- $(count_results "$log")
-    passes=$1 fails=$2 siblings=$3
+    passes=$1 fails=$2 siblings=$3 sibling_names=${4:-}
     sibling_failures=$((sibling_failures + siblings))
     if [ "$fails" -gt 0 ]; then
         class=named-fail
@@ -140,7 +162,8 @@ while [ "$run" -le "$count" ]; do
         report_log "$run" "$log"
     fi
     if [ "$siblings" -gt 0 ]; then
-        echo "run $run: $elapsed_ms ms $class (+$siblings sibling failures)"
+        [ "$class" != pass ] || keep_log "$run" "$log"
+        echo "run $run: $elapsed_ms ms $class (+$siblings sibling failures: $(echo "$sibling_names" | sed 's/,/, /g'))"
     else
         echo "run $run: $elapsed_ms ms $class"
     fi
